@@ -1,0 +1,193 @@
+"""
+Integración del GenreRouter en el pipeline existente.
+
+Este módulo es el único punto de contacto entre el nuevo sistema de blueprints
+y el código v38 existente. No modifica los archivos originales — los extiende.
+
+INSTRUCCIONES DE USO:
+  1. En design_use_cases.py → _build_design_and_job(): llamar blueprint_for_job()
+  2. En gpu_worker.py → _handle_generate(): llamar enrich_prompt_with_blueprint()
+  3. En ollama/__init__.py → refine_prompt(): acepta blueprint_context opcional
+
+Cambios mínimos en archivos existentes:
+  - entities.py      → añadir campo `blueprint` a GpuJob (opcional, str JSON)
+  - design_use_cases.py → inyectar blueprint en _build_design_and_job()
+  - gpu_worker.py    → leer blueprint y pasarlo a refine_prompt()
+  - ollama/__init__.py → añadir blueprint_context al prompt de refinamiento
+"""
+
+from __future__ import annotations
+import json
+from typing import Optional
+
+from core.domain.entities import BookAnalysis, GpuJob
+from core.domain.design_blueprint import DesignBlueprint
+from core.use_cases.genre_router import GenreRouter
+
+_router = GenreRouter()
+
+
+# ── API pública de integración ────────────────────────────────────────────
+
+def build_blueprint(analysis: BookAnalysis) -> DesignBlueprint:
+    """
+    Genera el DesignBlueprint para un BookAnalysis dado.
+    Llamar desde CreateDesignUseCase._build_design_and_job().
+    """
+    return _router.route(analysis)
+
+
+def blueprint_to_job_field(blueprint: DesignBlueprint) -> str:
+    """
+    Serializa el blueprint como string JSON para almacenar en GpuJob.blueprint.
+    """
+    return json.dumps(blueprint.to_dict(), ensure_ascii=False)
+
+
+def blueprint_from_job_field(raw: Optional[str]) -> Optional[DesignBlueprint]:
+    """
+    Deserializa el blueprint desde el campo GpuJob.blueprint.
+    Retorna None si el campo está vacío o es inválido (compatibilidad hacia atrás).
+    """
+    if not raw:
+        return None
+    try:
+        return DesignBlueprint.from_dict(json.loads(raw))
+    except Exception:
+        return None
+
+
+def enrich_prompt_with_blueprint(
+    base_prompt: str,
+    blueprint: Optional[DesignBlueprint],
+) -> str:
+    """
+    Enriquece el prompt final de Flux con el prefijo y sufijo del blueprint.
+    Llamar en gpu_worker.py justo antes de pasar el prompt a ComfyUI.
+
+    Si no hay blueprint (libros procesados antes del v39), devuelve el prompt sin cambios.
+    """
+    if not blueprint:
+        return base_prompt
+
+    parts = []
+    if blueprint.prompt_prefix:
+        parts.append(blueprint.prompt_prefix)
+    parts.append(base_prompt)
+    if blueprint.prompt_suffix:
+        parts.append(blueprint.prompt_suffix)
+
+    return " ".join(p.strip().rstrip(",") for p in parts if p.strip())
+
+
+def enrich_negative_with_blueprint(
+    base_negative: str,
+    blueprint: Optional[DesignBlueprint],
+) -> str:
+    """
+    Añade los términos negativos específicos del bloque al negative prompt.
+    """
+    if not blueprint or not blueprint.negative_additions:
+        return base_negative
+    additions = ", ".join(blueprint.negative_additions)
+    return f"{base_negative}, {additions}" if base_negative else additions
+
+
+def get_blueprint_context_for_refine(blueprint: Optional[DesignBlueprint]) -> str:
+    """
+    Genera el contexto adicional para inyectar en el system prompt de refine_prompt().
+    Llamar en ollama/__init__.py → refine_prompt() antes de construir el prompt LLM.
+    """
+    if not blueprint:
+        return ""
+    return blueprint.to_prompt_context()
+
+
+# ── Parches de código mínimos para archivos existentes ───────────────────
+
+PATCH_ENTITIES = '''
+# En GpuJob (core/domain/entities.py), añadir este campo:
+#
+#   blueprint: Optional[str] = None   # JSON serializado del DesignBlueprint
+#
+# Ejemplo completo del dataclass con el nuevo campo:
+#
+# @dataclass
+# class GpuJob:
+#     id:           str
+#     type:         JobType
+#     status:       str  = "queued"
+#     book_id:      Optional[str] = None
+#     design_id:    Optional[str] = None
+#     prompt:       Optional[str] = None
+#     negative:     Optional[str] = None
+#     width:        int = 512
+#     height:       int = 512
+#     client_brief: Optional[str] = None
+#     blueprint:    Optional[str] = None   # ← NUEVO
+'''
+
+PATCH_DESIGN_USE_CASES = '''
+# En design_use_cases.py → _build_design_and_job(), añadir después de
+# construir el prompt y antes de crear el GpuJob:
+#
+#   from core.use_cases.blueprint_integration import build_blueprint, blueprint_to_job_field
+#
+#   # Generar blueprint si el libro tiene análisis
+#   blueprint_json = None
+#   if book.analysis:
+#       bp = build_blueprint(book.analysis)
+#       blueprint_json = blueprint_to_job_field(bp)
+#
+# Y en la construcción del GpuJob:
+#   job = GpuJob(
+#       ...campos existentes...,
+#       blueprint = blueprint_json,   # ← NUEVO
+#   )
+'''
+
+PATCH_GPU_WORKER = '''
+# En gpu_worker.py → _handle_generate(), añadir después de cargar design:
+#
+#   from core.use_cases.blueprint_integration import (
+#       blueprint_from_job_field, enrich_prompt_with_blueprint, enrich_negative_with_blueprint
+#   )
+#
+#   blueprint = blueprint_from_job_field(getattr(job, "blueprint", None))
+#
+# Y justo antes de llamar a ComfyUI:
+#   final_prompt   = enrich_prompt_with_blueprint(refined["prompt"], blueprint)
+#   final_negative = enrich_negative_with_blueprint(refined["negative_prompt"], blueprint)
+#
+# (reemplaza los actuales `refined["prompt"]` y `refined["negative_prompt"]`)
+'''
+
+PATCH_OLLAMA_REFINE = '''
+# En ollama/__init__.py → refine_prompt(), añadir parámetro opcional:
+#
+#   async def refine_prompt(
+#       self, idea: "DesignIdea", garment: str, style: str,
+#       learned_style: dict | None = None,
+#       blueprint_context: str = "",     # ← NUEVO
+#   ) -> dict:
+#
+# Y en la construcción del prompt, añadir la sección del blueprint
+# AL INICIO (antes de la descripción de la idea):
+#
+#   blueprint_section = (
+#       f"DIRECTIVA DE ESTILO LITERARIO (bloque de la Matriz de Géneros):\\n"
+#       f"{blueprint_context}\\n\\n"
+#   ) if blueprint_context else ""
+#
+#   prompt = (
+#       f"{blueprint_section}"
+#       f"Eres un especialista en prompts..."   # resto del prompt existente
+#   )
+#
+# En LlmPort (core/ports/__init__.py), actualizar la firma:
+#   async def refine_prompt(
+#       self, idea: DesignIdea, garment: str, style: str,
+#       learned_style: dict | None = None,
+#       blueprint_context: str = "",
+#   ) -> dict: ...
+'''

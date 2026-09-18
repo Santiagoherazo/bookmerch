@@ -1,0 +1,669 @@
+"""Router de diseños."""
+
+import os
+import uuid
+import redis.asyncio as _redis_async
+from fastapi import APIRouter, HTTPException, Depends
+from pydantic import BaseModel
+from container import get_container, WebContainer as Container
+
+# ── Clave Redis para sesión de generación activa ───────────────────────────
+# FIX-SESSION: previene que un nuevo job inicie mientras uno anterior sigue
+# activo en la GPU (timeout del frontend no cancela el proceso del worker).
+# FIX-MULTIUSER: la clave es POR USUARIO — antes era una única clave global
+# que bloqueaba a TODOS los usuarios mientras cualquiera generaba un diseño.
+# El worker sigue siendo uno solo (una sola GPU), así que los jobs se siguen
+# procesando en orden vía la cola de Redis — esto solo evita que un mismo
+# usuario dispare dos generaciones propias en simultáneo.
+#
+# v59.4: cliente async, creado UNA sola vez a nivel de módulo (antes se
+# abría una conexión TCP nueva en cada llamada, sin reutilizar nada, y
+# encima con operaciones síncronas que bloqueaban el event loop entero).
+_REDIS_URL          = os.getenv("REDIS_URL", "redis://redis:6379")
+_GEN_SESSION_PREFIX = "bookmerch:generation:active_design_id"
+_GEN_SESSION_TTL    = 1500   # 25 min — mayor que el deadline de ComfyUI (20 min)
+
+_redis_client = _redis_async.from_url(
+    _REDIS_URL, decode_responses=True,
+    socket_connect_timeout=3, socket_timeout=5,
+)
+
+
+# Acceso libre — sin cuentas: la sesión de generación activa es UNA sola
+# clave global (hay una única GPU compartida, así que solo puede haber una
+# generación en curso a la vez de todos modos).
+_GEN_KEY = _GEN_SESSION_PREFIX
+
+
+async def _get_active_generation() -> str | None:
+    """Devuelve el design_id activo, o None si no hay sesión activa."""
+    try:
+        return await _redis_client.get(_GEN_KEY)
+    except Exception:
+        return None   # Si Redis falla, no bloqueamos
+
+
+async def _set_active_generation(design_id: str) -> bool:
+    """Adquiere el lock de generación de forma ATÓMICA (SET NX EX) — v62.
+
+    Antes esto hacía un setex() a ciegas (sobreescribía el lock anterior),
+    mientras el chequeo de "hay sesión activa" se hacía por separado en
+    generate_design() — una ventana de carrera permitía que dos requests
+    simultáneos pasaran ambos el chequeo y dispararan dos generaciones
+    (la segunda sobreescribía la sesión de la primera).
+
+    Ahora el design_id se pre-genera y el lock se toma con SET NX: solo el
+    primer caller gana; los demás reciben False y se rechazan con 409 sin
+    crear diseños ni jobs duplicados.
+    """
+    try:
+        return bool(await _redis_client.set(
+            _GEN_KEY, design_id, nx=True, ex=_GEN_SESSION_TTL,
+        ))
+    except Exception:
+        return False
+
+
+async def _clear_active_generation(design_id: str) -> None:
+    """Solo borra la sesión si corresponde a este design_id (evita race condition)."""
+    try:
+        current = await _redis_client.get(_GEN_KEY)
+        if current == design_id:
+            await _redis_client.delete(_GEN_KEY)
+    except Exception:
+        pass
+
+router = APIRouter(prefix="/api/designs", tags=["designs"])
+
+
+class GenerateRequest(BaseModel):
+    book_id:          str
+    idea_index:       int
+    garment:          str = "tshirt"
+    style:            str = "lineart"
+    custom_prompt:    str = ""
+    learned_style_id: str = ""
+    garment_color:    str = "1A1A1A"   # v48 MADWAYS hex color prenda
+    trend_key:        str = ""          # FIX: tendencia seleccionada (y2k_revival, dark_academia, etc.)
+
+
+def _design_response(design) -> dict:
+    idea = getattr(design, "idea", None)
+    return {
+        # BUG-GALLERY-1 FIX: el frontend espera 'id', no 'design_id'
+        "id":               design.id,
+        "design_id":        design.id,          # alias legacy para compatibilidad
+        "book_id":          design.book_id,
+        "idea_index":       design.idea_index,
+        # BUG-GALLERY-2 FIX: el frontend espera 'garment_type', no 'garment'
+        "garment_type":     design.garment.value,
+        "garment":          design.garment.value,   # alias legacy
+        "style":            design.style.value,
+        "status":           design.status.value,
+        "progress":         design.progress,
+        "prompt_used":      design.prompt_used,
+        "image_url":        f"/api/designs/{design.id}/image" if design.image_url else None,
+        # BUG-GALLERY-2 FIX: el frontend espera 'idea_nombre' para mostrar el nombre en la galería
+        "idea_nombre":      idea.nombre if idea else "",
+        "idea_tipo":        idea.tipo   if idea else "",
+        "error":            design.error,
+        "learned_style_id": design.learned_style_id,
+        "image_url_back":   f"/api/designs/{design.id}/image/back" if design.image_url_back else None,
+        # v42: Tech Pack outputs (campos ahora en la entidad Design)
+        "narrative":         design.narrative,
+        # BUG-7 FIX: construir URL servible por el endpoint /api/designs/file/<path>
+        # Los filenames se guardan en DB como rutas relativas (ej: "abc123_print.svg")
+        "print_svg_url":     f"/api/designs/file/{design.print_svg_url}" if design.print_svg_url else None,
+        "print_svg_layers":  design.print_svg_layers,
+        "print_svg_paths":   design.print_svg_paths,
+        "print_svg_mm_w":    design.print_svg_mm_w,
+        "print_svg_mm_h":    design.print_svg_mm_h,
+        # FIX brecha-1: Color Profile SVG
+        "color_profile_svg_url": f"/api/designs/file/{design.color_profile_svg_url}" if design.color_profile_svg_url else None,
+        "color_profile_data":    design.color_profile_data,
+        # v48 MADWAYS compositor
+        "composed_url":      f"/api/designs/file/{design.composed_url}"    if getattr(design, "composed_url",    None) else None,
+        "print_asset_url":   f"/api/designs/file/{design.print_asset_url}" if getattr(design, "print_asset_url", None) else None,
+        "compositor_meta":   getattr(design, "compositor_meta", None),
+    }
+
+
+@router.post("/generate", status_code=202)
+async def generate_design(req: GenerateRequest, c: Container = Depends(get_container)):
+    try:
+        book = await c.get_book.execute_async(req.book_id)
+    except ValueError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+
+    # FIX-SESSION (v62): adquisición ATÓMICA del lock (SET NX EX).
+    # El design_id se pre-genera acá para poder tomar el lock ANTES de
+    # crear el diseño: si otro caller ya ganó el lock, se rechaza con 409
+    # sin haber creado nada (antes el check y el set eran dos operaciones
+    # separadas → ventana de carrera entre ambas).
+    design_id = str(uuid.uuid4())
+    locked = await _set_active_generation(design_id)
+
+    if not locked:
+        # Auto-heal de sesión huérfana (p.ej. worker reiniciado a mitad
+        # de generación con el lock vencido pero aún sin limpiar): si el
+        # design activo ya terminó (done/error), liberar e intentar de nuevo.
+        # El worker ya libera el lock al terminar (ver gpu_worker.py),
+        # esto cubre solo casos límite donde esa liberación no ocurrió.
+        active_id = await _get_active_generation()
+        if active_id:
+            try:
+                existing = await c.get_design.execute_async(active_id)
+                if existing.status.value in ("done", "error"):
+                    await _clear_active_generation(active_id)
+                    locked = await _set_active_generation(design_id)
+            except Exception:
+                await _clear_active_generation(active_id)
+                locked = await _set_active_generation(design_id)
+
+    if not locked:
+        active_id = await _get_active_generation()
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code":      "GENERATION_IN_PROGRESS",
+                "design_id": active_id,
+                "message":   "Ya hay una generación activa. Espera a que termine antes de iniciar otra.",
+            },
+        )
+
+    try:
+        design = await c.create_design.execute_async(
+            book_id          = req.book_id,
+            idea_index       = req.idea_index,
+            garment          = req.garment,
+            style            = req.style,
+            custom_prompt    = req.custom_prompt,
+            learned_style_id = req.learned_style_id,
+            garment_color    = req.garment_color,
+            trend_key        = req.trend_key,
+            design_id        = design_id,
+        )
+    except ValueError as e:
+        # Falló la creación → liberar el lock recién adquirido (guardado por
+        # valor, así no pisamos un lock ajeno). Sin esto quedaría "activo"
+        # un diseño que nunca existió.
+        await _clear_active_generation(design_id)
+        raise HTTPException(status_code=400, detail=str(e))
+
+    return {"design_id": design.id, "status": design.status.value}
+
+
+@router.get("/generation/session", status_code=200)
+async def get_generation_session():
+    """Consultar si hay una generación activa (solo lectura).
+
+    v62 (auditoría, P0): el endpoint DELETE público de limpieza se eliminó —
+    liberar el lock "a mano" desde el cliente dejaba la GPU en estado
+    inconsistente (dos jobs pisándose). El lock solo se libera desde el
+    worker al terminar el job GENERATE (éxito/error), o vía auto-healing
+    perezoso del backend la próxima vez que se intente generar.
+    """
+    active_id = await _get_active_generation()
+    return {"active": active_id is not None, "design_id": active_id}
+
+
+@router.get("")
+async def list_designs(book_id: str | None = None, c: Container = Depends(get_container)):
+    """Lista todos los diseños, opcionalmente filtrados por book_id."""
+    designs = await c.design_repo.find_all_async(book_id=book_id)
+    return [_design_response(d) for d in designs]
+
+
+
+@router.get("/catalog/{filename}")
+async def download_catalog(filename: str):
+    from pathlib import Path
+    from fastapi.responses import FileResponse
+    from config import settings
+    # Seguridad: solo PDFs de catálogo
+    if not filename.startswith("catalog_") or not filename.endswith(".pdf"):
+        raise HTTPException(status_code=400, detail="Archivo inválido")
+    # FIX v38-ALTO: verificar que el path resuelto sigue dentro de outputs_dir
+    # para prevenir path traversal (ej: catalog_../../etc/passwd.pdf)
+    outputs_resolved = Path(settings.outputs_dir).resolve()
+    path = (outputs_resolved / filename).resolve()
+    if not str(path).startswith(str(outputs_resolved)):
+        raise HTTPException(status_code=400, detail="Ruta inválida")
+    if not path.exists():
+        raise HTTPException(status_code=404, detail="Catálogo no encontrado")
+    return FileResponse(
+        str(path), media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'}
+    )
+
+
+@router.get("/file/{file_path:path}")
+async def download_tech_pack_file(file_path: str):
+    """
+    FIX brecha-1/brecha-2: Sirve archivos Tech Pack (SVG de serigrafía, SVG de paleta).
+    Solo permite extensiones seguras; previene path traversal.
+    """
+    from pathlib import Path
+    from fastapi.responses import FileResponse, Response
+    from config import settings
+
+    ALLOWED_EXTENSIONS = {".svg", ".png", ".pdf"}
+    safe_path = Path(file_path)
+    if safe_path.suffix.lower() not in ALLOWED_EXTENSIONS:
+        raise HTTPException(status_code=400, detail="Tipo de archivo no permitido")
+
+    outputs_resolved = Path(settings.outputs_dir).resolve()
+    full_path = (outputs_resolved / safe_path).resolve()
+    if not str(full_path).startswith(str(outputs_resolved)):
+        raise HTTPException(status_code=400, detail="Ruta inválida")
+
+    if not full_path.exists():
+        # Intentar desde MinIO / storage si no está en disco
+        raise HTTPException(status_code=404, detail="Archivo no encontrado")
+
+    media_types = {".svg": "image/svg+xml", ".png": "image/png", ".pdf": "application/pdf"}
+    media_type = media_types.get(safe_path.suffix.lower(), "application/octet-stream")
+
+    return FileResponse(
+        str(full_path),
+        media_type=media_type,
+        headers={
+            "Content-Disposition": f'attachment; filename="{safe_path.name}"',
+            "Cache-Control": "private, max-age=86400",
+        },
+    )
+
+
+@router.get("/{design_id}")
+async def get_design(design_id: str, c: Container = Depends(get_container)):
+    try:
+        design = await c.get_design.execute_async(design_id)
+    except ValueError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    return _design_response(design)
+
+
+@router.post("/{design_id}/approve")
+async def approve_design(design_id: str, c: Container = Depends(get_container)):
+    """
+    El usuario aprueba el render crudo (fondo blanco) que quedó en
+    AWAITING_APPROVAL. Recién acá se genera el asset de impresión con
+    fondo transparente real (rembg, con fallback a umbral por color si
+    rembg no está disponible o falla) y el diseño pasa a DONE.
+    """
+    import asyncio
+    from pathlib import Path
+    from config import settings
+    from core.use_cases.background_removal import remove_background_ai
+
+    try:
+        design = await c.get_design.execute_async(design_id)
+    except ValueError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+
+    if design.status.value != "awaiting_approval":
+        raise HTTPException(
+            status_code=400,
+            detail=f"El diseño no está esperando aprobación (status actual: {design.status.value})",
+        )
+    if not design.image_url:
+        raise HTTPException(status_code=400, detail="El diseño no tiene imagen para procesar")
+
+    outputs_resolved = Path(settings.outputs_dir).resolve()
+    src_path = (outputs_resolved / design.image_url).resolve()
+    if not str(src_path).startswith(str(outputs_resolved)):
+        raise HTTPException(status_code=400, detail="Ruta de imagen inválida")
+    if not src_path.exists():
+        raise HTTPException(status_code=404, detail="Archivo de imagen no encontrado")
+
+    img_bytes = src_path.read_bytes()
+    # rembg es CPU-bound y puede tardar 1-3s — no bloquear el event loop
+    print_ready_bytes = await asyncio.to_thread(remove_background_ai, img_bytes)
+
+    print_asset_fname = f"{design_id}/print_ready_{design_id[:12]}.png"
+    print_asset_path = outputs_resolved / print_asset_fname
+    print_asset_path.parent.mkdir(parents=True, exist_ok=True)
+    print_asset_path.write_bytes(print_ready_bytes)
+
+    await c.design_repo.approve_async(design_id, print_asset_url=print_asset_fname)
+
+    return {
+        "design_id": design_id,
+        "status": "done",
+        "print_asset_url": f"/api/designs/file/{print_asset_fname}",
+    }
+
+
+@router.post("/{design_id}/catalog-preview")
+async def catalog_preview(design_id: str, c: Container = Depends(get_container)):
+    """
+    v62 (auditoría, P1 — brecha de comunicación): el frontend invoca
+    POST /api/designs/{id}/catalog-preview, pero el endpoint NO existía
+    (404) y el cliente silenciosamente caía al fallback con la imagen
+    original sin marca de agua. Genera una preview baja fidelidad (512px)
+    con marca de agua diagonal "BookMerch".
+    """
+    from pathlib import Path
+    from config import settings
+    from PIL import Image as PilImg, ImageDraw, ImageFont
+
+    try:
+        design = await c.get_design.execute_async(design_id)
+    except ValueError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+
+    if design.status.value != "done" or not design.image_url:
+        raise HTTPException(status_code=400, detail="El diseño no tiene imagen generada")
+
+    outputs_resolved = Path(settings.outputs_dir).resolve()
+    src = (outputs_resolved / design.image_url).resolve()
+    if not str(src).startswith(str(outputs_resolved)) or not src.exists():
+        raise HTTPException(status_code=404, detail="Imagen no disponible")
+
+    preview_fname = f"catalog_preview_{design_id[:12]}.png"
+    preview_path  = outputs_resolved / preview_fname
+
+    try:
+        base = PilImg.open(src).convert("RGB")
+        base.thumbnail((512, 512))
+        w, h = base.size
+
+        text_layer = PilImg.new("RGBA", (w, h), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(text_layer)
+        font_size = max(12, int(h * 0.055))
+        try:
+            font = ImageFont.truetype("DejaVuSans-Bold.ttf", font_size)
+        except Exception:
+            font = ImageFont.load_default()
+        text  = "BookMerch"
+        bbox  = draw.textbbox((0, 0), text, font=font)
+        tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
+        # Marca de agua diagonal: capa transparente rotada 35° centrada
+        wm = PilImg.new("RGBA", (int((w + th * 2) * 1.4), int(w),), (0, 0, 0, 0))
+        wd = ImageDraw.Draw(wm)
+        wd.text((0, 0), text, font=font, fill=(255, 255, 255, 70))
+        wm = wm.rotate(35, expand=True, resample=PilImg.BICUBIC)
+        mask = wm.split()[3].point(lambda a: int(a * 0.55))
+        base.paste(wm, (-tw, h // 2 - th // 2), mask)
+
+        base.save(str(preview_path), format="PNG")
+    except Exception as e:
+        # Si PIL falla, no romper el flujo de catálogo — el frontend
+        # cae al fallback con la imagen original.
+        import logging
+        logging.getLogger(__name__).warning(f"catalog-preview falló: {e}")
+        raise HTTPException(status_code=500, detail=f"No se pudo generar la preview: {e}")
+
+    return {
+        "preview_url": f"/api/designs/file/{preview_fname}",
+        "watermarked": True,
+        "design_id":   design_id,
+    }
+
+
+@router.get("/{design_id}/image")
+async def get_design_image(design_id: str, c: Container = Depends(get_container)):
+    from fastapi.responses import FileResponse
+    from pathlib import Path
+    from config import settings
+    try:
+        design = await c.get_design.execute_async(design_id)
+    except ValueError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    if not design.image_url:
+        raise HTTPException(status_code=404, detail="Image not ready")
+    # FIX v38-ALTO: sanitizar image_url para evitar path traversal desde la BD
+    outputs_resolved = Path(settings.outputs_dir).resolve()
+    path = (outputs_resolved / design.image_url).resolve()
+    if not str(path).startswith(str(outputs_resolved)):
+        raise HTTPException(status_code=400, detail="Ruta de imagen inválida")
+    if not path.exists():
+        raise HTTPException(status_code=404, detail="Image file not found")
+    return FileResponse(str(path), media_type="image/png")
+
+
+@router.get("/{design_id}/image/back")
+async def get_design_image_back(design_id: str, c: Container = Depends(get_container)):
+    from fastapi.responses import FileResponse
+    from pathlib import Path
+    from config import settings
+    try:
+        design = await c.get_design.execute_async(design_id)
+    except ValueError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    if not getattr(design, "image_url_back", None):
+        raise HTTPException(status_code=404, detail="Back image not ready")
+    # FIX v38-ALTO: sanitizar image_url_back para evitar path traversal desde la BD
+    outputs_resolved = Path(settings.outputs_dir).resolve()
+    path = (outputs_resolved / design.image_url_back).resolve()
+    if not str(path).startswith(str(outputs_resolved)):
+        raise HTTPException(status_code=400, detail="Ruta de imagen inválida")
+    if not path.exists():
+        raise HTTPException(status_code=404, detail="Back image file not found")
+    return FileResponse(str(path), media_type="image/png")
+
+
+# ── Catálogo PDF con marca de agua ────────────────────────────────────────────
+
+class CatalogRequest(BaseModel):
+    design_ids: list[str]
+    watermark: str = "BookMerch Studio"
+    max_designs: int = 15
+
+
+@router.post("/catalog")
+async def generate_catalog(
+    req: CatalogRequest,
+    c: Container = Depends(get_container),
+):
+    """Genera un PDF de catálogo con los diseños seleccionados + marca de agua."""
+    import io, os, uuid, time
+    from pathlib import Path
+    from config import settings
+
+    if not req.design_ids:
+        raise HTTPException(status_code=400, detail="Selecciona al menos 1 diseño")
+    if len(req.design_ids) > req.max_designs:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Máximo {req.max_designs} diseños por catálogo"
+        )
+
+    # Recopilar diseños existentes con imagen
+    designs_data = []
+    for did in req.design_ids:
+        try:
+            d = await c.get_design.execute_async(did)
+            if d.status.value == "done" and d.image_url:
+                img_path = Path(settings.outputs_dir) / d.image_url
+                if img_path.exists():
+                    designs_data.append({
+                        "design": d,
+                        "img_path": str(img_path),
+                    })
+        except ValueError:
+            pass
+
+    if not designs_data:
+        raise HTTPException(
+            status_code=404,
+            detail="Ninguno de los diseños seleccionados tiene imagen generada"
+        )
+
+    try:
+        from reportlab.lib.pagesizes import A4
+        from reportlab.lib.units import cm
+        from reportlab.lib import colors
+        from reportlab.platypus import SimpleDocTemplate, Image as RLImage, Paragraph, Spacer, Table, TableStyle
+        from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+        from reportlab.pdfgen import canvas
+    except ImportError:
+        raise HTTPException(
+            status_code=500,
+            detail="reportlab no instalado en el servidor"
+        )
+
+    catalog_id = str(uuid.uuid4())[:8]
+    timestamp  = int(time.time())
+    filename   = f"catalog_{catalog_id}_{timestamp}.pdf"
+    out_path   = Path(settings.outputs_dir) / filename
+
+    W, H = A4  # 595 x 842 pts
+
+    # ── Generar PDF con canvas (control total sobre marca de agua) ─────────
+    c_pdf = canvas.Canvas(str(out_path), pagesize=A4)
+    styles = getSampleStyleSheet()
+
+    def _draw_watermark(c_obj, page_w, page_h, text):
+        c_obj.saveState()
+        c_obj.setFont("Helvetica-Bold", 42)
+        c_obj.setFillColorRGB(0.85, 0.85, 0.85, alpha=0.18)
+        c_obj.translate(page_w / 2, page_h / 2)
+        c_obj.rotate(35)
+        c_obj.drawCentredString(0, 0, text.upper())
+        c_obj.rotate(-70)
+        c_obj.drawCentredString(0, page_h * 0.25, text.upper())
+        c_obj.drawCentredString(0, -page_h * 0.25, text.upper())
+        c_obj.restoreState()
+
+    def _draw_header(c_obj, page_w):
+        c_obj.saveState()
+        c_obj.setFillColorRGB(0.05, 0.05, 0.05)
+        c_obj.rect(0, H - 60, page_w, 60, fill=1, stroke=0)
+        c_obj.setFont("Helvetica-Bold", 18)
+        c_obj.setFillColorRGB(0.91, 1.0, 0.28)  # acento amarillo neón
+        c_obj.drawString(1.5 * cm, H - 38, "BookMerch Studio")
+        c_obj.setFont("Helvetica", 10)
+        c_obj.setFillColorRGB(0.7, 0.7, 0.7)
+        from datetime import datetime
+        c_obj.drawRightString(page_w - 1.5 * cm, H - 38, datetime.now().strftime("%d/%m/%Y"))
+        c_obj.setFont("Helvetica", 8)
+        c_obj.drawString(1.5 * cm, H - 52, "Catálogo de diseños — CONFIDENCIAL — solo para presentación al cliente")
+        c_obj.restoreState()
+
+    def _draw_footer(c_obj, page_w, page_num, total_pages):
+        c_obj.saveState()
+        c_obj.setFont("Helvetica", 8)
+        c_obj.setFillColorRGB(0.5, 0.5, 0.5)
+        c_obj.drawCentredString(page_w / 2, 0.6 * cm, f"Página {page_num} de {total_pages}")
+        c_obj.drawString(1.5 * cm, 0.6 * cm, req.watermark)
+        c_obj.restoreState()
+
+    # Portada
+    _draw_watermark(c_pdf, W, H, req.watermark)
+    _draw_header(c_pdf, W)
+
+    c_pdf.setFont("Helvetica-Bold", 28)
+    c_pdf.setFillColorRGB(0.1, 0.1, 0.1)
+    c_pdf.drawCentredString(W / 2, H / 2 + 60, "Propuesta de Diseños")
+    c_pdf.setFont("Helvetica", 14)
+    c_pdf.setFillColorRGB(0.4, 0.4, 0.4)
+    c_pdf.drawCentredString(W / 2, H / 2 + 20, f"{len(designs_data)} diseño{'s' if len(designs_data) != 1 else ''} seleccionado{'s' if len(designs_data) != 1 else ''}")
+    c_pdf.setFont("Helvetica", 11)
+    c_pdf.drawCentredString(W / 2, H / 2 - 20, "Generado con BookMerch Studio · IA aplicada al diseño de merch")
+    _draw_footer(c_pdf, W, 1, len(designs_data) + 1)
+
+    # Una página por diseño
+    for page_i, dd in enumerate(designs_data):
+        c_pdf.showPage()
+        d   = dd["design"]
+        img = dd["img_path"]
+
+        _draw_watermark(c_pdf, W, H, req.watermark)
+        _draw_header(c_pdf, W)
+
+        # Imagen del diseño (centrada, 13x13 cm máximo)
+        MAX_IMG = 370  # pts ≈ 13 cm
+        try:
+            from PIL import Image as PilImg
+            with PilImg.open(img) as pil:
+                iw, ih = pil.size
+            ratio = min(MAX_IMG / iw, MAX_IMG / ih)
+            draw_w = iw * ratio
+            draw_h = ih * ratio
+        except Exception:
+            draw_w = draw_h = MAX_IMG
+
+        img_x = (W - draw_w) / 2
+        img_y = H - 75 - draw_h - 10
+        try:
+            c_pdf.drawImage(img, img_x, img_y, width=draw_w, height=draw_h,
+                           preserveAspectRatio=True, mask='auto')
+        except Exception:
+            c_pdf.setFillColorRGB(0.9, 0.9, 0.9)
+            c_pdf.rect(img_x, img_y, draw_w, draw_h, fill=1, stroke=0)
+            c_pdf.setFont("Helvetica", 10)
+            c_pdf.setFillColorRGB(0.5, 0.5, 0.5)
+            c_pdf.drawCentredString(W / 2, img_y + draw_h / 2, "[imagen no disponible]")
+
+        # Info del diseño debajo de la imagen
+        info_y = img_y - 20
+        if d.idea:
+            c_pdf.setFont("Helvetica-Bold", 14)
+            c_pdf.setFillColorRGB(0.1, 0.1, 0.1)
+            c_pdf.drawCentredString(W / 2, info_y, d.idea.nombre or "Diseño")
+            c_pdf.setFont("Helvetica", 10)
+            c_pdf.setFillColorRGB(0.5, 0.5, 0.5)
+            c_pdf.drawCentredString(W / 2, info_y - 16, d.idea.tipo or "")
+            if d.idea.descripcion:
+                c_pdf.setFont("Helvetica", 9)
+                desc = d.idea.descripcion[:160]
+                c_pdf.drawCentredString(W / 2, info_y - 32, desc)
+
+        meta_y = info_y - 56
+        c_pdf.setFont("Helvetica", 9)
+        c_pdf.setFillColorRGB(0.6, 0.6, 0.6)
+        c_pdf.drawCentredString(W / 2, meta_y,
+            f"Prenda: {d.garment.value}  ·  Estilo: {d.style.value}  ·  ID: {d.id[:8]}")
+
+        _draw_footer(c_pdf, W, page_i + 2, len(designs_data) + 1)
+
+    c_pdf.save()
+
+    return {
+        "filename": filename,
+        "url": f"/api/designs/catalog/{filename}",
+        "designs_count": len(designs_data),
+        "catalog_id": catalog_id,
+    }
+
+
+
+@router.delete("/{design_id}", status_code=200)
+async def delete_design(design_id: str, c: Container = Depends(get_container)):
+    """
+    Elimina un design y su directorio completo de archivos generados.
+    FIX-DESIGNDIR: borra {outputs_dir}/{design_id}/ con todo su contenido.
+    """
+    import shutil
+    from pathlib import Path
+    from config import settings
+
+    try:
+        design = await c.get_design.execute_async(design_id)
+    except ValueError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+
+    # Eliminar de la BD
+    try:
+        deleted = await c.design_repo.delete_async(design_id)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Error eliminando de BD: {e}")
+
+    # Eliminar directorio de archivos generados
+    design_dir = Path(settings.outputs_dir) / design_id
+    files_deleted = False
+    if design_dir.exists() and design_dir.is_dir():
+        try:
+            design_dir.resolve().relative_to(Path(settings.outputs_dir).resolve())
+            shutil.rmtree(design_dir)
+            files_deleted = True
+        except ValueError:
+            pass  # path traversal — no borrar
+
+    return {
+        "deleted":       deleted,
+        "files_deleted": files_deleted,
+        "design_id":     design_id,
+        "directory":     str(design_dir) if files_deleted else None,
+    }

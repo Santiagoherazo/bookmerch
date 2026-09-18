@@ -1,0 +1,254 @@
+"""
+Ports — interfaces abstractas del dominio.
+El dominio define QUÉ necesita. La infraestructura define CÓMO.
+Nadie más que la infraestructura implementa estas interfaces.
+"""
+
+from __future__ import annotations
+from abc import ABC, abstractmethod
+from typing import Optional
+from core.domain.entities import (
+    Book, Design, GpuJob, GpuState, SetupState,
+    BookAnalysis, DesignIdea, OllamaConfig, LlmMode,
+)
+from core.domain.complements import ComplementPlan
+
+
+# ── Repositorios (persistencia) ───────────────────────────────────────────
+
+class BookRepository(ABC):
+    @abstractmethod
+    def save(self, book: Book) -> None: ...
+
+    @abstractmethod
+    def find_by_id(self, book_id: str) -> Optional[Book]: ...
+
+    @abstractmethod
+    def update_status(self, book_id: str, status, progress: int = None) -> None: ...
+
+    @abstractmethod
+    def update_analysis(self, book_id: str, analysis: BookAnalysis, ideas: list[DesignIdea]) -> None: ...
+
+    @abstractmethod
+    def update_error(self, book_id: str, error: str) -> None: ...
+
+    # FIX v37: métodos que existían en la implementación pero faltaban en la interfaz
+    def append_ideas(self, book_id: str, new_ideas: list) -> None:
+        """Añade ideas a las existentes sin pisar el análisis. Default no-op."""
+        ...
+
+    # Métodos async — no son abstractos porque Redis no los implementa
+    # (solo PostgreSQL los expone). Los routers los llaman directamente
+    # sobre la instancia concreta PostgresBookRepository.
+    async def save_async(self, book: Book) -> None: ...
+    async def find_by_id_async(self, book_id: str) -> Optional[Book]: ...
+    async def update_status_async(self, book_id: str, status, progress: int = None) -> None: ...
+    async def update_analysis_async(self, book_id: str, analysis: BookAnalysis, ideas: list) -> None: ...
+    async def update_error_async(self, book_id: str, error: str) -> None: ...
+    async def append_ideas_async(self, book_id: str, new_ideas: list) -> None: ...
+
+
+class DesignRepository(ABC):
+    @abstractmethod
+    def save(self, design: Design) -> None: ...
+
+    @abstractmethod
+    def find_by_id(self, design_id: str) -> Optional[Design]: ...
+
+    @abstractmethod
+    def find_by_book_id(self, book_id: str) -> list[Design]: ...
+
+    @abstractmethod
+    def update_status(self, design_id: str, status, progress: int = None) -> None: ...
+
+    @abstractmethod
+    def update_result(self, design_id: str, image_url: str, prompt_used: str) -> None: ...
+
+    @abstractmethod
+    def update_error(self, design_id: str, error: str) -> None: ...
+
+    # FIX v37: métodos que existían en la implementación pero faltaban en la interfaz
+    def update_progress(self, design_id: str, progress: int) -> None: ...
+    def update_result_back(self, design_id: str, image_url_back: str) -> None: ...
+    def find_all(self, book_id: str | None = None, limit: int = 200) -> list: ...
+
+    # Métodos async para los routers FastAPI
+    async def save_async(self, design: Design) -> None: ...
+    async def find_by_id_async(self, design_id: str) -> Optional[Design]: ...
+    async def find_by_book_id_async(self, book_id: str) -> list[Design]: ...
+    async def delete_async(self, design_id: str) -> bool: ...
+    async def find_all_async(self, book_id: str | None = None, limit: int = 200) -> list: ...
+    async def update_status_async(self, design_id: str, status, progress: int = None) -> None: ...
+    async def update_result_async(self, design_id: str, image_url: str, prompt_used: str) -> None: ...
+    async def approve_async(self, design_id: str, print_asset_url: str) -> None: ...
+    async def update_progress_async(self, design_id: str, progress: int) -> None: ...
+    async def update_result_back_async(self, design_id: str, image_url_back: str) -> None: ...
+    async def update_error_async(self, design_id: str, error: str) -> None: ...
+
+    # v42: Tech Pack outputs
+    def update_result_narrative(self, design_id: str, narrative: dict) -> None: ...
+    def update_result_print_svg(
+        self,
+        design_id:     str,
+        print_svg_url: str,
+        ink_layers:    list,
+        has_outlines:  bool,
+        canvas_mm:     tuple,
+    ) -> None: ...
+
+    # FIX brecha-1: Color Profile SVG persistence
+    def update_result_color_profile(
+        self,
+        design_id:             str,
+        color_profile_svg_url: str,
+        color_profile_data:    dict,
+    ) -> None: ...
+
+
+class GpuJobRepository(ABC):
+    @abstractmethod
+    async def enqueue(self, job: GpuJob) -> None: ...
+
+    @abstractmethod
+    async def dequeue(self, timeout: int = 30) -> Optional[GpuJob]: ...
+
+    @abstractmethod
+    async def update_job_status(self, job_id: str, status: str, ttl_seconds: int | None = None) -> None: ...
+
+    @abstractmethod
+    async def update_job_error(self, job_id: str, error: str) -> None: ...
+
+    @abstractmethod
+    async def queue_length(self) -> int: ...
+
+    @abstractmethod
+    async def list_pending(self) -> list[GpuJob]: ...
+
+    @abstractmethod
+    async def clear_queue(self) -> int: ...
+
+
+# ── Servicios externos (driven ports) ─────────────────────────────────────
+
+class LlmPort(ABC):
+    """Puerto hacia cualquier LLM (local u remoto)."""
+
+    @abstractmethod
+    async def analyze_book(self, text: str, progress_callback=None) -> BookAnalysis: ...
+
+    @abstractmethod
+    async def generate_ideas(self, analysis: BookAnalysis, client_brief: str | None = None, blueprint=None, narrative_seeds_section: str | None = None) -> list[DesignIdea]: ...
+
+    @abstractmethod
+    async def generate_variations(self, source_idea: DesignIdea, n: int = 3, genero: str = "", mood: str = "",
+                                   tono_dominante: str = "") -> list[DesignIdea]:
+        """v58.2: variaciones de ejecución visual de una idea ya elegida."""
+        ...
+
+    @abstractmethod
+    async def refine_prompt(self, idea: DesignIdea, garment: str, style: str, learned_style: dict | None = None,
+                             blueprint_context: str | None = None, tono_dominante: str = "") -> dict: ...
+
+    @abstractmethod
+    async def ping(self) -> dict: ...
+
+    @abstractmethod
+    async def unload(self) -> None: ...
+
+    @abstractmethod
+    async def plan_complements(
+        self, render_image: bytes, garment: str, style: str,
+        analysis: Optional[BookAnalysis] = None,
+        idea: Optional[DesignIdea] = None,
+        diptych_hint: str = "", typography_hint: str = "",
+    ) -> ComplementPlan:
+        """
+        Paso 2 del pipeline de complementos: analiza el render central ya
+        generado (llava) y decide qué complementos van — wordmark, sello,
+        copy editorial, y cómo resolver el diseño del frente — junto con
+        dónde va cada uno. diptych_hint/typography_hint son las directivas
+        de NarrativeDiptych/TypographyDirective del blueprint, si existen,
+        usadas como contexto de la decisión (no como reemplazo).
+        """
+        ...
+
+
+class ImageGeneratorPort(ABC):
+    """Puerto hacia el motor de generación de imágenes (ComfyUI/Flux)."""
+
+    @abstractmethod
+    async def generate(self, prompt: str, negative: str, width: int, height: int) -> str: ...
+
+    @abstractmethod
+    async def unload(self) -> None: ...
+
+    @abstractmethod
+    async def ping(self) -> dict: ...
+
+
+class FileStoragePort(ABC):
+    """Puerto hacia el almacenamiento de archivos."""
+
+    @abstractmethod
+    def save_upload(self, content: bytes, filename: str, book_id: str) -> str: ...
+
+    @abstractmethod
+    def read_file(self, path: str) -> str: ...
+
+    def save_bytes(self, filename: str, data: bytes, content_type: str = "application/octet-stream") -> str:
+        """Guarda bytes directamente en outputs_dir. Retorna la ruta relativa."""
+        ...
+
+    def save_file(self, src_path: str, dest_filename: str) -> str:
+        """Copia un archivo temporal a outputs_dir. Retorna la ruta relativa."""
+        ...
+
+
+# ── Configuración dinámica ────────────────────────────────────────────────
+
+class LlmConfigPort(ABC):
+    """Puerto para leer y cambiar la configuración del LLM en caliente."""
+
+    @abstractmethod
+    async def get_mode(self) -> LlmMode: ...
+
+    @abstractmethod
+    async def set_mode(self, mode: LlmMode) -> None: ...
+
+    @abstractmethod
+    async def get_config(self) -> OllamaConfig: ...
+
+
+class GpuStatePort(ABC):
+    """Puerto para leer y escribir el estado de la GPU."""
+
+    @abstractmethod
+    async def get_state(self) -> GpuState: ...
+
+    @abstractmethod
+    async def set_owner(self, owner) -> None: ...
+
+    @abstractmethod
+    async def set_idle(self) -> None: ...
+
+
+class SetupStatePort(ABC):
+    """Puerto para el estado del setup inicial."""
+
+    @abstractmethod
+    async def get_state(self) -> SetupState: ...
+
+    @abstractmethod
+    async def set_phase(self, phase: str) -> None: ...
+
+    @abstractmethod
+    async def mark_ollama_ready(self) -> None: ...
+
+    @abstractmethod
+    async def mark_flux_ready(self) -> None: ...
+
+    @abstractmethod
+    async def mark_complete(self) -> None: ...
+
+    @abstractmethod
+    async def reset(self) -> None: ...

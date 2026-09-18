@@ -1,0 +1,10 @@
+# BookMerch — rutas extra de modelos para ComfyUI
+# Los modelos se descargan en ./models/{unet,vae,clip}/
+# Este archivo le dice a ComfyUI dónde buscarlos.
+bookmerch:
+  base_path: /opt/ComfyUI/models
+  unet: unet/
+  vae: vae/
+  clip: clip/
+  checkpoints: checkpoints/
+  loras: loras/

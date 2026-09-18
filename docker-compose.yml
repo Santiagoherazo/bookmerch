@@ -1,0 +1,489 @@
+# ─────────────────────────────────────────────────────────────────────────
+#  BookMerch v38 — stack local GPU (RTX 4050 + Docker Desktop Windows)
+#
+#  Orden de arranque garantizado:
+#    redis (healthy) →  ollama (healthy)  →  model-downloader
+#                   ↘                    ↗
+#                    comfyui (healthy)  →  gpu-worker → backend → frontend
+# ─────────────────────────────────────────────────────────────────────────
+
+services:
+
+  # ── 0. MinIO — Object Storage para imágenes ──────────────────────────────
+  minio:
+    # v62 (auditoría, deploy): Docker Hub rate-limita el pull anónimo de
+    # minio/minio → falla con "repository does not exist". quay.io es el
+    # registro oficial alternativo de MinIO y no tiene el límite.
+    image: quay.io/minio/minio:latest
+    container_name: bookmerch-minio
+    restart: unless-stopped
+    command: server /data --console-address ":9001"
+    ports:
+      - "127.0.0.1:9002:9000"   # API S3 (9002 en host para no colisionar con gateway:9000) — solo localhost
+      - "127.0.0.1:9003:9001"   # Consola web MinIO — solo localhost
+    volumes:
+      - minio_data:/data
+    environment:
+      MINIO_ROOT_USER:     ${MINIO_ACCESS_KEY:-bookmerch}
+      MINIO_ROOT_PASSWORD: ${MINIO_SECRET_KEY:-bookmerch123}
+    networks: [bookmerch]
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+          cpus: '0.5'
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:9000/minio/health/live || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+
+  # ── 1. Redis ──────────────────────────────────────────────────────────────
+  redis:
+    image: redis:7-alpine
+    container_name: bookmerch-redis
+    restart: unless-stopped
+    # Limitar Redis a 256 MB — suficiente para colas de jobs y logs
+    # Libera RAM para el sistema y los modelos en RAM compartida
+    command: redis-server --maxmemory 256mb --maxmemory-policy allkeys-lru --save "" --appendonly no
+    volumes:
+      - redis_data:/data
+    networks: [bookmerch]
+    deploy:
+      resources:
+        limits:
+          memory: 384M
+          cpus: '0.5'
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+
+  # ── 1b. PostgreSQL — persistencia permanente ─────────────────────────────
+  postgres:
+    image: postgres:16-alpine
+    container_name: bookmerch-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB:       bookmerch
+      POSTGRES_USER:     bookmerch
+      # SEG-2 FIX: ⚠️  Definir POSTGRES_PASSWORD en .env antes del deploy.
+      # El default "bookmerch" es igual al username — contraseña trivialmente predecible.
+      # Generar con: openssl rand -base64 24  (y actualizar POSTGRES_URL en .env también)
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-bookmerch}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    networks: [bookmerch]
+    deploy:
+      resources:
+        limits:
+          memory: 768M
+          cpus: '1'
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U bookmerch -d bookmerch"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 15s
+
+  # ── 2. Ollama ─────────────────────────────────────────────────────────────
+  ollama:
+    image: ollama/ollama:latest
+    container_name: bookmerch-ollama
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:11434:11434"   # v62 (auditoría): solo localhost — Ollama NO se expone a la red
+    volumes:
+      - ollama_data:/root/.ollama
+    environment:
+      - OLLAMA_KEEP_ALIVE=0
+      - OLLAMA_MAX_LOADED_MODELS=1
+      - OLLAMA_NUM_PARALLEL=1
+      # OLLAMA_GPU_OVERHEAD: reservar 512 MB para el OS de GPU — evita OOM al compartir con ComfyUI
+      - OLLAMA_GPU_OVERHEAD=536870912
+      - OLLAMA_NUM_GPU=${OLLAMA_NUM_GPU:-99}
+      - OLLAMA_MAX_QUEUE=1
+      - OLLAMA_FLASH_ATTENTION=1
+      # KV cache en Q8 en lugar de fp16: ahorra ~300 MB VRAM en contextos largos
+      - OLLAMA_KV_CACHE_TYPE=q8_0
+    deploy:
+      resources:
+        limits:
+          memory: 6G
+          cpus: '3'
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    networks: [bookmerch]
+    healthcheck:
+      test: ["CMD-SHELL", "ollama list > /dev/null 2>&1 || exit 1"]
+      interval: 10s
+      timeout: 10s
+      retries: 20
+      start_period: 60s
+
+  # ── 3. ComfyUI ────────────────────────────────────────────────────────────
+  comfyui:
+    image: ghcr.io/ai-dock/comfyui:latest-cuda
+    container_name: bookmerch-comfyui
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8188:18188"   # v62 (auditoría): solo localhost — ComfyUI NO se expone a la red
+    volumes:
+      - ./models:/opt/ComfyUI/models
+      - ./comfyui/custom_nodes:/opt/ComfyUI/custom_nodes
+      - ./comfyui/extra_model_paths.yaml:/opt/ComfyUI/extra_model_paths.yaml
+      - ./outputs:/opt/ComfyUI/output
+      - ./comfyui/provisioning.sh:/opt/ai-dock/bin/provisioning.sh
+    environment:
+      - COMFYUI_EXTRA_ARGS=${COMFYUI_CPU_FLAG:-}
+      # --cpu-vae: VAEDecode/Encode en CPU — evita OOM en GPUs de 6 GB (crítico con Flux 1024px)
+      # --lowvram: gestión agresiva de VRAM — descarga capas no usadas entre steps
+      # --disable-xformers: xformers no está disponible en la imagen ai-dock; evita error silencioso
+      # --fp8_e4m3fn-unet: pesos UNet en fp8 durante inferencia — ahorra ~400 MB VRAM sin pérdida visible
+      - COMFYUI_ARGS=--listen 0.0.0.0 --lowvram --cpu-vae --disable-xformers --fp8_e4m3fn-unet --extra-model-paths-config /opt/ComfyUI/extra_model_paths.yaml
+      - DIRECT_ADDRESS=0.0.0.0
+      - DIRECT_ADDRESS_GET_WAN=false
+      - WEB_ENABLE_AUTH=false
+      - CF_QUICK_TUNNELS=false
+      - GPU_MODE=${GPU_MODE:-auto}
+      # Umbral de VRAM libre para alertas en el adapter (MB). Con 6 GB GPU → 1200 MB
+      - VRAM_WARNING_MB=${VRAM_WARNING_MB:-1200}
+    shm_size: '2gb'
+    deploy:
+      resources:
+        limits:
+          # v60: con 16GB físicos y WSL2 en 12GB, no hay margen para subir
+          # mucho más este límite sin arriesgar que la VM entera se quede
+          # sin memoria (el problema original que veníamos persiguiendo).
+          # 8G es un término medio: más headroom que los 6G que causaban el
+          # OOM-kill visto en logs, sin acercarse tanto al techo de la VM.
+          # La solución real es reducir el footprint de ComfyUI (T5 en GGUF
+          # cuantizado en vez de fp8 — ver conversación) o subir RAM física.
+          memory: 8G
+          cpus: '3'
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    networks: [bookmerch]
+    depends_on:
+      ollama:
+        condition: service_started
+        # No hace falta que Ollama esté "healthy", solo que ya haya arrancado
+        # — el objetivo es que ComfyUI (imagen CUDA pesada, carga PyTorch) no
+        # inicialice al mismo instante que Ollama, para no duplicar el pico
+        # de CPU/RAM del arranque en frío de los dos a la vez.
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:18188/system_stats || exit 1"]
+      interval: 15s
+      timeout: 10s
+      retries: 24
+      start_period: 180s
+
+  # ── 4. Descargador de modelos ─────────────────────────────────────────────
+  model-downloader:
+    build:
+      context: ./scripts
+    container_name: bookmerch-downloader
+    restart: on-failure
+    volumes:
+      - ./models:/models
+      - ./comfyui/custom_nodes:/custom_nodes
+      - ./logs:/logs
+    environment:
+      - OLLAMA_URL=http://ollama:11434
+      - OLLAMA_MODEL=${OLLAMA_MODEL:-llama3.2:3b}
+      - OLLAMA_VISION_MODEL=${OLLAMA_VISION_MODEL:-llava:7b}
+      - COMFYUI_URL=http://comfyui:18188
+      - PYTHONUNBUFFERED=1
+      # BUG FIX: REDIS_URL y LOG_DIR faltaban — download_models.py los usa para
+      # publicar el estado del setup (setup:ready, setup:ollama_ready, etc.) en Redis
+      # y escribir logs. Sin REDIS_URL usa el default redis://redis:6379 (OK en Docker),
+      # pero sin LOG_DIR los logs iban a /logs sin garantía de que existiera el volumen.
+      - REDIS_URL=redis://redis:6379
+      - LOG_DIR=/logs
+      # v62 (auditoría, Fase 4): HF_TOKEN no pasaba al contenedor (cae a descargas
+      # ANÓNIMAS → rate-limit de HuggingFace y reinicios constantes del downloader).
+      # Tomar la variable desde el .env del proyecto para descargas autenticadas.
+      - HF_TOKEN=${HF_TOKEN:-}
+    depends_on:
+      redis:
+        condition: service_healthy
+      ollama:
+        condition: service_healthy
+      comfyui:
+        condition: service_healthy
+      # FIX v38-MED: añadir dependencia de postgres para evitar condición de carrera
+      # si el worker usa datos de BD inmediatamente al arrancar tras el downloader.
+      postgres:
+        condition: service_healthy
+    networks: [bookmerch]
+    deploy:
+      resources:
+        limits:
+          # v62 (auditoría, Fase 4): 512M resultaba insuficiente para el descargador
+          # paralelo de huggingface_hub (crash del proceso → restart: on-failure en loop).
+          memory: 1024M
+          cpus: '0.5'
+
+  # ── 5. GPU Worker ──────────────────────────────────────────────────────────
+  # ── 5.5. Orquestador de modelos IA (Ollama + ComfyUI/Flux) ────────────────
+  orchestrator:
+    build:
+      context: ./orchestrator
+    container_name: bookmerch-orchestrator
+    restart: unless-stopped
+    volumes:
+      - ./outputs:/app/outputs
+      - ./orchestrator:/app
+      - ./logs:/logs
+    environment:
+      OLLAMA_LOCAL_URL:    http://ollama:11434
+      OLLAMA_LOCAL_TOKEN:  ""
+      OLLAMA_REMOTE_URL:   ${OLLAMA_REMOTE_URL:-https://llm.santiagoherazo.ddns.net}
+      OLLAMA_REMOTE_TOKEN: ${OLLAMA_REMOTE_TOKEN}
+      OLLAMA_MODEL:        ${OLLAMA_MODEL:-llama3.2:3b}
+      COMFYUI_URL:         http://comfyui:18188
+      FLUX_MODEL:          ${FLUX_MODEL:-flux1-schnell-Q4_K_S.gguf}
+      FLUX_CLIP_T5_GGUF:   ${FLUX_CLIP_T5_GGUF:-t5-v1_1-xxl-encoder-Q5_K_M.gguf}
+      LLM_DEFAULT_MODE:    ${LLM_DEFAULT_MODE:-local}
+      ORCH_BATCH_WINDOW_S: ${ORCH_BATCH_WINDOW_S:-0.75}
+      REDIS_URL:           redis://redis:6379
+      OUTPUTS_DIR:         /app/outputs
+      LOG_DIR:             /logs
+      PYTHONUNBUFFERED:    "1"
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+          cpus: '0.5'
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8500/health', timeout=5)\" || exit 1"]
+      interval: 10s
+      timeout: 10s
+      retries: 30
+      start_period: 30s
+    depends_on:
+      redis:
+        condition: service_healthy
+      ollama:
+        condition: service_healthy
+      comfyui:
+        condition: service_healthy
+    networks: [bookmerch]
+
+  gpu-worker:
+    build:
+      context: ./backend
+    container_name: bookmerch-gpu-worker
+    restart: unless-stopped
+    command: python worker/gpu_worker.py
+    volumes:
+      - ./uploads:/app/uploads
+      - ./outputs:/app/outputs
+      - ./backend:/app
+      - ./logs:/logs
+      # OPT-V2 (auditoría): socket de Docker para que el worker reinicie
+      # ComfyUI al terminar cada generación y libere la ~7.5 GB de RAM que
+      # retiene en caché (sin esto el host se cuelga por swap). Solo local.
+      - /var/run/docker.sock:/var/run/docker.sock
+    environment:
+      OLLAMA_LOCAL_URL:    http://ollama:11434
+      OLLAMA_LOCAL_TOKEN:  ""
+      OLLAMA_REMOTE_URL:   ${OLLAMA_REMOTE_URL:-https://llm.santiagoherazo.ddns.net}
+      OLLAMA_REMOTE_TOKEN: ${OLLAMA_REMOTE_TOKEN}  # FIX v38-CRIT: token eliminado como fallback — definir en .env
+      OLLAMA_MODEL:        ${OLLAMA_MODEL:-llama3.2:3b}
+      OLLAMA_VISION_MODEL: ${OLLAMA_VISION_MODEL:-llava:7b}
+      COMFYUI_URL:         http://comfyui:18188
+      FLUX_MODEL:          ${FLUX_MODEL:-flux1-schnell-Q4_K_S.gguf}
+      ORCHESTRATOR_URL:    http://orchestrator:8500
+      PRINT_SIZE:          ${PRINT_SIZE:-1024}
+      FLUX_STEPS:          ${FLUX_STEPS:-4}
+      REDIS_URL:           redis://redis:6379
+      LOG_DIR:             /logs
+      GPU_MODE:            ${GPU_MODE:-auto}
+      PYTHONUNBUFFERED:    "1"
+      OUTPUTS_DIR:         /app/outputs
+      MINIO_ENDPOINT:      minio:9000
+      MINIO_ACCESS_KEY:    ${MINIO_ACCESS_KEY:-bookmerch}
+      MINIO_SECRET_KEY:    ${MINIO_SECRET_KEY:-bookmerch123}
+      MINIO_BUCKET:        ${MINIO_BUCKET:-bookmerch}
+      POSTGRES_URL:          ${POSTGRES_URL:-postgresql://bookmerch:bookmerch@postgres:5432/bookmerch}
+      GARMENT_TEMPLATES_DIR: /app/assets/garments  # ALTO-2 FIX: sincronizar con backend (v48 MADWAYS)
+      MAX_PDF_PAGES:         ${MAX_PDF_PAGES:-50}  # BUG-NUEVO-D FIX: faltaba — worker usa settings.max_pdf_pages en LocalFileStorageAdapter
+    deploy:
+      resources:
+        limits:
+          memory: 2G
+          cpus: '1.5'
+    depends_on:
+      redis:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+      ollama:
+        condition: service_healthy
+      comfyui:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+      orchestrator:
+        condition: service_healthy
+      model-downloader:
+        # NOTA: antes era `condition: service_completed_successfully`, pero
+        # esa condición específica de Compose dispara un bug de la API de
+        # Docker Desktop (500 Internal Server Error al consultar el estado
+        # del contenedor recién terminado) en ciertas instalaciones Windows.
+        # gpu_worker.py YA tiene su propia espera robusta por Redis
+        # (wait_for_setup(), hasta 30 min, poll cada 2s) que cumple la misma
+        # garantía a nivel de aplicación — así que acá alcanza con
+        # `service_started` para no depender de ese chequeo de Compose.
+        condition: service_started
+    networks: [bookmerch]
+
+  # ── 6. Backend FastAPI ────────────────────────────────────────────────────
+  backend:
+    build:
+      context: ./backend
+    container_name: bookmerch-backend
+    restart: unless-stopped
+    # 2 workers: el Ryzen 5 8645HS tiene capacidad, pero más de 2 compite con GPU-worker y Ollama
+    # --limit-concurrency: evita acumulación de requests mientras la GPU está ocupada
+    # Fase 4 (auditoría, hallazgo #20): el Dockerfile corre `alembic upgrade head`, pero
+    # este compose lo sobreescribía con uvicorn puro → las migraciones nunca se ejecutaban.
+    # Ahora: upgrade con fallback a `alembic stamp head` (DB existente creada por create_all
+    # falla en upgrade porque las tablas ya existen → se marca head; DB fresca las aplica).
+    command: sh -c "alembic upgrade head || alembic stamp head; uvicorn main:app --host 0.0.0.0 --port 8000 --workers 2 --limit-concurrency 20 --backlog 10"
+    volumes:
+      - ./uploads:/app/uploads
+      - ./outputs:/app/outputs
+      - ./backend:/app
+      - ./logs:/logs
+    environment:
+      OLLAMA_LOCAL_URL:    http://ollama:11434
+      OLLAMA_LOCAL_TOKEN:  ""
+      OLLAMA_REMOTE_URL:   ${OLLAMA_REMOTE_URL:-https://llm.santiagoherazo.ddns.net}
+      OLLAMA_REMOTE_TOKEN: ${OLLAMA_REMOTE_TOKEN}  # FIX v38-CRIT: token eliminado como fallback — definir en .env
+      OLLAMA_MODEL:        ${OLLAMA_MODEL:-llama3.2:3b}
+      OLLAMA_VISION_MODEL: ${OLLAMA_VISION_MODEL:-llava:7b}
+      COMFYUI_URL:         http://comfyui:18188
+      FLUX_MODEL:          ${FLUX_MODEL:-flux1-schnell-Q4_K_S.gguf}
+      PRINT_SIZE:          ${PRINT_SIZE:-1024}
+      FLUX_STEPS:          ${FLUX_STEPS:-4}
+      MAX_PDF_PAGES:       ${MAX_PDF_PAGES:-50}
+      REDIS_URL:           redis://redis:6379
+      LOG_DIR:             /logs
+      GPU_MODE:            ${GPU_MODE:-auto}
+      PYTHONUNBUFFERED:    "1"
+      MINIO_ENDPOINT:      minio:9000
+      MINIO_ACCESS_KEY:    ${MINIO_ACCESS_KEY:-bookmerch}
+      MINIO_SECRET_KEY:    ${MINIO_SECRET_KEY:-bookmerch123}
+      MINIO_BUCKET:        ${MINIO_BUCKET:-bookmerch}
+      POSTGRES_URL:          ${POSTGRES_URL:-postgresql://bookmerch:bookmerch@postgres:5432/bookmerch}
+      ALLOWED_ORIGINS:     http://localhost:3000,http://localhost:9000,http://localhost:80,http://localhost
+      GARMENT_TEMPLATES_DIR: /app/assets/garments  # v48 MADWAYS
+      OUTPUTS_DIR:           /app/outputs  # BUG-NUEVO-E FIX: sincronizar con gpu-worker (settings.outputs_dir)
+      BM_BACKUP_DIR:         /app/uploads/knowledge_backups
+      BM_BACKUP_KEEP:        20
+      GENERATE_DEADLINE_SECS:        ${GENERATE_DEADLINE_SECS:-1200}
+    depends_on:
+      redis:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+      ollama:
+        condition: service_healthy
+      comfyui:
+        condition: service_healthy
+      minio:
+        condition: service_started  # non-critical: backend starts even if MinIO is slow
+    networks: [bookmerch]
+    deploy:
+      resources:
+        limits:
+          memory: 1G
+          cpus: '1'
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=5)\" || exit 1"]
+      interval: 10s
+      timeout: 10s
+      retries: 30
+      start_period: 90s
+
+  # ── 7. API Gateway ────────────────────────────────────────────────────────
+  gateway:
+    build:
+      context: ./gateway
+    container_name: bookmerch-gateway
+    restart: unless-stopped
+    ports:
+      - "9000:9000"
+    environment:
+      BACKEND_URL:               http://backend:8000
+      REDIS_URL:                 redis://redis:6379
+      GATEWAY_TIMEOUT_DEFAULT:   ${GATEWAY_TIMEOUT_DEFAULT:-30}
+      # BUG FIX: antes hardcodeado como "1260" ignorando el valor de .env (GATEWAY_TIMEOUT_GENERATE=600)
+      GATEWAY_TIMEOUT_GENERATE:  ${GATEWAY_TIMEOUT_GENERATE:-1260}
+      GATEWAY_TIMEOUT_ANALYZE:   ${GATEWAY_TIMEOUT_ANALYZE:-300}
+      GATEWAY_TIMEOUT_CATALOG:   ${GATEWAY_TIMEOUT_CATALOG:-60}
+      GATEWAY_MAX_RETRIES:       "2"
+      RATE_LIMIT_RPM:            "60"
+      # FIX v38-ALTO-3: sincronizar ALLOWED_ORIGINS con el backend.
+      # El gateway es el proxy que el browser ve, sus cabeceras CORS son las
+      # que aplican. Antes solo tenía localhost:3000 mientras el backend
+      # permitía también localhost:9000 → inconsistencia.
+      ALLOWED_ORIGINS:           http://localhost:3000,http://localhost:9000,http://localhost:80,http://localhost
+    depends_on:
+      backend:
+        condition: service_healthy
+    networks: [bookmerch]
+    deploy:
+      resources:
+        limits:
+          memory: 384M
+          cpus: '0.5'
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:9000/health', timeout=5)\" || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+
+  # ── 8. Frontend ───────────────────────────────────────────────────────────
+  frontend:
+    build:
+      context: ./frontend_flutter
+      dockerfile: Dockerfile
+      # network: host permite que el build acceda a internet directamente
+      # bajo WSL2 evita el doble NAT que causa timeouts al descargar el SDK de Flutter
+      network: host
+    container_name: bookmerch-frontend
+    restart: unless-stopped
+    ports:
+      - "3000:80"
+    depends_on:
+      backend:
+        condition: service_started
+    networks: [bookmerch]
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+          cpus: '0.25'
+
+volumes:
+  redis_data:
+  postgres_data:
+  ollama_data:
+  minio_data:
+
+networks:
+  bookmerch:
+    driver: bridge

@@ -1,0 +1,13 @@
+# ─────────────────────────────────────────────────────────────────────────
+#  Dockerfile.fallback — Solo Nginx con el build pre-compilado
+#
+#  USO: Si el build de Flutter falla por red, compila localmente:
+#    flutter build web --release --pwa-strategy=none
+#  Luego usa este Dockerfile:
+#    docker build -f Dockerfile.fallback -t bookmerch-frontend .
+# ─────────────────────────────────────────────────────────────────────────
+FROM nginx:1.27-alpine
+COPY build/web /usr/share/nginx/html
+COPY nginx.conf /etc/nginx/conf.d/default.conf
+EXPOSE 80
+CMD ["nginx", "-g", "daemon off;"]

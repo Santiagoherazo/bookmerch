@@ -1,0 +1,1666 @@
+#!/usr/bin/env python3
+"""
+BookMerch — GPU Worker.
+
+Unico proceso que toca la GPU. Comparte la VRAM entre Ollama (LLM)
+y ComfyUI (Flux): NUNCA ambos activos al mismo tiempo.
+
+Flujo por job:
+  ANALYZE  -> liberar Flux -> cargar Ollama -> analizar -> descargar Ollama
+  GENERATE -> refinar prompt (Ollama) -> liberar Ollama -> generar (Flux) -> descargar Flux
+
+Logging:
+  - Cada job tiene un JOB_ID y STEP_ID unicos
+  - Todo se guarda en /logs/bookmerch_worker.log (rotado 10 MB x 5)
+  - Errores criticos en /logs/bookmerch_worker.errors.log
+  - La ultima linea de log se publica en Redis (log:worker:last_line)
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import sys
+import time
+from pathlib import Path as _Path   # FIX: necesario para _design_dir en handle_generate
+
+import httpx
+
+# ── Ajustar sys.path para imports del backend ─────────────────────────────
+_WORKER_DIR  = os.path.dirname(os.path.abspath(__file__))
+_BACKEND_DIR = os.path.dirname(_WORKER_DIR)
+sys.path.insert(0, _BACKEND_DIR)
+
+# ── Logger ────────────────────────────────────────────────────────────────
+from bm_logger import get_logger
+from core.use_cases.blueprint_integration import (
+    blueprint_from_job_field,
+    enrich_prompt_with_blueprint,
+    enrich_negative_with_blueprint,
+    get_blueprint_context_for_refine,
+)
+from core.use_cases.layer_compositor import LayerCompositor as _LayerCompositor
+
+REDIS_URL = os.getenv("REDIS_URL", "redis://redis:6379")
+LOG_DIR   = os.getenv("LOG_DIR",   "/logs")
+
+L = get_logger("worker", log_dir=LOG_DIR, redis_url=REDIS_URL)
+
+# ── Imports del backend ───────────────────────────────────────────────────
+from container import get_worker_container as get_container
+from config import settings
+from core.domain.entities import BookStatus, DesignStatus, GpuOwner, JobType
+
+# ── Configuracion ─────────────────────────────────────────────────────────
+OLLAMA_URL   = os.getenv("OLLAMA_LOCAL_URL", "http://ollama:11434")
+COMFYUI_URL  = os.getenv("COMFYUI_URL",      "http://comfyui:18188")
+OLLAMA_MODEL = os.getenv("OLLAMA_MODEL",     "llama3.1:8b")
+
+
+# ══════════════════════════════════════════════════════════════════════════
+#  HANDLER — ANALYZE
+# ══════════════════════════════════════════════════════════════════════════
+
+async def handle_analyze(job, c) -> None:
+    book_id  = job.book_id
+    job_ctx  = f"job={job.id} book={book_id}"
+
+    # v58.4: session_id explícito por análisis — deja trazabilidad clara de que
+    # cada libro arranca una sesión creativa propia, sin relación con análisis
+    # anteriores de otros libros. No se persiste como estado compartido en
+    # ningún lado; existe solo para logging y para futura auditoría si hace falta.
+    import uuid as _uuid_session
+    session_id = str(_uuid_session.uuid4())[:8]
+    L.phase(f"ANALYZE — {job_ctx} session={session_id}")
+    L.info(
+        f"Nueva sesión creativa independiente (session={session_id}) — "
+        f"sin contexto de análisis previos de otros libros. El few-shot learning "
+        f"de Gemini Teacher solo aplicará si existe historial para EL MISMO género "
+        f"de este libro específico."
+    )
+
+    with L.step("validate_book"):
+        book = c.book_repo.find_by_id(book_id)
+        if not book:
+            L.warn(f"Libro {book_id} no encontrado en DB — descartando job")
+            return
+        L.ok(f"Libro encontrado: id={book_id} filename={book.filename!r}")
+
+    try:
+        # ── Paso 1: extraer texto del PDF/EPUB ───────────────────────────
+        with L.step("extract_text"):
+            c.book_repo.update_status(book_id, BookStatus.EXTRACTING, progress=10)
+            L.info(f"Extrayendo texto de: {getattr(book, 'path', '?')}")
+            t0   = time.monotonic()
+            text = c.storage.read_file(book.path)
+            elapsed = time.monotonic() - t0
+            L.ok(f"Texto extraido: {len(text):,} caracteres en {elapsed:.2f}s")
+
+        # ── Paso 2-B: consultar caché SHA-256 (FIX BUG-NEW-13) ───────────
+        content_hash = None
+        cache_hit    = False
+        analysis     = None   # FIX: inicializar para evitar NameError si caché falla
+        ideas        = []     # FIX: inicializar para evitar NameError en web_research/stats
+        try:
+            raw_bytes    = __import__("pathlib").Path(book.path).read_bytes()
+            content_hash = c.cache_repo.compute_hash(raw_bytes)
+            # BUG-9 FIX: usar wrapper sync (set_content_hash, no set_content_hash_async)
+            # El WorkerContainer usa un loop dedicado de background para Postgres.
+            # Llamar a *_async directamente desde el loop del worker causaría
+            # "Task attached to a different loop" — siempre usar métodos sync en el worker.
+            c.book_repo.set_content_hash(book_id, content_hash)
+            # ALTO-4 FIX: usar wrappers síncronos del repo en lugar de _run_sync_worker manual.
+            # AnalysisCacheRepository ahora expone get() y set() síncronos.
+            cached_analysis, cached_ideas = c.cache_repo.get(content_hash)
+            # v58.1: force_regenerate ignora el caché — útil cuando el usuario
+            # sube el mismo libro y quiere ideas/estilos distintos a los anteriores.
+            if getattr(job, "force_regenerate", False):
+                L.info(f"force_regenerate=True — ignorando caché aunque exista (hash={content_hash[:12]}…)")
+            elif cached_analysis and cached_ideas:
+                L.ok(f"Caché hit — hash={content_hash[:12]}… — saltando análisis LLM")
+                cache_hit = True
+                analysis  = cached_analysis
+                ideas     = cached_ideas
+        except Exception as _ce:
+            L.warn(f"Caché lookup falló (no crítico): {_ce}")
+
+        # ── Paso 3: analizar con LLM ──────────────────────────────────────
+        if not cache_hit:
+            with L.step("llm_analyze"):
+                c.book_repo.update_status(book_id, BookStatus.ANALYZING, progress=30)
+                L.info(f"Enviando {len(text):,} chars a Ollama para analisis...")
+                t0 = time.monotonic()
+
+                def _on_chunk_progress(done: int, total: int) -> None:
+                    # v59: la lectura ahora toma varios fragmentos — mapear
+                    # el avance real a la franja 30-60% en vez de un salto
+                    # fijo, para que el usuario vea que sí está progresando
+                    # durante los libros largos (que ahora toman más tiempo
+                    # porque se leen de verdad, no solo los primeros 10k chars).
+                    pct = 30 + int(30 * done / max(total, 1))
+                    try:
+                        c.book_repo.update_status(book_id, BookStatus.ANALYZING, progress=min(pct, 60))
+                    except Exception:
+                        pass
+
+                analysis = await c.llm.analyze_book(text, progress_callback=_on_chunk_progress)
+                elapsed  = time.monotonic() - t0
+                L.ok(f"Analisis completado en {elapsed:.2f}s "
+                     f"(cobertura={getattr(analysis, 'cobertura_pct', '?')}%  "
+                     f"tono_dominante={getattr(analysis, 'tono_dominante', '?')!r})")
+                L.debug(f"  titulo={getattr(analysis, 'titulo', '?')!r}  "
+                        f"temas={getattr(analysis, 'temas', [])[:3]}  "
+                        f"mood={getattr(analysis, 'mood', '?')!r}")
+
+                # v58.7 — Capa A: detectar intensidad ANTES de elegir profesor.
+                # Este es el primer punto del pipeline donde se puede detectar
+                # — el resultado se reutiliza más abajo para ideas/composición/
+                # combinación dentro de esta misma sesión de análisis.
+                from infrastructure.gemini import detect_content_intensity as _detect_intensity0
+                _intensity0 = _detect_intensity0(
+                    genero   = getattr(analysis, "genero", ""),
+                    mood     = getattr(analysis, "mood", ""),
+                    temas    = getattr(analysis, "temas", []),
+                    simbolos = getattr(analysis, "simbolos", []),
+                )
+                _route_to_gemini_analysis = _intensity0["route_to_gemini"]
+                L.info(
+                    f"Detección de intensidad (análisis): {_intensity0['intensidad']} — "
+                    f"{'Gemini Teacher' if _route_to_gemini_analysis else 'Self Teacher'} "
+                    f"— señales: {_intensity0['señales']}"
+                )
+
+                # v58.5/v58.7 — Gemini Teacher (o Self Teacher): evaluar calidad
+                # de EXTRACCIÓN narrativa en background. Solo se envía metadata
+                # ya estructurada (personajes, símbolos, situaciones) — NUNCA
+                # el texto crudo del libro.
+                try:
+                    _analysis_dict_for_teacher = {
+                        "personajes":      getattr(analysis, "personajes", []),
+                        "simbolos":        getattr(analysis, "simbolos", []),
+                        "situaciones":     getattr(analysis, "situaciones", []),
+                        "frases_iconicas": getattr(analysis, "frases_iconicas", []),
+                    }
+                    if _route_to_gemini_analysis:
+                        from infrastructure.gemini import get_teacher as _get_gt_analysis
+                        _gt_analysis = _get_gt_analysis()
+                        if _gt_analysis:
+                            asyncio.create_task(_gt_analysis.evaluate_and_teach_analysis(
+                                analysis_dict = _analysis_dict_for_teacher,
+                                titulo        = getattr(analysis, "titulo", ""),
+                                genero        = getattr(analysis, "genero", ""),
+                            ))
+                            L.info("GeminiTeacher: tarea de evaluación de ANÁLISIS lanzada en background")
+                    else:
+                        from infrastructure.self_teacher import get_self_teacher as _get_st_analysis
+                        _st_analysis = _get_st_analysis()
+                        if _st_analysis:
+                            asyncio.create_task(_st_analysis.evaluate_and_teach_analysis_self(
+                                analysis_dict = _analysis_dict_for_teacher,
+                                titulo        = getattr(analysis, "titulo", ""),
+                                genero        = getattr(analysis, "genero", ""),
+                                chat_fn       = c.llm._chat,
+                            ))
+                            L.info("SelfTeacher: tarea de evaluación de ANÁLISIS lanzada en background (sin Gemini)")
+                except Exception as _gta_err:
+                    L.debug(f"Teacher analysis evaluation setup falló (no crítico): {_gta_err}")
+        else:
+            # cache hit: actualizar status a GENERATING_IDEAS para completar el flujo
+            c.book_repo.update_status(book_id, BookStatus.GENERATING_IDEAS, progress=65)
+
+        # ── Paso 4-A: web research (siempre, incluso en cache_hit sin research) ──
+        # FIX-RESEARCH: enriquecer análisis con contexto cultural real de internet.
+        with L.step("web_research"):
+            if analysis is None:
+                L.warn("Análisis es None (LLM falló o caché vacío) — saltando web research")
+            else:
+                _has_research = bool(getattr(analysis, "web_research", None))
+                if _has_research:
+                    L.ok("Web research ya incluido en el análisis cacheado — saltando")
+                else:
+                    try:
+                        from infrastructure.web_research import research_book as _research_book
+                        L.info(
+                            f"Iniciando web research para '{analysis.titulo}' "
+                            f"por '{analysis.autor}'…"
+                        )
+                        # FIX v58: ejecutar research_book y research_design_trends en paralelo
+                        # research_design_trends busca tendencias actuales de diseño gráfico
+                        # aplicables al género/mood del libro, enriqueciendo el creative brief.
+                        from infrastructure.web_research import research_design_trends as _research_trends
+                        _research, _trends = await asyncio.gather(
+                            _research_book(
+                                titulo=analysis.titulo,
+                                autor=analysis.autor,
+                                genero=getattr(analysis, "genero", ""),
+                                epoca=getattr(analysis, "epoca", ""),
+                            ),
+                            _research_trends(
+                                genero=getattr(analysis, "genero", ""),
+                                temas=getattr(analysis, "temas", [])[:6],
+                                mood=getattr(analysis, "mood", ""),
+                            ),
+                            return_exceptions=True,
+                        )
+                        # Manejar excepciones individuales (research es best-effort)
+                        if isinstance(_research, Exception):
+                            L.warn(f"research_book falló (no crítico): {_research}")
+                            _research = None
+                        if isinstance(_trends, Exception):
+                            L.warn(f"research_design_trends falló (no crítico): {_trends}")
+                            _trends = None
+
+                        if _research is not None and not _research.is_empty():
+                            # FIX v58: inyectar tendencias de diseño en el research object
+                            if _trends and _trends.get("to_prompt"):
+                                # Añadir tendencias al campo referencias_viz para que lleguen al LLM
+                                _trends_snippet = _trends["to_prompt"]
+                                if _trends_snippet not in _research.referencias_viz:
+                                    _research.tendencias_diseno = _trends.get("estilos_graficos", []) + _trends.get("composicion", [])
+                                    L.info(f"Tendencias de diseño inyectadas: {len(_research.tendencias_diseno)} snippets")
+                            analysis.web_research = _research.to_dict()
+                            L.ok(
+                                f"Web research completado — "
+                                f"critica={len(_research.critica_cultural)}  "
+                                f"autor={len(_research.contexto_autor)}  "
+                                f"arte={len(_research.arte_existente)}  "
+                                f"viz={len(_research.referencias_viz)}  "
+                                f"tendencias={len(_research.tendencias_diseno)}"  # FIX v58
+                            )
+                            # Persistir en caché para próximas generaciones
+                            if content_hash:
+                                try:
+                                    _cached_ideas_for_research = ideas if cache_hit else []
+                                    c.cache_repo.set(content_hash, analysis, _cached_ideas_for_research)
+                                    L.info(f"Web research cacheado — hash={content_hash[:12]}…")
+                                except Exception as _cre:
+                                    L.warn(f"Cache update con web_research falló (no crítico): {_cre}")
+                        else:
+                            L.warn("Web research devolvió resultados vacíos — continuando sin él")
+                    except Exception as _re:
+                        L.warn(f"Web research falló (no crítico, continuando): {_re}")
+
+        # ── Paso 4-B: generar ideas de merch ──────────────────────────────
+        with L.step("llm_generate_ideas"):
+            c.book_repo.update_status(book_id, BookStatus.GENERATING_IDEAS, progress=65)
+            client_brief = getattr(job, "client_brief", None) or getattr(book, "client_brief", None)
+            if client_brief:
+                L.info(f"Brief del cliente detectado ({len(client_brief)} chars) — personalizando ideas...")
+            else:
+                L.info("Generando 15 ideas creativas de merch con Ollama...")
+            t0    = time.monotonic()
+            try:
+                from core.use_cases.blueprint_integration import build_blueprint as _build_bp
+                _live_blueprint = _build_bp(analysis)
+                L.info(f"Blueprint generado — modo={_live_blueprint.composition_mode.value}  tono={_live_blueprint.visual_tone.value}")
+            except Exception as _bp_err:
+                _live_blueprint = None
+                L.warn(f"Blueprint no pudo construirse (no crítico): {_bp_err}")
+
+            # ── NarrativeMatrix + PermutationSelector ──────────────────────
+            # Genera semillas de permutación cruzada antes de llamar al LLM.
+            # Transforma ideas genéricas en composiciones con identidad real.
+            _seeds_section: str | None = None
+            try:
+                from core.use_cases.narrative_matrix import NarrativeMatrix as _NarrMatrix
+                from core.use_cases.permutation_selector import PermutationSelector as _PermSel
+
+                _matrix   = _NarrMatrix(analysis)
+                _selector = _PermSel()
+                _all_seeds = _matrix.build(max_seeds=25)
+
+                if _all_seeds:
+                    _selected_seeds = _selector.select(
+                        seeds  = _all_seeds,
+                        n      = 15,
+                        brief  = client_brief or "",
+                        run_id = str(book_id),
+                    )
+                    _seeds_section = _selector.to_prompt_section(
+                        seeds   = _selected_seeds,
+                        titulo  = getattr(analysis, "titulo", ""),
+                        genero  = getattr(analysis, "genero", ""),
+                    )
+                    L.info(
+                        f"NarrativeMatrix: {len(_all_seeds)} semillas candidatas → "
+                        f"{len(_selected_seeds)} seleccionadas ({len(_seeds_section)} chars)"
+                    )
+                else:
+                    L.warn("NarrativeMatrix: sin semillas — análisis insuficiente para permutaciones")
+            except Exception as _nm_err:
+                _seeds_section = None
+                L.warn(f"NarrativeMatrix falló (no crítico, continuando sin semillas): {_nm_err}")
+
+            # v58: buscar referencias visuales en internet justo antes de generar ideas.
+            # Cada generación obtiene referencias frescas — no son cacheadas.
+            _visual_refs_section: str = ""
+            try:
+                from infrastructure.web_research import research_visual_references as _research_viz
+                _visual_refs_section = await _research_viz(
+                    titulo   = getattr(analysis, "titulo", ""),
+                    autor    = getattr(analysis, "autor", ""),
+                    temas    = getattr(analysis, "temas",    [])[:6],
+                    genero   = getattr(analysis, "genero",   ""),
+                    mood     = getattr(analysis, "mood",     ""),
+                    simbolos = getattr(analysis, "simbolos", [])[:4],
+                )
+                if _visual_refs_section:
+                    L.info(f"Referencias visuales obtenidas ({len(_visual_refs_section)} chars) — inyectando en generate_ideas")
+                else:
+                    L.info("research_visual_references: sin resultados útiles — continuando sin ellas")
+            except Exception as _viz_err:
+                L.warn(f"research_visual_references falló (no crítico): {_viz_err}")
+
+            # Inyectar referencias visuales en el narrative_seeds_section
+            # (ya que generate_ideas lo pasa directamente al prompt)
+            _combined_seeds = "\n\n".join(filter(None, [_seeds_section, _visual_refs_section]))
+
+            # v58.4: log explícito del aislamiento de sesión — el few-shot learning
+            # de Gemini Teacher (si existe) SOLO aplicará para el género normalizado
+            # de ESTE libro. Sin contaminación cruzada con géneros distintos.
+            _genero_log = getattr(analysis, "genero", "") or "(sin género detectado)"
+            L.info(
+                f"session={session_id} — generando ideas para género='{_genero_log}' "
+                f"— few-shots (si existen) se filtran estrictamente por este género"
+            )
+
+            ideas = await c.llm.generate_ideas(
+                analysis,
+                client_brief           = client_brief,
+                blueprint              = _live_blueprint,
+                narrative_seeds_section= _combined_seeds or None,
+            )
+
+            # v58.6 — CAPA A: detección de intensidad ANTES de decidir el
+            # profesor a usar. Esto se ejecuta siempre (es local, sin red),
+            # y determina si esta sesión rutea a Gemini Teacher (normal) o
+            # a Self Teacher (contenido que Gemini bloquearía de todos modos).
+            from infrastructure.gemini import detect_content_intensity as _detect_intensity
+            _intensity = _detect_intensity(
+                genero   = getattr(analysis, "genero", ""),
+                mood     = getattr(analysis, "mood", ""),
+                temas    = getattr(analysis, "temas", []),
+                simbolos = getattr(analysis, "simbolos", []),
+            )
+            _route_to_gemini = _intensity["route_to_gemini"]
+            L.info(
+                f"Detección de intensidad: {_intensity['intensidad']} — "
+                f"{'Gemini Teacher' if _route_to_gemini else 'Self Teacher (Ollama auto-crítica)'} "
+                f"— señales: {_intensity['señales']}"
+            )
+
+            # v58 — Gemini Teacher (o Self Teacher, según ruteo): evaluar ideas
+            # en background (non-blocking). Si detecta baja calidad, genera
+            # ejemplos ideales que mejorarán las próximas generaciones.
+            # No afecta latencia — ambos corren como asyncio.create_task.
+            if ideas:
+                try:
+                    import json as _json
+                    _ideas_json = _json.dumps(
+                        [{"nombre": i.nombre, "tipo": i.tipo,
+                          "descripcion": i.descripcion,
+                          "prompt_en": getattr(i, "prompt_en", "")[:200]}
+                         for i in ideas[:5]],
+                        ensure_ascii=False
+                    )
+
+                    if _route_to_gemini:
+                        from infrastructure.gemini import get_teacher as _get_gt
+                        _gt = _get_gt()
+                        if _gt and _gt._db._path.parent.exists():
+                            asyncio.create_task(_gt.evaluate_and_teach_ideas(
+                                ideas_json = _ideas_json,
+                                genero     = getattr(analysis, "genero", ""),
+                                mood       = getattr(analysis, "mood", ""),
+                                titulo     = getattr(analysis, "titulo", ""),
+                            ))
+                            L.info("GeminiTeacher: tarea de evaluación lanzada en background")
+                    else:
+                        # v58.6 — Capa B: contenido de intensidad alta, Ollama
+                        # se autoevalúa sin pasar por ningún filtro externo.
+                        from infrastructure.self_teacher import get_self_teacher as _get_st
+                        _st = _get_st()
+                        if _st:
+                            asyncio.create_task(_st.evaluate_and_teach_ideas_self(
+                                ideas_json = _ideas_json,
+                                genero     = getattr(analysis, "genero", ""),
+                                mood       = getattr(analysis, "mood", ""),
+                                titulo     = getattr(analysis, "titulo", ""),
+                                chat_fn    = c.llm._chat,
+                            ))
+                            L.info("SelfTeacher: tarea de auto-evaluación lanzada en background (sin Gemini)")
+                except Exception as _gte_route:
+                    L.debug(f"Teacher routing setup falló (no crítico): {_gte_route}")
+
+            # v58.7: composición y combinación ahora también rutean entre
+            # Gemini Teacher y Self Teacher, igual que ideas y refine —
+            # consistencia completa del sistema de 3 capas en todos los
+            # puntos donde se evalúa contenido potencialmente sensible.
+            if ideas:
+                try:
+                    # v58.3: evaluar específicamente el campo "composicion" —
+                    # el usuario reportó que Ollama es bueno en concepto pero
+                    # vago describiendo distribución espacial. Tarea separada
+                    # porque el criterio de evaluación es distinto (proporciones,
+                    # jerarquía visual) al de las ideas en general.
+                    _comp_data = [
+                        {"nombre": i.nombre, "tipo": i.tipo, "composicion": getattr(i, "composicion", "")}
+                        for i in ideas[:8] if getattr(i, "composicion", "")
+                    ]
+
+                    if _comp_data:
+                        if _route_to_gemini:
+                            from infrastructure.gemini import get_teacher as _get_gt
+                            _gt = _get_gt()
+                            if _gt and _gt._db._path.parent.exists():
+                                asyncio.create_task(_gt.evaluate_and_teach_composition(
+                                    ideas_with_composicion = _comp_data,
+                                    genero                 = getattr(analysis, "genero", ""),
+                                    titulo                 = getattr(analysis, "titulo", ""),
+                                ))
+                                L.info("GeminiTeacher: tarea de evaluación de COMPOSICIÓN lanzada en background")
+                        else:
+                            from infrastructure.self_teacher import get_self_teacher as _get_st_comp
+                            _st_comp = _get_st_comp()
+                            if _st_comp:
+                                asyncio.create_task(_st_comp.evaluate_and_teach_composition_self(
+                                    ideas_with_composicion = _comp_data,
+                                    genero                 = getattr(analysis, "genero", ""),
+                                    titulo                 = getattr(analysis, "titulo", ""),
+                                    chat_fn                = c.llm._chat,
+                                ))
+                                L.info("SelfTeacher: tarea de evaluación de COMPOSICIÓN lanzada en background (sin Gemini)")
+
+                    # v58.5: evaluar combinación de elementos narrativos —
+                    # "cómo el prompt combina personaje+símbolo+situación
+                    # del libro" que el usuario pidió enseñar explícitamente.
+                    # Solo se evalúan 2 ideas representativas del lote (no las
+                    # 8) — evaluar todas sería redundante y más costo de API
+                    # sin ganancia real de señal.
+                    if _route_to_gemini:
+                        from infrastructure.gemini import get_teacher as _get_gt_combo
+                        _gt_combo = _get_gt_combo()
+                        if _gt_combo:
+                            for _idea_sample in ideas[:2]:
+                                if getattr(_idea_sample, "fuente_narrativa", "") and getattr(_idea_sample, "elemento_central", ""):
+                                    asyncio.create_task(_gt_combo.evaluate_and_teach_combinations(
+                                        idea_nombre      = _idea_sample.nombre,
+                                        fuente_narrativa = _idea_sample.fuente_narrativa,
+                                        elemento_central = _idea_sample.elemento_central,
+                                        genero           = getattr(analysis, "genero", ""),
+                                        titulo           = getattr(analysis, "titulo", ""),
+                                    ))
+                            L.info("GeminiTeacher: tareas de evaluación de COMBINACIÓN lanzadas en background")
+                    else:
+                        from infrastructure.self_teacher import get_self_teacher as _get_st_combo
+                        _st_combo = _get_st_combo()
+                        if _st_combo:
+                            for _idea_sample in ideas[:2]:
+                                if getattr(_idea_sample, "fuente_narrativa", "") and getattr(_idea_sample, "elemento_central", ""):
+                                    asyncio.create_task(_st_combo.evaluate_and_teach_combinations_self(
+                                        idea_nombre      = _idea_sample.nombre,
+                                        fuente_narrativa = _idea_sample.fuente_narrativa,
+                                        elemento_central = _idea_sample.elemento_central,
+                                        genero           = getattr(analysis, "genero", ""),
+                                        titulo           = getattr(analysis, "titulo", ""),
+                                        chat_fn          = c.llm._chat,
+                                    ))
+                            L.info("SelfTeacher: tareas de evaluación de COMBINACIÓN lanzadas en background (sin Gemini)")
+                except Exception as _gte:
+                    L.debug(f"Teacher background task setup: {_gte}")
+            elapsed = time.monotonic() - t0
+            L.ok(f"{len(ideas)} ideas generadas en {elapsed:.2f}s")
+            if not ideas:
+                raise RuntimeError(
+                    "Ollama devolvio 0 ideas — respuesta JSON truncada o vacia. "
+                    "Intenta de nuevo; si persiste, usa un libro mas corto."
+                )
+            for idx, idea in enumerate(ideas[:3]):
+                L.debug(f"  idea[{idx}]: nombre={idea.nombre!r}  tipo={idea.tipo!r}")
+
+            # Guardar en caché (incluye el web_research recién obtenido)
+            if content_hash:
+                try:
+                    c.cache_repo.set(content_hash, analysis, ideas)
+                    L.ok(f"Caché guardada — hash={content_hash[:12]}…")
+                except Exception as _cs:
+                    L.warn(f"Caché write falló (no crítico): {_cs}")
+
+        # ── Paso 5: guardar en DB ─────────────────────────────────────────
+        with L.step("save_analysis"):
+            c.book_repo.update_analysis(book_id, analysis, ideas)
+            L.ok(f"Analisis guardado en DB — book_id={book_id}")
+
+        # ── Paso 6: trackear ideas en estadísticas ─────────────────────────
+        try:
+            import redis as _redis_lib
+            _r = _redis_lib.from_url(REDIS_URL, decode_responses=True,
+                                     socket_connect_timeout=3, socket_timeout=5)
+            pipe = _r.pipeline()
+            for idea in ideas:
+                nombre = getattr(idea, "nombre", "") or ""
+                tipo   = getattr(idea, "tipo",   "") or ""
+                if nombre:
+                    pipe.zincrby("stats:ideas:generated", 1, nombre)
+                if tipo:
+                    pipe.hincrby("stats:ideas:types:generated", tipo, 1)
+            pipe.incrby("stats:ideas:total_generated", len(ideas))
+            pipe.execute()
+            L.debug(f"Stats: {len(ideas)} ideas trackeadas en Redis")
+        except Exception as _stats_err:
+            L.warn(f"Stats tracking falló (no crítico): {_stats_err}")
+
+    except Exception as e:
+        L.error(f"ERROR en ANALYZE book={book_id}: {type(e).__name__}: {e}", exc=e)
+        try:
+            c.book_repo.update_error(book_id, str(e))
+        except Exception as db_err:
+            L.error(f"  Ademas fallo update_error en DB: {db_err}")
+        # FIX v38-ALTO: re-lanzar para que el loop principal incremente jobs_failed
+        raise
+    finally:
+        # La liberación de VRAM ahora la decide el orquestador (solo swapea
+        # cuando el próximo lote en cola necesita el otro modelo) — acá solo
+        # queda marcar el status como idle para el panel de monitoreo.
+        try:
+            await c.gpu_state.set_idle()
+        except Exception:
+            pass
+
+
+# ══════════════════════════════════════════════════════════════════════════
+#  HANDLER — GENERATE
+# ══════════════════════════════════════════════════════════════════════════
+
+
+async def handle_more_ideas(job, c) -> None:
+    """Genera un nuevo lote de 15 ideas adicionales sobre el mismo libro analizado."""
+    book_id = job.book_id
+    job_ctx = f"job={job.id} book={book_id}"
+
+    L.phase(f"MORE_IDEAS — {job_ctx}")
+
+    with L.step("validate_book"):
+        book = c.book_repo.find_by_id(book_id)
+        if not book or not book.analysis:
+            L.warn(f"Libro {book_id} no encontrado o sin análisis — descartando job")
+            return
+
+    try:
+        with L.step("llm_more_ideas"):
+            client_brief = getattr(job, "client_brief", None)
+            existing_names = [i.nombre for i in book.ideas]
+            # Modificamos el brief para forzar ideas diferentes
+            avoid_note = (
+                f"\n\nIMPORTANTE: Ya existen {len(book.ideas)} ideas generadas. "
+                f"Crea ideas COMPLETAMENTE DIFERENTES y originales. "
+                f"Evita estos nombres y conceptos ya usados: {', '.join(existing_names[:10])}."
+            )
+            combined_brief = ((client_brief or "") + avoid_note).strip()
+            L.info(f"Generando 15 ideas adicionales (total actual: {len(book.ideas)})...")
+            t0 = time.monotonic()
+            try:
+                from core.use_cases.blueprint_integration import build_blueprint as _build_bp2
+                _live_blueprint2 = _build_bp2(book.analysis)
+            except Exception:
+                _live_blueprint2 = None
+
+            # Regenerar semillas con rotación distinta (run_id con sufijo para diversidad)
+            _seeds_section2: str | None = None
+            try:
+                from core.use_cases.narrative_matrix import NarrativeMatrix as _NM2
+                from core.use_cases.permutation_selector import PermutationSelector as _PS2
+                _m2 = _NM2(book.analysis)
+                _s2 = _PS2()
+                _all2 = _m2.build(max_seeds=25)
+                if _all2:
+                    _sel2 = _s2.select(
+                        seeds  = _all2,
+                        n      = 15,
+                        brief  = combined_brief,
+                        run_id = f"{book_id}_more",  # run_id diferente → semillas rotadas
+                    )
+                    _seeds_section2 = _s2.to_prompt_section(
+                        seeds   = _sel2,
+                        titulo  = getattr(book.analysis, "titulo", ""),
+                        genero  = getattr(book.analysis, "genero", ""),
+                    )
+                    L.info(f"NarrativeMatrix (more_ideas): {len(_sel2)} semillas rotadas")
+            except Exception as _nm2_err:
+                L.warn(f"NarrativeMatrix (more_ideas) falló (no crítico): {_nm2_err}")
+
+            new_ideas = await c.llm.generate_ideas(
+                book.analysis,
+                client_brief            = combined_brief,
+                blueprint               = _live_blueprint2,
+                narrative_seeds_section = _seeds_section2,
+            )
+            elapsed = time.monotonic() - t0
+            L.ok(f"{len(new_ideas)} ideas nuevas generadas en {elapsed:.2f}s")
+            if not new_ideas:
+                raise RuntimeError("Ollama devolvió 0 ideas adicionales")
+
+        with L.step("save_more_ideas"):
+            c.book_repo.append_ideas(book_id, new_ideas)
+            L.ok(f"Ideas adicionales guardadas — total ahora: {len(book.ideas) + len(new_ideas)}")
+
+        # Trackear en stats
+        try:
+            import redis as redis_lib, os
+            r = redis_lib.from_url(os.getenv("REDIS_URL", "redis://redis:6379"), decode_responses=True)
+            pipe = r.pipeline()
+            for idea in new_ideas:
+                nombre = getattr(idea, "nombre", "")
+                tipo   = getattr(idea, "tipo", "")
+                if nombre:
+                    pipe.zincrby("stats:ideas:generated", 1, nombre)
+                if tipo:
+                    pipe.hincrby("stats:ideas:types:generated", tipo, 1)
+            pipe.incrby("stats:ideas:total_generated", len(new_ideas))
+            pipe.execute()
+        except Exception:
+            pass
+
+        L.ok(f"MORE_IDEAS completado — {job_ctx}")
+
+    except Exception as e:
+        L.error(f"ERROR en handle_more_ideas: {type(e).__name__}: {e}", exc=e)
+        # FIX v38-ALTO: re-lanzar para que el loop principal incremente jobs_failed
+        raise
+    finally:
+        # La liberación de VRAM ahora la decide el orquestador — acá solo
+        # queda marcar el status como idle para el panel de monitoreo.
+        try:
+            await c.gpu_state.set_idle()
+        except Exception:
+            pass
+
+
+async def handle_variations(job, c) -> None:
+    """
+    v58.2: genera N variaciones de EJECUCIÓN visual de una idea ya elegida
+    por el usuario. El concepto narrativo se mantiene — cambia la técnica,
+    el encuadre, el nivel de abstracción y la paleta.
+    """
+    book_id     = job.book_id
+    idea_index  = getattr(job, "source_idea_index", None)
+    n_variations = getattr(job, "n_variations", 3) or 3
+    job_ctx     = f"job={job.id} book={book_id} idea_index={idea_index}"
+
+    L.phase(f"VARIATIONS — {job_ctx}")
+
+    with L.step("validate_book_and_idea"):
+        book = c.book_repo.find_by_id(book_id)
+        if not book or not book.analysis:
+            L.warn(f"Libro {book_id} no encontrado o sin análisis — descartando job")
+            return
+        if idea_index is None or not (0 <= idea_index < len(book.ideas)):
+            L.warn(f"idea_index inválido ({idea_index}) para {len(book.ideas)} ideas — descartando job")
+            return
+        source_idea = book.ideas[idea_index]
+        L.ok(f"Idea base: '{source_idea.nombre}' (tipo={source_idea.tipo})")
+
+    try:
+        with L.step("llm_generate_variations"):
+            t0 = time.monotonic()
+            new_variations = await c.llm.generate_variations(
+                source_idea    = source_idea,
+                n              = n_variations,
+                genero         = getattr(book.analysis, "genero", ""),
+                mood           = getattr(book.analysis, "mood", ""),
+                tono_dominante = getattr(book.analysis, "tono_dominante", ""),
+            )
+            elapsed = time.monotonic() - t0
+            L.ok(f"{len(new_variations)} variaciones generadas en {elapsed:.2f}s")
+            if not new_variations:
+                raise RuntimeError("Ollama devolvió 0 variaciones")
+
+            # v58.2 — Gemini Teacher: evaluar variaciones en background (igual que ideas normales)
+            try:
+                from infrastructure.gemini import get_teacher as _get_gt_var
+                _gt_var = _get_gt_var()
+                if _gt_var:
+                    import json as _json_var
+                    _var_json = _json_var.dumps(
+                        [{"nombre": v.nombre, "tipo": v.tipo,
+                          "descripcion": v.descripcion,
+                          "prompt_en": v.prompt_en[:200]}
+                         for v in new_variations],
+                        ensure_ascii=False
+                    )
+                    asyncio.create_task(_gt_var.evaluate_and_teach_ideas(
+                        ideas_json = _var_json,
+                        genero     = getattr(book.analysis, "genero", ""),
+                        mood       = getattr(book.analysis, "mood", ""),
+                        titulo     = f"{getattr(book.analysis, 'titulo', '')} (variación de: {source_idea.nombre})",
+                    ))
+            except Exception as _gtv_err:
+                L.debug(f"GeminiTeacher variations background: {_gtv_err}")
+
+        with L.step("save_variations"):
+            # Las variaciones se agregan al final de la lista de ideas del libro,
+            # marcadas implícitamente por compartir fuente_narrativa con el original.
+            c.book_repo.append_ideas(book_id, new_variations)
+            L.ok(f"Variaciones guardadas — total ideas ahora: {len(book.ideas) + len(new_variations)}")
+
+        # Trackear en stats
+        try:
+            import redis as redis_lib, os
+            r = redis_lib.from_url(os.getenv("REDIS_URL", "redis://redis:6379"), decode_responses=True)
+            pipe = r.pipeline()
+            for v in new_variations:
+                if v.nombre:
+                    pipe.zincrby("stats:variations:generated", 1, v.nombre)
+            pipe.incrby("stats:variations:total_generated", len(new_variations))
+            pipe.hincrby("stats:variations:by_source_idea", source_idea.nombre, len(new_variations))
+            pipe.execute()
+        except Exception:
+            pass
+
+        L.ok(f"VARIATIONS completado — {job_ctx}")
+
+    except Exception as e:
+        L.error(f"ERROR en handle_variations: {type(e).__name__}: {e}", exc=e)
+        raise
+    finally:
+        # La liberación de VRAM ahora la decide el orquestador — acá solo
+        # queda marcar el status como idle para el panel de monitoreo.
+        try:
+            await c.gpu_state.set_idle()
+        except Exception:
+            pass
+
+
+async def handle_generate(job, c) -> None:
+    design_id    = job.design_id
+    # FIX-DESIGNDIR: path al directorio exclusivo de esta generación.
+    # Se crea en el paso flux_generate pero se declara aquí para que todos
+    # los pasos posteriores (compositor, color_profile, print_svg, madways)
+    # puedan usarlo sin recalcular el path.
+    _outputs_dir = os.getenv("OUTPUTS_DIR", os.getenv("DATA_DIR", "/app/outputs"))
+    _design_dir  = _Path(_outputs_dir) / design_id
+    job_ctx   = f"job={job.id} design={design_id}"
+
+    L.phase(f"GENERATE — {job_ctx}")
+
+    with L.step("validate_design"):
+        design = c.design_repo.find_by_id(design_id)
+        if not design:
+            L.warn(f"Design {design_id} no encontrado en DB — descartando")
+            return
+        L.ok(f"Design encontrado: id={design_id} "
+             f"garment={getattr(design, 'garment', '?')} "
+             f"style={getattr(design, 'style', '?')}")
+
+    try:
+        raw_prompt = job.prompt or (design.idea.prompt_en if design.idea else "")
+        negative   = job.negative or ""
+        # CRIT-1 FIX: inicializar prompt/negative aquí para que siempre estén definidos
+        # incluso si design.idea es None y el bloque if design.idea: nunca se ejecuta.
+        # Sin esto, el bloque de enriquecimiento de blueprint lanzaría NameError.
+        prompt   = raw_prompt
+        L.debug(f"Prompt base: {raw_prompt!r:.120}")
+        L.debug(f"Negative:    {negative!r:.80}")
+        L.debug(f"Dimensiones: {job.width}x{job.height}")
+
+        # BUG-2 FIX: blueprint debe inicializarse ANTES del bloque if design.idea
+        # para evitar NameError cuando design.idea es None y el bloque de enriquecimiento
+        # intenta usar la variable (que no estaría definida en ese scope).
+        blueprint = blueprint_from_job_field(getattr(job, "blueprint", None))
+
+        # ── Paso 1: refinar prompt con Ollama ─────────────────────────────
+        with L.step("refine_prompt"):
+            c.design_repo.update_status(design_id, DesignStatus.REFINING_PROMPT, progress=10)
+
+            # FIX B: inicializar learned_style AQUÍ (fuera de if design.idea) para que
+            # el bloque LayerCompositor (Paso 4-A) pueda usarlo sin NameError cuando
+            # design.idea es None y el bloque if design.idea: no se ejecuta.
+            learned_style = None
+
+            if design.idea:
+                L.info("Refinando prompt con Ollama...")
+
+                # ── Cargar estilo aprendido si el diseño lo tiene ────────
+                # v39: leer DesignBlueprint (ya cargado antes del step)
+                if blueprint:
+                    L.info(
+                        f"Blueprint cargado: bloque={blueprint.block.value} "
+                        f"({blueprint.block_label}) subgénero='{blueprint.subgenre}' "
+                        f"confianza={blueprint.confidence:.0%}"
+                    )
+                if getattr(design, "learned_style_id", None):
+                    try:
+                        from pathlib import Path
+                        from infrastructure.skills import StyleLearnerDB
+                        data_dir = Path(os.getenv("DATA_DIR", "/app/uploads"))
+                        _style_db = StyleLearnerDB(data_dir)
+                        learned_style = _style_db.get_style(design.learned_style_id)
+                        if learned_style:
+                            L.info(f"Estilo aprendido cargado: {learned_style.get('name')} "
+                                   f"(id={design.learned_style_id})")
+                        else:
+                            L.warn(f"Estilo aprendido {design.learned_style_id} no encontrado en DB")
+                    except Exception as e:
+                        L.warn(f"No se pudo cargar estilo aprendido: {e}")
+
+                c.design_repo.update_progress(design_id, 20)
+                # v58: buscar técnicas de Flux en internet justo antes de refinar.
+                # Cada refinamiento consulta internet — siempre técnicas frescas.
+                _flux_tech_section: str = ""
+                try:
+                    from infrastructure.web_research import research_flux_techniques as _research_flux
+                    _flux_tech_section = await _research_flux(
+                        idea_nombre      = design.idea.nombre,
+                        idea_tipo        = design.idea.tipo,
+                        idea_descripcion = design.idea.descripcion,
+                        estilo           = design.style.value,
+                        genero           = getattr(analysis, "genero", "") if analysis else "",
+                    )
+                    if _flux_tech_section:
+                        L.info(f"Técnicas Flux obtenidas ({len(_flux_tech_section)} chars) — inyectando en refine_prompt")
+                    else:
+                        L.info("research_flux_techniques: sin resultados — continuando sin ellas")
+                except Exception as _ft_err:
+                    L.warn(f"research_flux_techniques falló (no crítico): {_ft_err}")
+
+                t0 = time.monotonic()
+                try:
+                    refined  = await c.llm.refine_prompt(
+                        idea              = design.idea,
+                        garment           = design.garment.value,
+                        style             = design.style.value,
+                        learned_style     = learned_style,
+                        blueprint_context = get_blueprint_context_for_refine(blueprint),
+                        flux_tech_section = _flux_tech_section or None,
+                        tono_dominante    = getattr(analysis, "tono_dominante", "") if analysis else "",
+                    )
+
+                    # v58.6 — CAPA A+C: detectar intensidad y rutear entre
+                    # Gemini Teacher y Self Teacher. handle_generate no carga
+                    # el book completo por defecto, así que lo obtenemos aquí
+                    # (best-effort, no crítico si falla). De paso corrige un
+                    # bug preexistente: "analysis" nunca estuvo definido en
+                    # este scope — el código original habría lanzado NameError
+                    # si esta rama se ejecutaba.
+                    _route_to_gemini_refine = True
+                    _genero_for_refine = ""
+                    if refined and refined.get("prompt"):
+                        try:
+                            _book_for_intensity = c.book_repo.find_by_id(design.book_id)
+                            if _book_for_intensity and _book_for_intensity.analysis:
+                                _genero_for_refine = getattr(_book_for_intensity.analysis, "genero", "")
+                                from infrastructure.gemini import detect_content_intensity as _detect_intensity2
+                                _intensity2 = _detect_intensity2(
+                                    genero   = _genero_for_refine,
+                                    mood     = getattr(_book_for_intensity.analysis, "mood", ""),
+                                    temas    = getattr(_book_for_intensity.analysis, "temas", []),
+                                    simbolos = getattr(_book_for_intensity.analysis, "simbolos", []),
+                                )
+                                _route_to_gemini_refine = _intensity2["route_to_gemini"]
+                        except Exception as _di_err:
+                            L.debug(f"Detección de intensidad para refine falló (no crítico): {_di_err}")
+
+                    # v58 — Gemini Teacher (o Self Teacher v58.6): evaluar prompt en background
+                    if refined and refined.get("prompt"):
+                        try:
+                            if _route_to_gemini_refine:
+                                from infrastructure.gemini import get_teacher as _get_gt2
+                                _gt2 = _get_gt2()
+                                if _gt2:
+                                    asyncio.create_task(_gt2.evaluate_and_teach_refine(
+                                        prompt_ollama = refined.get("prompt", ""),
+                                        idea_nombre   = design.idea.nombre,
+                                        idea_tipo     = design.idea.tipo,
+                                        genero        = _genero_for_refine,
+                                        estilo        = design.style.value,
+                                    ))
+                                    L.info("GeminiTeacher: evaluación de prompt lanzada en background")
+                            else:
+                                from infrastructure.self_teacher import get_self_teacher as _get_st2
+                                _st2 = _get_st2()
+                                if _st2:
+                                    asyncio.create_task(_st2.evaluate_and_teach_refine_self(
+                                        prompt_ollama = refined.get("prompt", ""),
+                                        idea_nombre   = design.idea.nombre,
+                                        idea_tipo     = design.idea.tipo,
+                                        genero        = _genero_for_refine,
+                                        estilo        = design.style.value,
+                                        chat_fn       = c.llm._chat,
+                                    ))
+                                    L.info("SelfTeacher: evaluación de prompt lanzada en background (sin Gemini)")
+                        except Exception as _gte2:
+                            L.debug(f"Teacher refine background: {_gte2}")
+                    elapsed  = time.monotonic() - t0
+                    prompt   = refined.get("prompt",          raw_prompt)
+                    negative = refined.get("negative_prompt", negative)
+                    model_rec = refined.get("model_recommendation", "flux-art")
+                    L.ok(f"Prompt refinado en {elapsed:.2f}s — modelo recomendado: {model_rec}")
+                    L.debug(f"  prompt final:    {prompt!r:.150}")
+                    L.debug(f"  negative final:  {negative!r:.80}")
+                except Exception as e:
+                    L.warn(f"Refinamiento fallo ({type(e).__name__}: {e}) — usando prompt original")
+                    prompt = raw_prompt
+
+            # FIX BUG-NEW-3: enriquecer prompt/negative con datos del blueprint
+            if blueprint:
+                prompt   = enrich_prompt_with_blueprint(prompt, blueprint)
+                negative = enrich_negative_with_blueprint(negative, blueprint)
+                L.debug(f"  prompt enriquecido con blueprint:    {prompt!r:.150}")
+                L.debug(f"  negative enriquecido con blueprint:  {negative!r:.80}")
+            else:
+                # FIX BUG-4 v44: NO sobreescribir prompt con raw_prompt aquí.
+                # Cuando no hay blueprint pero sí hubo refinamiento exitoso de Ollama,
+                # prompt ya contiene el valor refinado y no debe pisarse.
+                # raw_prompt solo se usa como fallback si el refinamiento falló (manejado arriba).
+                L.info("Sin blueprint — usando prompt base o refinado sin enriquecimiento de género")
+
+            c.design_repo.update_progress(design_id, 35)
+
+        # ── Paso 2: generar imagen con Flux ───────────────────────────────
+        with L.step("generate_image_flux"):
+            c.design_repo.update_status(design_id, DesignStatus.GENERATING, progress=40)
+
+            # Publicar progreso simulado durante la generación (Flux no da % real)
+            async def _flux_progress_ticker(design_id: str, start_pct: int = 42, end_pct: int = 90):
+                """Avanza el progreso gradualmente mientras Flux genera."""
+                pct = start_pct
+                step = 2
+                while pct < end_pct:
+                    await asyncio.sleep(6)
+                    pct = min(pct + step, end_pct)
+                    try:
+                        c.design_repo.update_progress(design_id, pct)
+                    except Exception:
+                        pass
+
+            ticker_task = asyncio.create_task(_flux_progress_ticker(design_id))
+
+            # FIX-DESIGNDIR: crear directorio exclusivo para esta generación
+            # Estructura: {outputs_dir}/{design_id}/
+            #   artwork_{id12}.png        ← imagen principal Flux (v58.8: incluye design_id[:12])
+            #   mockup_front_{id12}.png   ← mockup compositor frente
+            #   mockup_back_{id12}.png    ← mockup compositor reverso
+            #   palette.svg        ← perfil de color
+            #   print.svg          ← arte vectorial DTG
+            _design_dir.mkdir(parents=True, exist_ok=True)
+            L.info(f"Directorio de generación: {_design_dir}")
+
+            L.info(f"Enviando a ComfyUI: {job.width}x{job.height}  prompt={prompt!r:.100}")
+            t0 = time.monotonic()
+            try:
+                fname = await c.flux.generate(
+                    prompt      = prompt,
+                    negative    = negative,
+                    width       = job.width,
+                    height      = job.height,
+                    design_dir  = _design_dir,
+                )
+            finally:
+                ticker_task.cancel()
+                try:
+                    await ticker_task
+                except asyncio.CancelledError:
+                    pass
+
+            elapsed = time.monotonic() - t0
+            L.ok(f"Imagen generada en {elapsed:.2f}s — archivo: {fname}")
+            c.design_repo.update_progress(design_id, 95)
+
+        # ── Paso 3: guardar resultado en DB ───────────────────────────────
+        with L.step("save_design_result"):
+            c.design_repo.update_result(design_id, image_url=fname, prompt_used=prompt)
+            c.design_repo.update_progress(design_id, 100)
+            L.ok(f"Resultado guardado en DB — design_id={design_id} imagen={fname}")
+
+        # ── Paso 4-A: LayerCompositor — 4 capas + filtros de producción ───
+        compositor_result = None
+        with L.step("layer_compositor"):
+            try:
+                # FIX BUG-NEW-15: LayerCompositor ya importado en el módulo (línea 41), no reimportar aquí
+                _compositor = _LayerCompositor()
+                # fname es la ruta relativa; construir path absoluto desde _design_dir
+                flux_path = _Path(fname) if _Path(fname).is_absolute() else _Path(
+                    _outputs_dir, fname
+                )
+                if flux_path.exists():
+                    compositor_result = await asyncio.get_running_loop().run_in_executor(
+                        None,
+                        lambda: _compositor.compose(
+                            flux_image_path       = flux_path,
+                            blueprint             = blueprint,
+                            target_size           = job.width,
+                            generate_print_asset  = True,
+                            learned_style         = learned_style,
+                        )
+                    )
+                    L.ok(
+                        f"LayerCompositor OK — capas: {compositor_result.layers_applied} "
+                        f"filtros: {compositor_result.filters_applied}"
+                    )
+                else:
+                    L.warn(f"LayerCompositor: archivo no encontrado en {flux_path} (no crítico)")
+            except Exception as e_comp:
+                L.warn(f"LayerCompositor falló (no crítico): {e_comp}")
+
+        # ── Paso 4-B: ColorProfileGenerator — Pantone TPX ────────────────
+        color_profile = None
+        with L.step("color_profile"):
+            try:
+                if compositor_result and compositor_result.composed_png:
+                    from core.use_cases.color_profile import ColorProfileGenerator as _CPGen
+                    _cp_gen = _CPGen(n_colors=5)
+                    color_profile = await asyncio.get_running_loop().run_in_executor(
+                        None,
+                        lambda: _cp_gen.from_png_bytes(compositor_result.composed_png)
+                    )
+                    L.ok(
+                        f"ColorProfile OK — {color_profile.ink_count} tintas: "
+                        f"{color_profile.pantone_string}"
+                    )
+                    # ── FIX brecha-1: persistir SVG de paleta en storage + DB ──
+                    if color_profile.svg_bytes:
+                        # FIX-DESIGNDIR: guardar palette.svg dentro del directorio del design
+                        cp_svg_fname = f"{design_id}/palette.svg"
+                        cp_svg_path  = _design_dir / "palette.svg"
+                        try:
+                            c.storage.save_bytes(cp_svg_fname, color_profile.svg_bytes, content_type="image/svg+xml")
+                        except AttributeError:
+                            import tempfile as _tf
+                            with _tf.NamedTemporaryFile(delete=False, suffix="_palette.svg") as _f:
+                                _f.write(color_profile.svg_bytes)
+                            c.storage.save_file(_f.name, cp_svg_fname)
+                        # También escribir directamente en disco como fallback
+                        try:
+                            cp_svg_path.write_bytes(color_profile.svg_bytes)
+                        except Exception:
+                            pass
+                        _update_cp = getattr(c.design_repo, "update_result_color_profile", None)
+                        if _update_cp and callable(_update_cp):
+                            _update_cp(design_id, cp_svg_fname, {
+                                "ink_count":     color_profile.ink_count,
+                                "pantone_string": color_profile.pantone_string,
+                                "swatches": [
+                                    {
+                                        "hex":          sw.hex,
+                                        "pantone_name": sw.pantone_name,
+                                        "pantone_code": sw.pantone_code,
+                                        "weight":       sw.visual_weight,
+                                    }
+                                    for sw in color_profile.swatches
+                                ],
+                            })
+                            L.ok(f"ColorProfile SVG persistido → {cp_svg_fname}")
+            except Exception as e_cp:
+                L.warn(f"ColorProfile falló (no crítico): {e_cp}")
+
+        # ── Paso 4-C: NarrativeCopyGenerator — copy editorial ────────────
+        with L.step("narrative_copy"):
+            try:
+                if design.idea:
+                    from core.use_cases.narrative_copy import NarrativeCopyGenerator as _NCGen
+                    _nc_gen = _NCGen(
+                        ollama_url = os.getenv("OLLAMA_LOCAL_URL", "http://ollama:11434"),
+                        model      = os.getenv("OLLAMA_MODEL", "llama3.1:8b"),
+                        use_llm    = True,
+                    )
+                    # BUG-3 FIX: era 3 llamadas find_by_id al mismo libro → 1 sola
+                    book_title = ""
+                    author     = ""
+                    if design.book_id:
+                        _bk_narr = c.book_repo.find_by_id(design.book_id)
+                        if _bk_narr and _bk_narr.analysis:
+                            book_title = _bk_narr.analysis.titulo
+                            author     = _bk_narr.analysis.autor
+                    book_title = book_title or getattr(design.idea, "nombre", "")
+                    narrative = await _nc_gen.generate(
+                        book_title    = book_title,
+                        author        = author,
+                        blueprint     = blueprint,
+                        color_profile = color_profile,
+                        language      = "es",
+                    )
+                    # Guardar narrative en DB si el repo lo soporta
+                    _update_narrative = getattr(c.design_repo, "update_result_narrative", None)
+                    if _update_narrative and callable(_update_narrative):
+                        narrative_dict = {
+                            "headline":     narrative.headline,
+                            "tagline":      narrative.tagline,
+                            "body_copy":    narrative.body_copy,
+                            "pitch_line":   narrative.pitch_line,
+                            "hashtags":     narrative.hashtags,
+                            "generated_by": narrative.generated_by,
+                        }
+                        _update_narrative(design_id, narrative_dict)
+                    L.ok(
+                        f"NarrativeCopy OK ({narrative.generated_by}) — "
+                        f'headline: {narrative.headline!r:.60}'
+                    )
+            except Exception as e_nc:
+                L.warn(f"NarrativeCopy falló (no crítico): {e_nc}")
+
+        # ── Paso 4-D: PrintSVGGenerator — archivo de serigrafía ──────────
+        with L.step("print_svg"):
+            try:
+                if color_profile and compositor_result and compositor_result.print_asset_png:
+                    from core.use_cases.print_svg import PrintSVGGenerator as _SVGGen
+                    _svg_gen = _SVGGen()
+                    _bk2 = c.book_repo.find_by_id(design.book_id) if design.book_id else None
+                    _title_svg  = (_bk2.analysis.titulo if _bk2 and _bk2.analysis else "")
+                    _author_svg = (_bk2.analysis.autor  if _bk2 and _bk2.analysis else "")
+                    svg_result = await asyncio.get_running_loop().run_in_executor(
+                        None,
+                        lambda: _svg_gen.from_print_asset(
+                            png_bytes     = compositor_result.print_asset_png,
+                            color_profile = color_profile,
+                            design_id     = design_id,
+                            book_title    = _title_svg,
+                            author        = _author_svg,
+                        )
+                    )
+                    # FIX-DESIGNDIR: guardar print.svg dentro del directorio del design
+                    print_svg_fname = f"{design_id}/print.svg"
+                    print_svg_path  = _design_dir / "print.svg"
+                    try:
+                        c.storage.save_bytes(
+                            print_svg_fname,
+                            svg_result.svg_bytes,
+                            content_type="image/svg+xml",
+                        )
+                    except Exception:
+                        import tempfile
+                        with tempfile.NamedTemporaryFile(suffix=".svg", delete=False) as tf:
+                            tf.write(svg_result.svg_bytes)
+                            tf_path = tf.name
+                        c.storage.save_file(tf_path, print_svg_fname)
+                    # También escribir directamente en disco como fallback
+                    try:
+                        print_svg_path.write_bytes(svg_result.svg_bytes)
+                    except Exception:
+                        pass
+                    _update_svg = getattr(c.design_repo, "update_result_print_svg", None)
+                    if _update_svg and callable(_update_svg):
+                        _update_svg(
+                            design_id     = design_id,
+                            print_svg_url = print_svg_fname,
+                            ink_layers    = [
+                                {
+                                    "pantone_code": l.pantone_code,
+                                    "hex_color":    l.hex_color,
+                                    "label":        l.label,
+                                    "is_substrate": l.is_substrate,
+                                    "path_count":   l.path_count,
+                                    "coverage_pct": l.coverage_pct,
+                                }
+                                for l in svg_result.ink_layers
+                            ],
+                            has_outlines  = svg_result.has_outlines,
+                            canvas_mm     = svg_result.canvas_mm,
+                        )
+                    L.ok(
+                        f"PrintSVG OK — {svg_result.ink_count} tintas, "
+                        f"{svg_result.path_count} paths → {print_svg_fname}"
+                    )
+            except Exception as e_svg:
+                L.warn(f"PrintSVG falló (no crítico): {e_svg}")
+
+        # ── Paso 4-E: compositor MADWAYS — mockup real sobre prenda ─────
+        with L.step("madways_compositor"):
+            try:
+                c.design_repo.update_status(design_id, DesignStatus.GENERATING, progress=95)
+                L.info("Compositor MADWAYS: generando mockup real sobre prenda...")
+
+                from api.routers.mockup import compose_madways_mockup, TextConfig
+
+                flux_path = _Path(fname) if _Path(fname).is_absolute() else _Path(_outputs_dir) / fname
+
+                if not flux_path.exists():
+                    raise FileNotFoundError(f"Artwork no encontrado: {flux_path}")
+
+                garment_val   = design.garment.value if design.garment else "tshirt"
+                garment_color = getattr(job, "garment_color", None) or "1A1A1A"
+
+                # Texto tipográfico desde el libro
+                book_title_txt = ""
+                author_txt     = ""
+                if design.book_id:
+                    try:
+                        _bk = c.book_repo.find_by_id(design.book_id)
+                        if _bk and _bk.analysis:
+                            book_title_txt = getattr(_bk.analysis, "titulo", "") or ""
+                            author_txt     = getattr(_bk.analysis, "autor",  "") or ""
+                    except Exception:
+                        pass
+
+                text_cfg = TextConfig(
+                    line1    = book_title_txt[:60],
+                    line2    = author_txt[:60],
+                    line3    = "MADWAYS",
+                    position = "back_bottom",
+                )
+
+                # Generar mockup de frente y reverso
+                loop = asyncio.get_running_loop()
+
+                # FIX v58: frente — artwork dominante sin texto (posición back_center
+                # es la más grande). Sin texto en el frente para diseño limpio.
+                composed_front = await loop.run_in_executor(
+                    None,
+                    lambda: compose_madways_mockup(
+                        design_path=flux_path,
+                        color_hex=garment_color,
+                        garment=garment_val,
+                        position="back_center",
+                        canvas_size=job.width,
+                        text_cfg=None,  # FIX v58: sin texto en frente — artwork habla solo
+                    )
+                )
+                # FIX v58: reverso — artwork grande + texto editorial con título y autor
+                composed_back = await loop.run_in_executor(
+                    None,
+                    lambda: compose_madways_mockup(
+                        design_path=flux_path,
+                        color_hex=garment_color,
+                        garment=garment_val,
+                        position="full_back",
+                        canvas_size=job.width,
+                        text_cfg=text_cfg,  # FIX v58: texto solo en reverso
+                    )
+                )
+
+                # v58.8: nombres incluyen design_id[:12] para ser identificables
+                # fuera de su directorio y no colisionar en caché del browser.
+                _did_short = design_id[:12]
+                fname_composed      = f"{design_id}/mockup_front_{_did_short}.png"
+                fname_composed_back = f"{design_id}/mockup_back_{_did_short}.png"
+
+                (_design_dir / f"mockup_front_{_did_short}.png").write_bytes(composed_front)
+                (_design_dir / f"mockup_back_{_did_short}.png").write_bytes(composed_back)
+
+                c.design_repo.update_result_back(design_id, image_url_back=fname_composed_back)
+
+                _update_composed = getattr(c.design_repo, "update_result_composed", None)
+                if _update_composed and callable(_update_composed):
+                    _update_composed(
+                        design_id,
+                        composed_url    = fname_composed,
+                        print_asset_url = fname,
+                        layers_applied  = ["garment_template", "artwork", "text_madways", "vignette"],
+                        filters_applied = ["remove_white_bg", "blend_mode", "madways_vignette"],
+                    )
+
+                L.ok(
+                    f"Compositor MADWAYS OK — "
+                    f"frente: {fname_composed} | "
+                    f"reverso: {fname_composed_back} | "
+                    f"{len(composed_front)//1024}KB + {len(composed_back)//1024}KB"
+                )
+
+            except Exception as e_back:
+                L.warn(f"Compositor MADWAYS falló (no crítico): {e_back} — continuando sin mockup")
+
+        # ── Paso 4-F: asegurar estado AWAITING_APPROVAL (fix auditoría) ────
+        # update_result (Paso 3) ya puso AWAITING_APPROVAL/100 tras el render
+        # Flux, pero el paso madways_compositor lo pisa con GENERATING/95 →
+        # el diseño quedaba atascado en "generating" y nunca llegaba a la
+        # pantalla de aprobación del frontend. Restauramos el estado final.
+        _approved_ok = True
+        with L.step("marcar_aprobacion_pendiente"):
+            try:
+                c.design_repo.update_status(design_id, DesignStatus.AWAITING_APPROVAL, progress=100)
+                L.ok(f"Diseño listo para aprobación — status=awaiting_approval (100%)")
+            except Exception as e_aa:
+                L.warn(f"No se pudo marcar aprobación pendiente (no crítico): {e_aa}")
+
+    except Exception as e:
+        L.error(f"ERROR en GENERATE design={design_id}: {type(e).__name__}: {e}", exc=e)
+        # FIX BUG-NEW-7: cancelar ticker antes de marcar error para evitar que
+        # un update_progress posterior sobreescriba el status de error en BD.
+        _ticker = locals().get("ticker_task")
+        if _ticker and not _ticker.done():
+            _ticker.cancel()
+            try:
+                await _ticker
+            except (asyncio.CancelledError, Exception):
+                pass
+        try:
+            c.design_repo.update_error(design_id, str(e))
+        except Exception as db_err:
+            L.error(f"  Ademas fallo update_error en DB: {db_err}")
+        # FIX v38-ALTO: re-lanzar para que el loop principal incremente jobs_failed
+        raise
+    finally:
+        # La liberación de VRAM ahora la decide el orquestador — acá solo
+        # queda marcar el status como idle para el panel de monitoreo.
+        try:
+            await c.gpu_state.set_idle()
+        except Exception:
+            pass
+        # FIX-SESSION: limpiar sesión de generación activa en Redis
+        try:
+            import redis as _r_sess
+            _r_sess_client = _r_sess.from_url(REDIS_URL, decode_responses=True,
+                                               socket_connect_timeout=3, socket_timeout=3)
+            current_active = _r_sess_client.get("bookmerch:generation:active_design_id")
+            if current_active == design_id:
+                _r_sess_client.delete("bookmerch:generation:active_design_id")
+                L.info(f"Sesión de generación liberada — design_id={design_id}")
+        except Exception as _se:
+            L.warn(f"  Limpieza de sesión Redis falló (no crítico): {_se}")
+
+        # ── OPT-V2 (auditoría): liberar RAM del host tras cada generación ──
+        # ComfyUI retiene ~7.5 GB de pesos en caché aunque esté ocioso (--lowvram
+        # mantiene todo cargado en RAM para descargar/recargar a VRAM por capa).
+        # Eso dejaba el host a 13/15 GB con swap → el PC se colgaba con el resto
+        # de apps mientras nadie generaba. Reiniciamos el contenedor al terminar
+        # el job (el próximo job solo paga ~30-60s de recarga, antes de esto la
+        # RAM estaba ocupada de forma permanente).
+        if _restart_comfyui_container():
+            L.ok("ComfyUI reiniciado — RAM del host liberada")
+        else:
+            L.warn("No se pudo reiniciar ComfyUI (sin docker.sock o error)")
+
+
+def _restart_comfyui_container() -> bool:
+    """Reinicia el contenedor ComfyUI por el socket de Docker (API v1.41).
+
+    Se usa para liberar la RAM (no VRAM) que ComfyUI retiene en caché tras
+    generar — los pesos de Flux quedan ~7.5 GB residentes (--lowvram) y,
+    sin reiniciar, el host se queda sin memoria libre y la máquina se cuelga.
+
+    Devuelve True si el restart se disparó correctamente (HTTP 204).
+    """
+    import socket as _sock
+    _sock_path = _Path("/var/run/docker.sock")
+    if not _sock_path.exists():
+        return False
+    _req = (
+        "POST /containers/bookmerch-comfyui/restart?t=5 HTTP/1.1\r\n"
+        "Host: docker\r\n"
+        "Connection: close\r\n"
+        "\r\n"
+    )
+    try:
+        _s = _sock.socket(_sock.AF_UNIX, _sock.SOCK_STREAM)
+        _s.settimeout(30)
+        _s.connect(str(_sock_path))
+        _s.sendall(_req.encode("utf-8"))
+        _resp = b""
+        while True:
+            _chunk = _s.recv(4096)
+            if not _chunk:
+                break
+            _resp += _chunk
+        _s.close()
+        _code = int(_resp.split(b" ", 2)[1])
+        return _code == 204
+    except Exception:
+        return False
+
+
+# ══════════════════════════════════════════════════════════════════════════
+#  ESPERAR SETUP DEL DOWNLOADER
+# ══════════════════════════════════════════════════════════════════════════
+
+async def wait_for_setup(c) -> None:
+    """
+    Espera a que el model-downloader marque setup:ready=1 en Redis.
+    Loguea el progreso de fase cada 30s.
+    El worker NUNCA bloquea el arranque si ya esta listo.
+    """
+    L.phase("ESPERA SETUP")
+    L.info("Verificando estado del setup (setup:ready en Redis)...")
+
+    state = await c.setup_state.get_state()
+    if state.ready:
+        L.ok("Setup ya completado — arrancando worker inmediatamente")
+        L.debug(f"  ollama_ready={state.ollama_ready}  flux_ready={state.flux_ready}  phase={state.phase!r}")
+        return
+
+    L.info("Setup no completado — esperando al downloader (máx 30 min antes de reiniciar)...")
+    last_phase = None
+    i = 0
+    # FIX v38-BAJO: límite de 900 iteraciones × 2s = 30 min de espera máxima.
+    # Si el model-downloader crashea sin marcar setup:ready=1, el worker no
+    # quedará bloqueado eternamente — saldrá con SystemExit y Docker lo reiniciará.
+    MAX_WAIT_ITERATIONS = 900
+    while i < MAX_WAIT_ITERATIONS:  # FIX: reemplaza while True sin escape
+        await asyncio.sleep(2)
+        try:
+            state = await c.setup_state.get_state()
+        except Exception as e:
+            if i % 30 == 0:
+                L.warn(f"  Redis no responde: {e} — reintentando...")
+            continue
+
+        i += 1
+        if state.ready:
+            L.ok(f"Setup completado! ollama={state.ollama_ready} flux={state.flux_ready} ({i * 2}s)")
+            return
+
+        # Loguear cambios de fase
+        if state.phase != last_phase:
+            L.info(f"  Setup fase: {state.phase!r} | ollama={state.ollama_ready} flux={state.flux_ready}")
+            last_phase = state.phase
+
+        # Progreso periodico
+        if i > 0 and i % 30 == 0:
+            L.info(f"  ...{i * 2}s esperando — fase actual: {state.phase!r}")
+            # Tambien loguear el ultimo mensaje del downloader si esta en Redis
+            try:
+                import redis as redis_lib
+                r = redis_lib.from_url(REDIS_URL, decode_responses=True, socket_timeout=2)
+                last_line = r.get("log:downloader:last_line") or r.get("log:last_line") or ""
+                if last_line:
+                    L.debug(f"  Downloader ultimo log: {last_line[:120]}")
+            except Exception:
+                pass
+
+    # FIX v38-BAJO: si se agota el tiempo de espera, salir para que Docker reinicie
+    L.error(f"Tiempo de espera agotado tras {MAX_WAIT_ITERATIONS * 2}s. El model-downloader no completó el setup. Saliendo para reinicio.")
+    raise SystemExit(1)
+
+
+# ══════════════════════════════════════════════════════════════════════════
+#  MAIN LOOP
+# ══════════════════════════════════════════════════════════════════════════
+
+async def main():
+    L.header("BookMerch GPU Worker")
+    L.info(f"Log completo en: {L.log_file_path()}")
+    L.dump_env()
+
+    L.info(f"  OLLAMA_URL:   {OLLAMA_URL}")
+    L.info(f"  COMFYUI_URL:  {COMFYUI_URL}")
+    L.info(f"  OLLAMA_MODEL: {OLLAMA_MODEL}")
+    L.info(f"  LOG_DIR:      {LOG_DIR}")
+    L.info("  Gestión de VRAM: delegada al orquestador (ver ORCHESTRATOR_URL)")
+
+    # Inicializar container
+    with L.step("init_container"):
+        c = get_container()
+        await c.gpu_state.set_idle()  # limpiar estado por si hubo crash anterior
+        llm_mode = (await c.llm_config.get_mode()).value
+        L.ok(f"Container inicializado — modo LLM: {llm_mode}")
+
+    # Esperar al downloader
+    await wait_for_setup(c)
+
+    # ── Validar nodos de ComfyUI (detecta ComfyUI-GGUF faltante al arranque) ──
+    with L.step("validate_comfyui_nodes"):
+        try:
+            missing = await c.flux.validate_nodes()  # BUG-8 FIX: atributo es c.flux, no c.image_generator
+            if missing:
+                L.error(
+                    f"⚠ Worker arrancando con nodos faltantes: {missing} — "
+                    f"las generaciones fallarán con 400 Bad Request hasta que "
+                    f"se instalen. Reinicia el contenedor de ComfyUI."
+                )
+            else:
+                L.ok("ComfyUI nodes OK")
+        except AttributeError:
+            pass  # c.flux puede no ser ComfyUIAdapter en modo CPU (no tiene validate_nodes)
+
+
+    # ── Job recovery: reencolar jobs huérfanos al arranque ─────────────────
+    # FIX v38-CRIT-2: El mecanismo anterior usaba "bookmerch:jobs:processing",
+    # clave que RedisGpuJobRepository.dequeue() nunca escribía → siempre vacía.
+    # Nuevo mecanismo: escanear claves bookmerch:job:* en Redis y reencolar los
+    # que tengan status "processing" (stuck jobs de sesiones anteriores).
+    # Esto funciona porque enqueue() persiste el objeto JSON del job en
+    # "bookmerch:job:{id}" antes de hacer RPUSH a gpu:queue.
+    with L.step("job_recovery"):
+        try:
+            import redis as _redis_lib
+            _r_recovery = _redis_lib.from_url(REDIS_URL, decode_responses=True,
+                                               socket_connect_timeout=3, socket_timeout=3)
+            import json as _json_recovery
+            QUEUE_KEY  = "gpu:queue"
+            JOB_PREFIX = "bookmerch:job:"
+
+            # Obtener IDs ya en cola para no duplicar
+            queued_ids = set(_r_recovery.lrange(QUEUE_KEY, 0, -1))
+
+            recovered = 0
+            cursor = 0
+            while True:
+                cursor, keys = _r_recovery.scan(cursor, match=f"{JOB_PREFIX}*", count=100)
+                for key in keys:
+                    raw = _r_recovery.get(key)
+                    if not raw:
+                        continue
+                    try:
+                        job_data = _json_recovery.loads(raw)
+                    except Exception:
+                        continue
+                    job_id = job_data.get("id", "")
+                    status = job_data.get("status", "")
+                    # Reencolar solo jobs que quedaron "processing" (worker murió)
+                    if status == "processing" and job_id and job_id not in queued_ids:
+                        # Resetear status a queued antes de reencolar
+                        job_data["status"] = "queued"
+                        _r_recovery.set(key, _json_recovery.dumps(job_data))
+                        _r_recovery.rpush(QUEUE_KEY, job_id)
+                        queued_ids.add(job_id)
+                        recovered += 1
+                        L.info(f"  Job huérfano reencolado: {job_id} (type={job_data.get('type')})")
+                if cursor == 0:
+                    break
+
+            if recovered:
+                L.warn(f"Job recovery: {recovered} job(s) huérfano(s) reencolado(s)")
+            else:
+                L.ok("Job recovery: no hay jobs huérfanos")
+        except Exception as e:
+            L.warn(f"Job recovery: no se pudo verificar (Redis no disponible): {e}")
+
+    # Loop principal
+    L.phase("LOOP PRINCIPAL")
+    idle_count  = 0
+    jobs_done   = 0
+    jobs_failed = 0
+
+    # FIX v38-BAJO: heartbeat como asyncio task independiente para que siga
+    # latiendo aunque el worker esté bloqueado en un job largo (Ollama/Flux).
+    # Antes era _beat() llamado en cada iteración del loop → silencio durante jobs.
+    import redis as _redis_lib
+    _r_hb = _redis_lib.from_url(REDIS_URL, decode_responses=True,
+                                 socket_connect_timeout=5, socket_timeout=5)
+    HEARTBEAT_KEY = "bookmerch:worker:heartbeat"
+    HEARTBEAT_TTL = 30  # segundos — si el worker muere, expira solo
+
+    async def _heartbeat_loop():
+        """Publica el heartbeat cada 10s de forma independiente al loop de jobs."""
+        while True:
+            try:
+                _r_hb.setex(HEARTBEAT_KEY, HEARTBEAT_TTL, "1")
+            except Exception:
+                pass
+            await asyncio.sleep(10)
+
+    _hb_task = asyncio.create_task(_heartbeat_loop())
+
+    while True:
+        try:
+            job = await c.job_repo.dequeue(timeout=30)
+
+            if job is None:
+                idle_count += 1
+                # Log idle cada 5 min (o al primer ciclo idle tras arranque)
+                if idle_count == 1 or idle_count % 10 == 0:
+                    state = await c.gpu_state.get_state()
+                    mode  = (await c.llm_config.get_mode()).value
+                    L.debug(
+                        f"Idle — jobs_done={jobs_done} jobs_failed={jobs_failed} "
+                        f"LLM={mode} GPU_owner={state.owner.value} "
+                        f"(VRAM: ver GET {settings.orchestrator_url}/health)"
+                    )
+                continue
+
+            idle_count = 0
+            L.info(f"Job recibido — type={job.type.value} id={job.id}")
+
+            # v61-FIX (auditoría, crítico #1): antes esto solo contaba
+            # jobs_done/jobs_failed en memoria del proceso — el estado en
+            # Redis se quedaba en "processing" para siempre (sin TTL),
+            # así que job_recovery lo reencolaba en CADA reinicio del
+            # worker, sin importar si ya había terminado hace horas. Ahora
+            # cada rama marca el resultado real en Redis (TTL 24h) antes de
+            # seguir — así job_recovery solo agarra jobs genuinamente
+            # huérfanos (worker murió a mitad de un job), no todo el
+            # historial completo.
+            if job.type == JobType.ANALYZE:
+                try:
+                    await handle_analyze(job, c)
+                    jobs_done += 1
+                    await c.job_repo.update_job_status(job.id, "done", ttl_seconds=86400)
+                except Exception as e:
+                    jobs_failed += 1
+                    await c.job_repo.update_job_error(job.id, str(e))
+            elif job.type == JobType.GENERATE:
+                try:
+                    await handle_generate(job, c)
+                    jobs_done += 1
+                    await c.job_repo.update_job_status(job.id, "done", ttl_seconds=86400)
+                except Exception as e:
+                    jobs_failed += 1
+                    await c.job_repo.update_job_error(job.id, str(e))
+            elif job.type == JobType.MORE_IDEAS:
+                try:
+                    await handle_more_ideas(job, c)
+                    jobs_done += 1
+                    await c.job_repo.update_job_status(job.id, "done", ttl_seconds=86400)
+                except Exception as e:
+                    jobs_failed += 1
+                    await c.job_repo.update_job_error(job.id, str(e))
+            elif job.type == JobType.VARIATIONS:
+                try:
+                    await handle_variations(job, c)
+                    jobs_done += 1
+                    await c.job_repo.update_job_status(job.id, "done", ttl_seconds=86400)
+                except Exception as e:
+                    jobs_failed += 1
+                    await c.job_repo.update_job_error(job.id, str(e))
+            else:
+                L.warn(f"Tipo de job desconocido: {job.type!r} — descartando")
+                await c.job_repo.update_job_error(job.id, f"tipo de job desconocido: {job.type!r}")
+
+            L.debug(f"Jobs completados: {jobs_done} | fallidos: {jobs_failed}")
+
+        except KeyboardInterrupt:
+            L.info("Worker detenido por el usuario (KeyboardInterrupt)")
+            L.info(f"  Resumen: {jobs_done} jobs completados, {jobs_failed} fallidos")
+            _hb_task.cancel()
+            break
+
+        except Exception as e:
+            jobs_failed += 1
+            L.error(
+                f"ERROR no capturado en loop principal: {type(e).__name__}: {e}",
+                exc=e,
+            )
+            L.warn("Reintentando en 2s...")
+            await asyncio.sleep(2)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
