@@ -1,0 +1,31 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root { color-scheme: dark; }
+html, body, #app { height: 100%; }
+body {
+  @apply bg-zinc-950 text-zinc-100 antialiased;
+  font-family: 'Space Grotesk', system-ui, sans-serif;
+}
+.card { @apply border border-zinc-800 rounded-xl bg-zinc-900/60; }
+.btn  {
+  @apply inline-flex items-center justify-center gap-2 rounded-lg px-4 py-2 text-sm font-medium
+         transition-colors disabled:opacity-40 disabled:cursor-not-allowed;
+}
+.btn-primary { @apply bg-amber-400 text-zinc-950 hover:bg-amber-300; }
+.btn-ghost   { @apply border border-zinc-700 text-zinc-200 hover:border-zinc-500 hover:bg-zinc-800; }
+.btn-sm      { @apply px-3 py-1.5 text-xs font-bold; }
+.elevated-button {
+  @apply inline-flex items-center justify-center gap-2 whitespace-nowrap rounded-lg bg-amber-400 px-4 py-2 text-sm font-bold
+         text-zinc-950 transition-colors hover:bg-amber-300 disabled:opacity-40 disabled:cursor-not-allowed;
+}
+.design-tile {
+  @apply rounded-xl border border-zinc-800 bg-zinc-900/40 transition-colors
+         hover:border-amber-400/40 hover:bg-zinc-900/70;
+}
+.group-card-space { @apply gap-5; }
+input, select, textarea {
+  @apply w-full rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm outline-none
+         focus:border-amber-400/60;
+}

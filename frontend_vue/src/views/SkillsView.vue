@@ -1,0 +1,406 @@
+<template>
+  <div>
+    <header class="mb-2"><h1 class="text-2xl font-black">Habilidades MAD WAYS</h1></header>
+    <p class="mb-8 text-sm text-zinc-400">Lo aprendido del oficio: estilos dominados, tendencias y pedidos reales que enseñan al motor.</p>
+    <p v-if="store.error" class="mb-5 rounded-lg bg-red-950/60 px-4 py-3 text-sm text-red-300">{{ store.error }}</p>
+
+    <section class="rounded-xl border border-zinc-800 bg-zinc-900/40 p-5">
+      <h2 class="text-[11px] uppercase tracking-widest text-amber-300">Tendencias detectadas</h2>
+      <div v-if="store.trends.length" class="mt-4 space-y-3">
+        <div v-for="t in store.trends" :key="t.id" class="flex items-center gap-4">
+          <span class="w-40 truncate text-sm text-zinc-200">{{ t.nombre }}</span>
+          <div class="h-1.5 flex-1 overflow-hidden rounded bg-zinc-800">
+            <div class="h-full rounded bg-amber-400" :style="{ width: Math.min(100, (t.impacto||50)) + '%' }"></div>
+          </div>
+          <span class="w-8 text-right text-xs text-zinc-400">{{ t.impacto||50 }}%</span>
+        </div>
+      </div>
+      <p v-else class="mt-4 text-sm text-zinc-600">Sin tendencias aún.</p>
+    </section>
+
+    <section class="mt-6 rounded-xl border border-zinc-800 bg-zinc-900/40 p-5">
+      <h2 class="text-[11px] uppercase tracking-widest text-amber-300">Estilos dominados</h2>
+      <div v-if="store.skills.length" class="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2">
+        <div v-for="s in store.skills" :key="s.id||s.nombre" class="flex items-center justify-between rounded-lg bg-zinc-950/60 px-4 py-3">
+          <p class="text-sm font-medium">{{ s.nombre || s.titulo }}</p>
+          <span class="rounded bg-zinc-800 px-2 py-0.5 text-[10px] text-zinc-400">{{ s.nivel||s.proficiency||0 }}/10</span>
+        </div>
+      </div>
+      <p v-else class="mt-4 text-sm text-zinc-600">Sin skills registradas.</p>
+    </section>
+
+    <section class="mt-6 rounded-xl border border-zinc-800 bg-zinc-900/40 p-5">
+      <h2 class="text-[11px] uppercase tracking-widest text-amber-300">Entrená al motor — aprende de tus referencias</h2>
+      <p class="mt-1 text-sm text-zinc-400">Subí fotos de diseños que te gusten (frente, reverso o hasta 3 referencias). El sistema analiza el estilo, los colores y la composición, y lo aplica en ideas y prompts futuros.</p>
+
+      <form class="mt-4 rounded-lg bg-zinc-950/60 p-4" @submit.prevent="doLearnStyle">
+        <div class="grid grid-cols-1 gap-4 sm:grid-cols-3">
+          <div class="sm:col-span-2">
+            <label class="text-xs text-zinc-500">Nombre del estilo (requerido)</label>
+            <input
+              v-model="lsName"
+              required
+              placeholder="Ej: Gráfica vintage urbana"
+              class="mt-1 w-full rounded bg-zinc-900 px-3 py-2 text-sm text-zinc-200 placeholder-zinc-600 outline-none ring-amber-400 focus:ring-1"
+            />
+          </div>
+          <div>
+            <label class="text-xs text-zinc-500">Prenda</label>
+            <select
+              v-model="lsGarment"
+              class="mt-1 w-full cursor-pointer rounded bg-zinc-900 px-3 py-2 text-sm text-zinc-200 outline-none ring-amber-400 focus:ring-1"
+            >
+              <option v-for="(label, val) in garmentOptions" :key="val" :value="val">{{ label }}</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-3">
+          <div>
+            <label class="text-xs text-zinc-500">Frente (opcional)</label>
+            <input
+              type="file"
+              accept=".jpg,.jpeg,.png,.webp"
+              class="block w-full cursor-pointer rounded bg-zinc-900 px-3 py-2 text-sm text-zinc-300 file:mr-3 file:cursor-pointer file:rounded file:bg-amber-400 file:px-3 file:py-1 file:text-xs file:font-bold file:text-zinc-900"
+              @change="e => lsFront = e.target.files[0] || null"
+            />
+            <p class="mt-1 truncate text-[10px] text-zinc-600">{{ lsFront ? lsFront.name : 'Sin archivo' }}</p>
+          </div>
+          <div>
+            <label class="text-xs text-zinc-500">Reverso (opcional)</label>
+            <input
+              type="file"
+              accept=".jpg,.jpeg,.png,.webp"
+              class="block w-full cursor-pointer rounded bg-zinc-900 px-3 py-2 text-sm text-zinc-300 file:mr-3 file:cursor-pointer file:rounded file:bg-amber-400 file:px-3 file:py-1 file:text-xs file:font-bold file:text-zinc-900"
+              @change="e => lsBack = e.target.files[0] || null"
+            />
+            <p class="mt-1 truncate text-[10px] text-zinc-600">{{ lsBack ? lsBack.name : 'Sin archivo' }}</p>
+          </div>
+          <div>
+            <label class="text-xs text-zinc-500">Referencias extra (hasta 3)</label>
+            <input
+              type="file"
+              accept=".jpg,.jpeg,.png,.webp"
+              multiple
+              class="block w-full cursor-pointer rounded bg-zinc-900 px-3 py-2 text-sm text-zinc-300 file:mr-3 file:cursor-pointer file:rounded file:bg-amber-400 file:px-3 file:py-1 file:text-xs file:font-bold file:text-zinc-900"
+              @change="pickRefs"
+            />
+            <p v-if="lsRefs.length" class="mt-1 truncate text-[10px] text-zinc-400">{{ lsRefs.map(f => f.name).join(', ') }}</p>
+            <p v-else class="mt-1 text-[10px] text-zinc-600">Sin archivos</p>
+          </div>
+        </div>
+
+        <button
+          type="submit"
+          :disabled="!lsName.trim() || (!lsFront && !lsBack && !lsRefs.length) || lsUploading"
+          class="mt-4 rounded bg-amber-400 px-4 py-2 text-sm font-bold text-zinc-900 disabled:cursor-not-allowed disabled:opacity-40"
+        >
+          {{ lsUploading ? 'Analizando estilo… puede tardar 1–3 min' : 'Aprender este estilo' }}
+        </button>
+        <p v-if="lsMsg" :class="[lsErr ? 'mt-2 text-xs text-red-400' : 'mt-2 text-xs text-emerald-400']">{{ lsMsg }}</p>
+        <p class="mt-2 text-[10px] text-zinc-600">Máx. 10 MB por imagen (JPG, PNG, WEBP). Se necesitan frente, reverso o al menos una referencia.</p>
+      </form>
+
+      <div v-if="lsLoading" class="mt-6 text-sm text-zinc-500">Cargando estilos aprendidos…</div>
+      <div v-else-if="store.learnedStyles.length" class="mt-6">
+        <h3 class="text-sm font-semibold text-zinc-300">Estilos aprendidos ({{ store.learnedStyles.length }})</h3>
+        <div class="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <div v-for="s in store.learnedStyles" :key="s.id" class="flex gap-3 rounded-lg bg-zinc-950/60 p-3">
+            <a :href="stylePreviewUrl(s) || undefined" target="_blank" class="shrink-0" :title="stylePreviewUrl(s) ? 'Ver imagen original' : 'Sin imagen disponible'">
+              <img
+                v-if="stylePreviewUrl(s) && !lsBroken[s.id]"
+                :src="stylePreviewUrl(s)"
+                alt="preview del estilo"
+                @error="onImgError(s)"
+                class="h-20 w-16 rounded border border-zinc-800 bg-zinc-900 object-cover"
+              />
+              <div v-else class="flex h-20 w-16 items-center justify-center rounded border border-dashed border-zinc-800 text-center text-[10px] leading-tight text-zinc-600">sin foto</div>
+            </a>
+            <div class="min-w-0 flex-1">
+              <div class="flex items-start justify-between gap-2">
+                <p class="truncate text-sm font-medium">{{ s.name }}</p>
+                <button @click="delLearnedStyle(s)" class="shrink-0 text-xs text-red-400 hover:underline">eliminar</button>
+              </div>
+              <p class="mt-0.5 text-[10px] uppercase tracking-wide text-zinc-500">{{ garmentLabel(s.garment_type) }}</p>
+              <p class="mt-1 truncate text-xs text-zinc-500" :title="s.description">{{ s.description }}</p>
+              <div class="mt-2 flex items-center gap-1.5">
+                <span
+                  v-for="(c, i) in (s.key_colors || []).slice(0, 5)"
+                  :key="i"
+                  class="h-4 w-4 rounded-full border border-zinc-700"
+                  :style="{ backgroundColor: /^#[0-9a-f]{3,8}$/i.test(c) ? c : '#888' }"
+                  :title="c"
+                ></span>
+                <span v-if="refCount(s)" class="ml-auto text-[10px] text-zinc-600">{{ refCount(s) }} ref(s)</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <p v-else class="mt-6 text-sm text-zinc-600">Sin estilos aprendidos aún.</p>
+    </section>
+
+    <section class="mt-6 rounded-xl border border-zinc-800 bg-zinc-900/40 p-5">
+      <h2 class="text-[11px] uppercase tracking-widest text-amber-300">Cerebro técnico — documentación de producción</h2>
+      <p class="mt-1 text-sm text-zinc-400">Subí manuales/cursos de estampado, color, prendas o tipografía. El sistema extrae reglas y las aplica como limitaciones técnicas en ideas y prompts.</p>
+
+      <form class="mt-4 rounded-lg bg-zinc-950/60 p-4" @submit.prevent="doUpload">
+        <label class="text-xs text-zinc-500">Título (opcional)</label>
+        <input
+          v-model="newTitle"
+          placeholder="Manual de DTG 2024"
+          class="mt-1 w-full rounded bg-zinc-900 px-3 py-2 text-sm text-zinc-200 placeholder-zinc-600 outline-none ring-amber-400 focus:ring-1"
+        />
+        <input
+          type="file"
+          accept=".pdf,.txt,.md,.markdown"
+          class="mt-3 block w-full cursor-pointer rounded bg-zinc-900 px-3 py-2 text-sm text-zinc-300 file:mr-3 file:cursor-pointer file:rounded file:bg-amber-400 file:px-3 file:py-1 file:text-xs file:font-bold file:text-zinc-900"
+          @change="e => newFile = e.target.files[0] || null"
+        />
+        <button
+          type="submit"
+          :disabled="!newFile || uploading"
+          class="mt-3 rounded bg-amber-400 px-4 py-2 text-sm font-bold text-zinc-900 disabled:cursor-not-allowed disabled:opacity-40"
+        >
+          {{ uploading ? 'Analizando… puede tardar ~1–3 min' : 'Subir y analizar' }}
+        </button>
+        <p v-if="uploadMsg" :class="uploadErr ? 'mt-2 text-xs text-red-400' : 'mt-2 text-xs text-emerald-400'">{{ uploadMsg }}</p>
+      </form>
+
+      <div v-if="store.techDocs.length" class="mt-4 space-y-3">
+        <div v-for="d in store.techDocs" :key="d.id" class="rounded-lg bg-zinc-950/60 px-4 py-3">
+          <div class="flex items-center gap-3">
+            <p class="flex-1 truncate text-sm font-medium">{{ d.title }}</p>
+            <span :class="`rounded px-2 py-0.5 text-[10px] ${statusClass(d.status)}`">{{ statusLabel(d.status) }}</span>
+          </div>
+          <p class="mt-1 truncate text-xs text-zinc-500">{{ d.summary || d.extraction_error || d.source_filename }}</p>
+          <div class="mt-2 flex items-center gap-4 text-xs">
+            <span class="rounded bg-zinc-800 px-2 py-0.5 text-[10px] text-zinc-400">{{ d.category }}</span>
+            <span class="text-zinc-500">{{ d.rules_count ?? d.source_filename }}</span>
+            <button class="text-amber-400 hover:underline" @click="toggleSource(d.id)">{{ sourceOpen[d.id] ? 'ocultar' : 'ver fuente' }}</button>
+            <button @click="doDelete(d)" class="ml-auto text-red-400 hover:underline">eliminar</button>
+          </div>
+          <pre v-if="sourceOpen[d.id]" class="mt-3 overflow-x-auto whitespace-pre-wrap rounded-md bg-zinc-950 p-3 text-[11px] leading-relaxed text-zinc-400">{{ sourceText[d.id] || 'Cargando fuente…' }}</pre>
+        </div>
+      </div>
+      <p v-else class="mt-4 text-sm text-zinc-600">Sin documentos técnicos subidos.</p>
+    </section>
+
+    <section class="mt-6 rounded-xl border border-zinc-800 bg-zinc-900/40 p-5">
+      <h2 class="text-[11px] uppercase tracking-widest text-amber-300">Docencia — Gemini aprende de tu feedback</h2>
+      <p class="mt-1 text-sm text-zinc-400">Cada aprobación/descarte ajusta el prompt final con ejemplos reales. Estado del fine-tune y del corpus de ejemplos.</p>
+
+      <div class="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-3">
+        <div class="rounded-lg bg-zinc-950/60 p-4">
+          <p class="text-[10px] uppercase tracking-widest text-zinc-500">Gemini</p>
+          <p class="mt-1 text-sm font-bold" :class="store.geminiStats?.gemini_enabled ? 'text-emerald-400' : 'text-red-400'">
+            {{ store.geminiStats?.gemini_enabled ? 'habilitado' : 'no habilitado' }}
+          </p>
+          <p class="mt-1 text-[11px] text-zinc-500">{{ (store.geminiStats?.total_examples ?? 0) }} ejemplos en el corpus</p>
+        </div>
+        <div class="rounded-lg bg-zinc-950/60 p-4">
+          <p class="text-[10px] uppercase tracking-widest text-zinc-500">Fine-tune</p>
+          <p class="mt-1 text-sm font-bold" :class="store.finetuneStatus?.ready ? 'text-emerald-400' : 'text-amber-300'">
+            {{ store.finetuneStatus?.ready ? 'modelo listo' : 'entrenando / pendiente' }}
+          </p>
+          <p class="mt-1 text-[11px] text-zinc-500">
+            {{ store.finetuneStatus?.total_examples ?? 0 }}/{{ store.finetuneStatus?.min_required ?? '—' }} ejemplos
+            <template v-if="store.finetuneStatus?.model_name"> · {{ store.finetuneStatus.model_name }}</template>
+          </p>
+          <p v-if="store.finetuneStatus?.message" class="mt-1 text-[11px] text-zinc-400">{{ store.finetuneStatus.message }}</p>
+        </div>
+        <div class="rounded-lg bg-zinc-950/60 p-4">
+          <p class="text-[10px] uppercase tracking-widest text-zinc-500">Corpus por categoría</p>
+          <p class="mt-1 text-xs text-zinc-300" v-if="Object.keys(byCategory).length">
+            {{ Object.entries(byCategory).map(([k, v]) => `${k.split(':')[0]}:${v}`).join(' · ') }}
+          </p>
+          <p v-else class="mt-1 text-xs text-zinc-600">Sin datos.</p>
+        </div>
+      </div>
+
+      <div class="mt-4">
+        <h3 class="text-sm font-semibold text-zinc-300">Ejemplos recientes ({{ store.geminiExamples.length }})</h3>
+        <div v-if="store.geminiExamples.length" class="mt-2 space-y-2">
+          <div v-for="ex in store.geminiExamples" :key="ex.id" class="flex items-center gap-3 rounded-lg bg-zinc-950/60 px-3 py-2">
+            <div class="min-w-0 flex-1">
+              <p class="truncate text-xs text-zinc-300"><span class="text-zinc-500">{{ ex.category }}</span>{{ ex.genero ? ' · ' + ex.genero : '' }} — {{ ex.tipo || ex.name }}</p>
+              <p class="mt-0.5 truncate text-[11px] text-zinc-600" :title="ex.input_context">{{ ex.input_context }}</p>
+            </div>
+            <span class="shrink-0 text-[10px] text-zinc-600">mejora {{ ex.score_before }} → {{ ex.score_after }}</span>
+            <button @click="delExample(ex)" class="shrink-0 text-xs text-red-400 hover:underline">eliminar</button>
+          </div>
+        </div>
+        <p v-else class="mt-2 text-sm text-zinc-600">Sin ejemplos aún — aparecen cuando aprobás piezas.</p>
+      </div>
+    </section>
+  </div>
+</template>
+<script setup>
+import { onMounted, ref, computed } from "vue"
+import { useStudioStore } from "../stores/studio"
+import { api } from "../services/api"
+const store = useStudioStore()
+const byCategory = computed(() => store.geminiStats?.by_category || {})
+
+const newTitle = ref("")
+const newFile = ref(null)
+const uploading = ref(false)
+const uploadMsg = ref("")
+const uploadErr = ref(false)
+const sourceOpen = ref({})
+const sourceText = ref({})
+
+async function toggleSource(id) {
+  if (sourceOpen.value[id]) { sourceOpen.value[id] = false; return }
+  sourceOpen.value = { ...sourceOpen.value, [id]: true }
+  if (sourceText.value[id] == null) {
+    try {
+      sourceText.value = { ...sourceText.value, [id]: await api.techDocSourceText(id) }
+    } catch (e) {
+      sourceText.value = { ...sourceText.value, [id]: `Error al leer la fuente: ${e.message}` }
+    }
+  }
+}
+
+async function delExample(ex) {
+  if (!confirm(`Eliminar el ejemplo «${ex.tipo || ex.id}»?`)) return
+  try { await store.deleteGeminiExample(ex.id) }
+  catch { /* error ya en store.error */ }
+}
+
+function statusLabel(s) {
+  return { analyzed: "analizado", extracting: "analizando", failed: "falló análisis", extraction_error: "sin texto" }[s] || s
+}
+function statusClass(s) {
+  const map = {
+    analyzed: "bg-emerald-950 text-emerald-300",
+    extracting: "bg-amber-950 text-amber-300",
+    failed: "bg-orange-950 text-orange-300",
+    extraction_error: "bg-red-950 text-red-300",
+  }
+  return map[s] || "bg-zinc-800 text-zinc-400"
+}
+
+const garmentOptions = {
+  tshirt: 'Remera',
+  hoodie: 'Hoodie',
+  longsleeve: 'Longsleeve',
+  totebag: 'Tote bag',
+  cap: 'Gorra',
+  poster: 'Poster',
+}
+const garmentLabel = (g) => garmentOptions[g] || g || '—'
+
+const lsName = ref("")
+const lsGarment = ref("tshirt")
+const lsFront = ref(null)
+const lsBack = ref(null)
+const lsRefs = ref([])
+const lsUploading = ref(false)
+const lsMsg = ref("")
+const lsErr = ref(false)
+const lsLoading = ref(false)
+const lsBroken = ref({})
+
+function pickRefs(e) {
+  lsRefs.value = Array.from(e.target.files || []).slice(0, 3)
+}
+
+function stylePreviewUrl(s) {
+  const sides = s.sides || []
+  if (sides.includes("frente")) return `/api/skills/styles/${s.id}/image/frente`
+  if (sides.includes("ref1")) return `/api/skills/styles/${s.id}/image/ref1`
+  const objs = s.minio_objects || {}
+  const keys = Object.keys(objs)
+  const fallbacks = ["frente", "reverso", "ref1", "ref2", "ref3"]
+  for (const k of fallbacks) if (objs[k]) return `/api/skills/styles/${s.id}/image/${k}`
+  if (keys.length) return `/api/skills/styles/${s.id}/image/${keys[0]}`
+  return null
+}
+
+function refCount(s) {
+  return s.reference_count || (s.sides && s.sides.length) || Object.keys(s.minio_objects || {}).length || 0
+}
+
+function onImgError(s) { lsBroken.value = { ...lsBroken.value, [s.id]: true } }
+
+async function reloadLearned() {
+  lsLoading.value = true
+  try { await store.loadLearnedStyles() } finally { lsLoading.value = false }
+}
+
+async function doLearnStyle() {
+  if (!lsName.value.trim()) return
+  lsUploading.value = true
+  lsMsg.value = ""
+  lsErr.value = false
+  const fd = new FormData()
+  fd.append("name", lsName.value.trim())
+  fd.append("garment_type", lsGarment.value)
+  if (lsFront.value) fd.append("front", lsFront.value)
+  if (lsBack.value) fd.append("back", lsBack.value)
+  lsRefs.value.forEach(f => fd.append("images", f))
+  try {
+    const r = await api.learnStyle(fd)
+    lsMsg.value = r.message || "Estilo aprendido"
+    await reloadLearned()
+    lsName.value = ""
+    lsGarment.value = "tshirt"
+    lsFront.value = null
+    lsBack.value = null
+    lsRefs.value = []
+  } catch (e) {
+    lsErr.value = true
+    lsMsg.value = e.message
+  } finally {
+    lsUploading.value = false
+  }
+}
+
+async function delLearnedStyle(s) {
+  if (!confirm(`Eliminar el estilo aprendido '${s.name}'?`)) return
+  try {
+    await api.deleteLearnedStyle(s.id)
+    await reloadLearned()
+  } catch (e) {
+    lsErr.value = true
+    lsMsg.value = e.message
+  }
+}
+
+async function doUpload() {
+  if (!newFile.value) return
+  uploading.value = true
+  uploadMsg.value = ""
+  uploadErr.value = false
+  try {
+    const r = await api.uploadTechDoc(newFile.value, newTitle.value)
+    uploadMsg.value = r.message
+    await store.loadTechDocs()
+    newFile.value = null
+    newTitle.value = ""
+  } catch (e) {
+    uploadErr.value = true
+    uploadMsg.value = e.message
+    await store.loadTechDocs()
+  } finally {
+    uploading.value = false
+  }
+}
+
+async function doDelete(d) {
+  if (!confirm(`Eliminar '${d.title}'?`)) return
+  try {
+    await api.deleteTechDoc(d.id)
+    await store.loadTechDocs()
+  } catch (e) {
+    uploadErr.value = true
+    uploadMsg.value = e.message
+  }
+}
+
+onMounted(() => {
+  store.loadTrends(); store.loadSkills(); store.loadTechDocs(); reloadLearned()
+  store.loadGeminiPanel().catch(() => {})
+})
+</script>

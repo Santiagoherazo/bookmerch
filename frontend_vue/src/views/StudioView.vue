@@ -1,0 +1,215 @@
+<template>
+  <div class="mx-auto max-w-5xl">
+    <header class="mb-8 flex items-baseline justify-between">
+      <div>
+        <p class="text-[10px] uppercase tracking-widest text-zinc-500">Estudio de diseño</p>
+        <h1 class="mt-1 text-2xl font-black">{{ store.design?.idea_nombre || store.currentIdea?.tipo || "Studio" }}</h1>
+      </div>
+      <div class="flex items-center gap-2">
+        <span v-if="!store.design" class="text-xs text-zinc-500">{{ store.currentIdea?.nombre }}</span>
+        <span v-else class="inline-flex items-center gap-1.5 text-xs"
+          :class="{ 'text-emerald-400': store.design.status === 'done', 'text-amber-300': store.design.status === 'awaiting_approval', 'text-red-400': store.design.status === 'error' }">
+          <span class="size-1.5 rounded-full"
+            :class="{ 'bg-emerald-400': store.design.status === 'done', 'bg-amber-300': store.design.status === 'awaiting_approval', 'bg-red-400': store.design.status === 'error' }"></span>
+          {{ phaseLabel(store.design.status) }}
+        </span>
+      </div>
+    </header>
+
+    <p v-if="store.error" class="mb-5 rounded-lg bg-red-950/60 px-4 py-3 text-sm text-red-300">{{ store.error }}</p>
+
+    <section class="mb-5 grid gap-3 sm:grid-cols-3" v-if="store.currentIdea">
+      <div class="card p-4 text-sm">
+        <span class="text-[10px] uppercase tracking-widest text-zinc-500">Elemento central</span>
+        <p class="mt-1 font-semibold text-amber-200">{{ store.currentIdea.elemento_central }}</p>
+      </div>
+      <div class="card p-4 text-sm">
+        <span class="text-[10px] uppercase tracking-widest text-zinc-500">Composición</span>
+        <p class="mt-1 font-semibold">{{ store.currentIdea.fuente_narrativa }}</p>
+      </div>
+      <div class="card p-4 text-sm">
+        <span class="text-[10px] uppercase tracking-widest text-zinc-500">Técnica</span>
+        <p class="mt-1 font-semibold">{{ store.currentIdea.tipo }}</p>
+      </div>
+    </section>
+
+    <div v-if="store.currentIdea && !store.design" class="grid gap-6 lg:grid-cols-2">
+      <section class="card overflow-hidden">
+        <div class="flex aspect-[3/4] items-center justify-center bg-gradient-to-br from-zinc-800 via-zinc-900 to-black p-8">
+          <template v-if="store.currentIdea.paleta?.length">
+            <div class="flex gap-1">
+              <div v-for="c in store.currentIdea.paleta" :key="c"
+                class="size-14 rounded-lg border border-white/10 shadow-lg" :style="{ background: c }"></div>
+            </div>
+          </template>
+          <div v-else class="aspect-[3/4] max-w-[240px] w-full rounded-lg border border-dashed border-zinc-700 bg-zinc-900/80"
+            style="background-image: repeating-conic-gradient(#fff2 0% 25%, transparent 0% 50%); background-size: 20px 20px;"></div>
+        </div>
+        <div class="border-t border-zinc-800 px-5 py-4">
+          <span class="text-[10px] uppercase tracking-widest text-zinc-500">Paleta sugerida</span>
+          <p v-if="store.currentIdea.paleta?.length" class="mt-2 flex items-center gap-1">
+            <span v-for="c in store.currentIdea.paleta.slice(0, 6)" :key="c"
+              class="inline-block size-4 rounded-full border border-white/20 shadow" :style="{ background: c }"></span>
+            <span class="ml-2 text-xs text-zinc-500">{{ store.currentIdea.paleta.length }} colores</span>
+          </p>
+          <p v-else class="mt-1 text-sm text-zinc-600">Sin paleta asignada</p>
+        </div>
+      </section>
+
+      <section class="space-y-6">
+        <div class="card p-5">
+          <span class="text-[10px] uppercase tracking-widest text-amber-300">Descripción narrativa</span>
+          <p class="mt-3 text-sm leading-relaxed text-zinc-300">{{ store.currentIdea.descripcion }}</p>
+        </div>
+
+        <div class="card p-5">
+          <span class="text-[10px] uppercase tracking-widest text-amber-300">Prompt para Flux</span>
+          <p class="mt-3 whitespace-pre-wrap text-xs leading-relaxed text-zinc-300">{{ store.currentIdea.prompt_en }}</p>
+          <p class="mt-4 border-t border-zinc-800 pt-3 text-[11px] text-zinc-500">{{ store.currentIdea.negative_prompt }}</p>
+        </div>
+
+        <div class="flex gap-3">
+          <button class="btn btn-primary btn-sm flex-1" @click="generate()" :disabled="store.loading || store.designPolling">
+            <template v-if="store.designPolling">
+              <span class="size-2 animate-pulse rounded-full bg-zinc-900"></span>
+              {{ phaseLabel(store.design?.status || 'queued') }}
+            </template>
+            <template v-else-if="store.loading">Generando en Flux…</template>
+            <template v-else>Generar pieza de arte →</template>
+          </button>
+        </div>
+      </section>
+    </div>
+
+    <!-- Panel de resultado (también visible desde el historial) -->
+    <section v-if="store.design?.id" class="space-y-5">
+      <div class="card overflow-hidden">
+        <div class="flex items-center justify-between border-b border-zinc-800 px-5 py-3">
+          <span class="text-[10px] uppercase tracking-widest text-amber-300">Resultado del diseño</span>
+          <button class="text-xs text-zinc-500 hover:text-zinc-300" @click="closeResult()">Cerrar vista ✕</button>
+        </div>
+
+        <div v-if="store.designPolling" class="flex flex-col items-center gap-3 px-6 py-12 text-center">
+          <span class="size-2 animate-pulse rounded-full bg-amber-400"></span>
+          <p class="text-sm font-semibold text-amber-300">{{ phaseLabel(store.design?.status || 'queued') }}</p>
+          <p v-if="store.design?.progress" class="text-xs text-zinc-500">Progreso: {{ store.design.progress }}%</p>
+          <p class="text-xs text-zinc-500">El backend encola el trabajo y la imagen aparece sola acá cuando Flux termine.</p>
+        </div>
+
+        <div v-else-if="store.designError" class="px-6 py-12 text-center">
+          <p class="text-sm text-red-300">{{ store.designError }}</p>
+          <RouterLink to="/history" class="btn btn-ghost btn-sm mt-3">Revisar el historial →</RouterLink>
+        </div>
+
+        <template v-else>
+          <div v-if="assets.length" class="flex flex-wrap gap-1 border-b border-zinc-800 px-5 py-3">
+            <button v-for="a in assets" :key="a.label" @click="activeTab = a.label"
+              class="rounded-md px-3 py-1 text-[11px] uppercase tracking-widest transition"
+              :class="activeTab === a.label ? 'bg-amber-400 text-black' : 'text-zinc-400 hover:text-zinc-200'">
+              {{ a.label }}
+            </button>
+          </div>
+          <div class="flex aspect-[3/4] max-h-[70vh] items-center justify-center bg-gradient-to-br from-zinc-800 via-zinc-900 to-black p-6">
+            <img :src="activeAsset?.url" :alt="activeAsset?.label || 'Diseño'"
+              class="max-h-full max-w-full rounded-lg border border-white/10 object-contain" loading="lazy" />
+          </div>
+          <div class="flex flex-wrap items-center gap-2 border-t border-zinc-800 px-5 py-4">
+            <a v-if="activeAsset?.url" :href="activeAsset.url" target="_blank" rel="noopener"
+              class="btn btn-ghost btn-sm">Abrir en pestaña →</a>
+            <span v-if="store.design.status === 'done'" class="ml-1 inline-flex items-center gap-1.5 text-xs font-semibold text-emerald-400">
+              <svg class="size-3.5" viewBox="0 0 20 20" fill="currentColor"><path fill-rule="evenodd" d="M16.704 4.153a.75.75 0 01.143 1.052l-8 10.5a.75.75 0 01-1.127.075l-4.5-4.5a.75.75 0 011.06-1.06l3.894 3.893 7.48-9.817a.75.75 0 011.05-.143z" clip-rule="evenodd"/></svg>
+              Confirmado ✓
+            </span>
+            <span class="ml-auto flex flex-wrap items-center gap-2">
+              <button v-if="store.design.status !== 'done' && store.design.status !== 'error'"
+                class="btn btn-primary btn-sm" :disabled="store.approvingDesign" @click="approve()">
+                {{ store.approvingDesign ? 'Confirmando…' : 'Aprobar pieza →' }}
+              </button>
+              <button v-if="store.design.status === 'done'" class="btn btn-ghost btn-sm"
+                :disabled="store.catalogPending" @click="makeCatalog()">
+                {{ store.catalogPending ? 'Generando PDF…' : 'Descargar catálogo PDF' }}
+              </button>
+              <button class="btn btn-sm border border-red-900/50 text-red-400 hover:bg-red-950/40" @click="destroy()">Eliminar</button>
+            </span>
+          </div>
+          <a v-if="store.catalogUrl" :href="store.catalogUrl" target="_blank" rel="noopener"
+            class="block border-t border-zinc-800 px-5 py-3 text-xs font-semibold text-amber-300 hover:text-amber-200">
+            Catálogo PDF generado — abrir PDF →
+          </a>
+          <p v-if="store.design.storypoints?.length" class="border-t border-zinc-800 px-5 py-4 text-xs text-zinc-500">
+            Línea de composición: {{ store.design.storypoints.join(' → ') }}
+          </p>
+        </template>
+      </div>
+    </section>
+
+    <div v-if="!store.currentIdea && !store.design && !store.designPolling" class="mt-12 flex flex-col items-center gap-3 text-center">
+      <p class="text-sm text-zinc-500">No hay una idea seleccionada.</p>
+      <RouterLink to="/" class="btn btn-ghost btn-sm">Ir a la biblioteca →</RouterLink>
+    </div>
+  </div>
+</template>
+
+<script setup>
+import { computed, ref, onMounted, watch } from "vue"
+import { useStudioStore, designPhaseLabel } from "../stores/studio"
+import { api } from "../services/api"
+
+const store = useStudioStore()
+const phaseLabel = (s) => designPhaseLabel(s)
+const activeTab = ref('Frente')
+const designId = computed(() => store.design?.id)
+
+const assets = computed(() => {
+  const d = store.design
+  if (!d) return []
+  return [
+    { label: 'Frente', url: d.image_url },
+    { label: 'Reverso', url: d.image_url_back },
+    { label: 'Mockup', url: d.id ? api.designMockupUrl(d.id, d.garment_type || 'tshirt') : '' },
+    { label: 'Compuesto', url: d.composed_url },
+    { label: 'Print SVG', url: d.print_svg_url },
+    { label: 'Asset impresión', url: d.print_asset_url },
+    { label: 'Perfil color', url: d.color_profile_svg_url },
+  ].filter((a) => a.url)
+})
+
+const activeAsset = computed(() => assets.value.find((a) => a.label === activeTab.value) || assets.value[0])
+
+watch(designId, () => { activeTab.value = 'Frente' })
+
+const generate = async () => {
+  try {
+    const r = await store.generateArt()
+    if (store.error) return
+    store.design = r
+    if (r?.design_id && r.status !== 'error') store.pollDesign(r.design_id)
+  } catch { /* error ya está en store.error */ }
+}
+
+const approve = async () => {
+  try { await store.approveDesign(store.design.id) }
+  catch { /* error en store.error */ }
+}
+
+const destroy = async () => {
+  if (!window.confirm('¿Eliminar este diseño? No se puede deshacer.')) return
+  try { await store.deleteDesign(store.design.id) }
+  catch { /* error en store.error */ }
+}
+
+const makeCatalog = async () => {
+  try { await store.generateCatalog([store.design.id]) }
+  catch { /* error en store.error */ }
+}
+
+const closeResult = () => {
+  store.design = null
+  store.designError = ''
+  store.catalogUrl = ''
+}
+
+onMounted(() => {
+  if (!store.currentIdea) store.loadPending()
+})
+</script>

@@ -1,0 +1,543 @@
+import { defineStore } from 'pinia'
+import { api } from '../services/api'
+
+const IDEA_KEY = 'bookmerch:idea'
+const DESIGN_ACTIVE = ['queued', 'refining_prompt', 'generating', 'processing', 'awaiting_approval']
+const DESIGN_DONE = ['done', 'awaiting_approval', 'error']
+
+export function designPhaseLabel(status) {
+  const map = {
+    queued: 'Encargado el diseño — en cola…',
+    refining_prompt: 'Refinando prompt con el LLM…',
+    generating: 'Pintando en Flux… (1–4 min)',
+    awaiting_approval: '¡Render listo! Esperando aprobación',
+    done: 'Diseño listo ✓',
+    error: 'El diseño falló',
+  }
+  return map[status] || status || '—'
+}
+
+export function bookStatusLabel(status, progress) {
+  const map = {
+    uploaded: 'Libro subido',
+    queued: 'En cola…',
+    extracting: 'Extrayendo texto del PDF…',
+    analyzing: 'Analizando la obra (lectura completa)…',
+    generating_ideas: 'Componiendo las ideas de merch…',
+    done: 'Análisis completo',
+    error: 'Error en el análisis',
+  }
+  const base = map[status] || status || '…'
+  return progress != null ? `${base} (${progress}%)` : base
+}
+
+function readPendingIdea() {
+  const raw = window.sessionStorage.getItem(IDEA_KEY)
+  if (!raw) return null
+  try {
+    const parsed = JSON.parse(raw)
+    if (parsed && parsed.idea && parsed.book_id) {
+      return { idea: parsed.idea, book_id: parsed.book_id }
+    }
+    // Compatibilidad con la clave vieja: solo la idea, sin book_id.
+    return { idea: parsed, book_id: null }
+  } catch {
+    return null
+  }
+}
+
+export const useStudioStore = defineStore('studio', {
+  state: () => ({
+    books: [],
+    ideas: [],
+    gallery: [],
+    genreBlocks: [],
+    trends: [],
+    skills: [],
+    techDocs: [],
+    learnedStyles: [],
+    jobs: [],
+    services: [],
+    selectedBookId: null,
+    selectedBook: null,
+    currentIdea: null,
+    loading: false,
+    seeding: false,
+    seedingMessage: '',
+    seedingStatus: '',
+    seedingProgress: 0,
+    uploading: false,
+    design: null,
+    designPolling: false,
+    designError: '',
+    error: '',
+    // EJ-7: sistema / cola / docencia / knowledge
+    system: null,
+    gpuQueue: null,
+    geminiStats: null,
+    geminiExamples: [],
+    finetuneStatus: null,
+    knowledgeBackups: [],
+    catalogPending: false,
+    catalogUrl: '',
+  }),
+  actions: {
+    async loadBooks() {
+      this.loading = true; this.error = ''
+      try {
+        const list = (await api.listBooks()) || []
+        this.books = list.map((b) => ({
+          ...b,
+          id: b.id || b.book_id,
+          titulo: b.titulo || b.filename || 'Libro sin título',
+          autor: b.autor || '',
+          genero: b.genero || b.status || '—',
+          epoca: b.epoca || '',
+          ideas: b.ideas || [],
+        }))
+      } catch (e) { this.error = e.message }
+      finally { this.loading = false }
+    },
+
+    async openBook(id) {
+      this.selectedBookId = id
+      this.ideas = []
+      this.loading = true; this.error = ''
+      try {
+        const r = await api.getBookStatus(id)
+        const an = r.analysis
+        this.selectedBook = {
+          id: r.book_id, book_id: r.book_id, filename: r.filename,
+          status: r.status, progress: r.progress, error: r.error,
+          titulo: an?.titulo || r.filename || 'Libro',
+          autor: an?.autor || '',
+          genero: an?.genero || '',
+          epoca: an?.epoca || '',
+          paleta_sugerida: an?.paleta_sugerida || [],
+        }
+        this.ideas = r.ideas || []
+      } catch (e) { this.error = e.message }
+      finally { this.loading = false }
+    },
+
+    openGallery(id) { return this.openBook(id) },
+
+    async uploadBook(file) {
+      this.uploading = true; this.error = ''
+      try {
+        const r = await api.uploadBook(file)
+        await this.loadBooks()
+        const nuevo = this.books.find((b) => b.id === r.book_id)
+        if (nuevo) this.selectedBook = nuevo
+        return r
+      } catch (e) { this.error = e.message; throw e }
+      finally { this.uploading = false }
+    },
+
+    async seedIdeas(bookId, opts = {}) {
+      const bid = bookId || this.selectedBookId
+      if (!bid) return
+      this.selectedBookId = bid
+      this.seeding = true; this.error = ''
+      this.seedingMessage = 'Encargando el análisis (web research incluido)…'
+      this.seedingStatus = ''
+      this.seedingProgress = 0
+      const forceRegen = opts.force_regenerate !== false
+      const started = Date.now()
+      try {
+        const r = await api.analyzeBook(bid, forceRegen)
+        const deadline = Date.now() + 6 * 60 * 1000
+        while (Date.now() < deadline) {
+          await new Promise((res) => setTimeout(res, 4000))
+          const s = await api.getBookStatus(bid)
+          this.seedingStatus = s.status
+          this.seedingProgress = s.progress ?? 0
+          this.seedingMessage = bookStatusLabel(s.status, s.progress)
+          if (s.ideas?.length) {
+            this.ideas = s.ideas
+            const secs = Math.round((Date.now() - started) / 1000)
+            this.seedingMessage = `¡${s.ideas.length} ideas listas en ${secs}s!`
+            await this.openBook(bid)
+            return r
+          }
+          if (s.status && ['done', 'error', 'failed'].includes(s.status)) {
+            if (!s.ideas?.length && ['error', 'failed'].includes(s.status)) {
+              this.error = s.error || `El análisis terminó con estado ${s.status}`
+            }
+            this.seedingMessage = bookStatusLabel(s.status)
+            return r
+          }
+        }
+        const final = await api.getBookStatus(bid)
+        this.ideas = final.ideas || []
+        this.seedingMessage = 'El análisis sigue en cola. Revisalo desde la biblioteca.'
+        return r
+      } catch (e) { this.error = e.message }
+      finally { this.seeding = false }
+    },
+
+    async loadGallery() {
+      this.loading = true; this.error = ''
+      try { this.gallery = (await api.listGallery()) || [] }
+      catch (e) { this.error = e.message } finally { this.loading = false }
+    },
+
+    async loadJobs() {
+      this.loading = true; this.error = ''
+      try {
+        const list = (await api.listDesigns()) || []
+        this.jobs = list.map((j) => ({
+          ...j,
+          id: j.id,
+          book_title: j.book_id,
+          status: j.status,
+          ideas_count: j.idea_index,
+          corr_id: j.idea_nombre || j.design_id,
+          image_url: j.image_url || null,
+          idea_nombre: j.idea_nombre || '',
+          error: j.error || '',
+        }))
+      } catch (e) { this.error = e.message } finally { this.loading = false }
+    },
+
+    async loadGenreBlocks() {
+      this.loading = true; this.error = ''
+      try {
+        const r = await api.getGenreBlocks()
+        this.genreBlocks = (r?.blocks || []).map((b) => ({
+          ...b,
+          genero: b.label,
+          descripcion: b.visual_tone || 'Bloque literario con estilos visuales propios.',
+          estilos: b.genres || [],
+          tonos: b.color_hint ? [b.color_hint] : [],
+        }))
+      } catch (e) { this.error = e.message } finally { this.loading = false }
+    },
+
+    async loadTrends() {
+      this.loading = true; this.error = ''
+      try {
+        const r = await api.getTrends()
+        this.trends = (r?.trends || []).map((t) => ({
+          ...t,
+          nombre: t.label,
+          impacto: Math.max(0, Math.min(100, (t.commercial_score || 5) * 10)),
+        }))
+      } catch (e) { this.error = e.message } finally { this.loading = false }
+    },
+
+    async loadSkills() {
+      this.loading = true; this.error = ''
+      try {
+        const r = await api.getSkills()
+        const obj = r?.skills || {}
+        this.skills = Object.entries(obj).map(([id, s]) => ({
+          id,
+          nombre: s?.name || id,
+          nivel: 'Disponible',
+          descripcion: s?.description || '',
+          icon: s?.icon || '',
+        }))
+      } catch (e) { this.error = e.message } finally { this.loading = false }
+    },
+
+    async loadTechDocs() {
+      this.loading = true; this.error = ''
+      try {
+        const r = await api.techDocs()
+        this.techDocs = Array.isArray(r) ? r : (r?.docs || [])
+      } catch (e) { this.error = e.message } finally { this.loading = false }
+    },
+
+    async loadLearnedStyles() {
+      this.loading = true; this.error = ''
+      try { this.learnedStyles = (await api.getLearnedStyles()) || [] }
+      catch (e) { this.error = e.message } finally { this.loading = false }
+    },
+
+    async loadServices() {
+      this.loading = true; this.error = ''
+      try { this.services = (await api.getServices()) || [] }
+      catch (e) { this.error = e.message } finally { this.loading = false }
+    },
+
+    async loadStudio() {
+      await Promise.all([this.loadGenreBlocks(), this.loadTrends(), this.loadSkills(), this.loadServices()])
+    },
+
+    async loadPending() {
+      if (!this.books.length) await this.loadBooks().catch(() => {})
+      try {
+        const pending = readPendingIdea()
+        if (pending) {
+          this.currentIdea = pending.idea
+          if (pending.book_id) {
+            this.selectedBookId = pending.book_id
+            await this.openBook(pending.book_id).catch((e) => { this.error = e.message })
+          }
+        }
+      } catch { /* noop */ }
+    },
+
+    selectIdea(idea) {
+      this.currentIdea = idea
+      try {
+        window.sessionStorage.setItem(IDEA_KEY, JSON.stringify({
+          idea,
+          book_id: this.selectedBookId || null,
+        }))
+      } catch { /* noop */ }
+    },
+
+    async generateArt(opts = {}) {
+      if (!this.selectedBookId || !this.currentIdea) {
+        this.error = 'Seleccioná un libro y una idea primero'
+        return
+      }
+      this.loading = true; this.error = ''; this.designError = ''
+      const idx = this.ideas.findIndex((i) => i.nombre === this.currentIdea.nombre)
+      try {
+        return await api.generateDesign({
+          book_id: this.selectedBookId,
+          idea_index: idx >= 0 ? idx : (opts.idea_index ?? 0),
+          garment: opts.garment || 'tshirt',
+          style: opts.style || 'lineart',
+          custom_prompt: opts.custom_prompt || '',
+          learned_style_id: opts.learned_style_id || '',
+          garment_color: opts.garment_color || '1A1A1A',
+          trend_key: opts.trend_key || '',
+        })
+      } catch (e) { this.error = e.message; throw e }
+      finally { this.loading = false }
+    },
+
+    async pollDesign(designId, opts = {}) {
+      const interval = opts.interval ?? 4000
+      const timeoutMs = opts.timeoutMs ?? 6 * 60 * 1000
+      this.designPolling = true
+      this.designError = ''
+      this.design = null
+      const started = Date.now()
+      try {
+        while (Date.now() - started < timeoutMs) {
+          const d = await api.getDesignDetail(designId)
+          this.design = d
+          const st = d?.status
+          if (DESIGN_DONE.includes(st)) {
+            if (st === 'error') {
+              this.designError = d.error || 'El diseño falló en Flux. Revisá el historial.'
+            }
+            if (st === 'done' || st === 'awaiting_approval') {
+              await this.loadJobs().catch(() => {})
+            }
+            return d
+          }
+          await new Promise((r) => setTimeout(r, interval))
+        }
+        this.designError = 'La generación tarda demasiado. Revisá el estado en el historial.'
+        return this.design
+      } catch (e) {
+        this.designError = e.message
+        return null
+      } finally {
+        this.designPolling = false
+      }
+    },
+
+    async loadMoreIdeas(bookId, opts = {}) {
+      const bid = bookId || this.selectedBookId
+      if (!bid) return
+      this.selectedBookId = bid
+      this.seeding = true; this.error = ''
+      this.seedingMessage = 'Encargando más ideas…'
+      this.seedingStatus = ''
+      this.seedingProgress = 0
+      const started = Date.now()
+      try {
+        const r = await api.moreIdeas(bid, opts)
+        const deadline = Date.now() + 10 * 60 * 1000
+        const before = this.ideas.length
+        while (Date.now() < deadline) {
+          await new Promise((res) => setTimeout(res, 5000))
+          const s = await api.getBookStatus(bid)
+          this.seedingStatus = s.status
+          this.seedingProgress = s.progress ?? 0
+          if (s.ideas?.length > before) {
+            const secs = Math.round((Date.now() - started) / 1000)
+            this.seedingMessage = `¡${s.ideas.length} ideas en total en ${secs}s!`
+            await this.openBook(bid)
+            return r
+          }
+          if (s.ideas?.length) this.ideas = s.ideas
+          this.seedingMessage = bookStatusLabel(s.status, s.progress)
+          if (s.ideas?.length && ['done', 'error', 'failed'].includes(s.status)) {
+            this.seedingMessage = `Análisis terminado — ${s.ideas.length} ideas`
+            return r
+          }
+        }
+        this.error = 'Las ideas extra tardan demasiado. Revisá la biblioteca.'
+        return r
+      } catch (e) { this.error = e.message }
+      finally { this.seeding = false }
+    },
+
+    async generateVariations(bookId, ideaIndex, n = 3, opts = {}) {
+      const bid = bookId || this.selectedBookId
+      if (bid == null || ideaIndex == null) return
+      this.selectedBookId = bid
+      this.seeding = true; this.error = ''
+      this.seedingMessage = 'Generando variaciones…'
+      this.seedingStatus = ''
+      this.seedingProgress = 0
+      const started = Date.now()
+      const before = this.ideas.length
+      try {
+        const r = await api.generateVariations(bid, ideaIndex, n)
+        const deadline = Date.now() + 8 * 60 * 1000
+        while (Date.now() < deadline) {
+          await new Promise((res) => setTimeout(res, 5000))
+          const s = await api.getBookStatus(bid)
+          this.seedingStatus = s.status
+          this.seedingProgress = s.progress ?? 0
+          if (s.ideas?.length > before) {
+            const newOnes = s.ideas.slice(before).map((i) => ({ ...i, variacion: true }))
+            this.ideas = [...s.ideas.slice(0, before), ...newOnes]
+            const secs = Math.round((Date.now() - started) / 1000)
+            this.seedingMessage = `¡${newOnes.length} variaciones listas en ${secs}s!`
+            return r
+          }
+          this.seedingMessage = bookStatusLabel(s.status, s.progress)
+        }
+        this.error = 'Las variaciones tardan demasiado. Revisá la biblioteca.'
+        return r
+      } catch (e) { this.error = e.message }
+      finally { this.seeding = false }
+    },
+
+    async approveDesign(designId) {
+      this.approvingDesign = true; this.error = ''
+      try {
+        const r = await api.approveDesign(designId)
+        if (this.design && this.design.id === designId) {
+          this.design = { ...this.design, status: 'done', print_asset_url: r.print_asset_url || this.design.print_asset_url }
+        }
+        await this.loadJobs().catch(() => {})
+        return r
+      } catch (e) { this.error = e.message; throw e }
+      finally { this.approvingDesign = false }
+    },
+
+    async deleteDesign(designId) {
+      this.loading = true; this.error = ''
+      try {
+        const r = await api.deleteDesign(designId)
+        if (this.design && this.design.id === designId) this.design = null
+        this.catalogUrl = ''
+        await this.loadJobs().catch(() => {})
+        return r
+      } catch (e) { this.error = e.message; throw e }
+      finally { this.loading = false }
+    },
+
+    async viewDesign(designId) {
+      this.error = ''; this.designError = ''
+      try {
+        this.design = await api.getDesignDetail(designId)
+        return this.design
+      } catch (e) { this.error = e.message; throw e }
+    },
+
+    async generateCatalog(designIds) {
+      this.catalogPending = true; this.error = ''
+      try {
+        const r = await api.generateCatalog(designIds)
+        this.catalogUrl = r?.url || ''
+        return r
+      } catch (e) { this.error = e.message; throw e }
+      finally { this.catalogPending = false }
+    },
+
+    // --- EJ-7: Estado del sistema y cola GPU ---
+    async loadSystemStatus() {
+      const [setup, flux, llm, vram] = await Promise.all([
+        api.setupStatus(), api.fluxStatus(), api.llmMode(), api.vram(),
+      ])
+      this.system = {
+        setup: setup || { ready: false },
+        flux: flux || { ok: false },
+        llm: llm || { active_mode: 'unknown' },
+        vram: vram || null,
+        loadedAt: Date.now(),
+      }
+      return this.system
+    },
+
+    async switchLlmMode(mode) {
+      this.error = ''
+      try {
+        await api.setLlmMode(mode)
+        await this.loadSystemStatus()
+      } catch (e) { this.error = e.message; throw e }
+    },
+
+    async loadGpuQueue() {
+      try { this.gpuQueue = await api.gpuQueue() } catch { /* noop */ }
+      return this.gpuQueue
+    },
+
+    async clearGpuQueue() {
+      this.error = ''
+      try {
+        const r = await api.clearQueue()
+        await this.loadGpuQueue()
+        return r
+      } catch (e) { this.error = e.message }
+    },
+
+    async removeGpuQueueJob(jobId) {
+      this.error = ''
+      try {
+        await api.deleteGpuQueueJob(jobId)
+        await this.loadGpuQueue()
+      } catch (e) { this.error = e.message }
+    },
+
+    // --- EJ-7: Docencia / knowledge ---
+    async loadGeminiPanel() {
+      const [stats, examples, finetune] = await Promise.all([
+        api.geminiTeacherStats(), api.geminiExamples(30), api.geminiFinetune(),
+      ])
+      this.geminiStats = stats
+      this.geminiExamples = ((Array.isArray(examples) ? examples : examples?.examples) || [])
+      this.finetuneStatus = finetune
+      return this.geminiStats
+    },
+
+    async deleteGeminiExample(exampleId) {
+      this.error = ''
+      try {
+        await api.deleteGeminiExample(exampleId)
+        await this.loadGeminiPanel()
+      } catch (e) { this.error = e.message }
+    },
+
+    async loadBackups() {
+      this.knowledgeBackups = (await api.listBackups()) || []
+      return this.knowledgeBackups
+    },
+
+    async createBackup(label = 'manual') {
+      this.error = ''
+      try {
+        await api.createBackup(label)
+        await this.loadBackups()
+      } catch (e) { this.error = e.message }
+    },
+
+    get hasActiveDesigns() {
+      const jobs = this.jobs
+      if (!jobs || !Array.isArray(jobs) || !jobs.length) return false
+      return jobs.some((j) => DESIGN_ACTIVE.includes(j.status))
+    },
+  },
+})
