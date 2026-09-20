@@ -29,6 +29,59 @@ from core.domain.complements import ComplementPlan
 from core.ports import LlmPort, LlmConfigPort
 from infrastructure.validation import LlmResponseValidator
 
+# ── Dedup determinista post-hallazgo ────────────────────────────────────────
+# El LLM 3b tiende a reciclar el mismo concepto con nombres parecidos dentro y
+# entre lotes. Confiar solo en "EVITA repetir" (exclude_note) es frágil, así que
+# filtramos aquí en Python: mismo nombre o elemento_central casi idéntico = drop.
+_DEDUP_NOMBRE_EXACTAS   = True
+_DEDUP_OVERLAP_MIN      = 0.58   # overlap (jaccard/containment) del elemento_central
+_DEDUP_KEEP_RATIO       = 0.60   # nunca devolvemos menos de n*0.6 elementos
+
+
+def _txt_tokens(s: str) -> set[str]:
+    """Tokens alfanuméricos en minúsculas — materia prima del dedup."""
+    if not s:
+        return set()
+    return set(re.findall(r"[a-záéíóúüñ0-9]{3,}", s.lower().replace("-", " ")))
+
+
+def _central_overlap(a: str, b: str) -> float:
+    """1.0 si idénticos, fracción si uno contiene al otro, jaccard si mezclado."""
+    ta, tb = _txt_tokens(a), _txt_tokens(b)
+    if not ta or not tb:
+        return 0.0
+    if ta == tb:
+        return 1.0
+    inter = len(ta & tb)
+    cont  = max(inter / min(len(ta), len(tb)), inter / max(len(ta), len(tb)))
+    jac   = inter / len(ta | tb)
+    return max(cont, jac)
+
+
+def _dedupe_ideas(items: list[dict], n: int) -> list[dict]:
+    """Dropea dups de nombre y de elemento_central; mantiene al menos n*0.6."""
+    if not items:
+        return items
+    accepted: list[dict] = []
+    min_keep = max(5, int(n * _DEDUP_KEEP_RATIO))
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        nombre = str(it.get("nombre", "")).strip().lower()
+        centro = str(it.get("elemento_central", "")).strip()
+        repeated = False
+        for ok in accepted:
+            if _DEDUP_NOMBRE_EXACTAS and nombre and nombre == str(ok.get("nombre", "")).strip().lower():
+                repeated = True
+                break
+            if centro and len(_txt_tokens(centro)) >= 3 and _central_overlap(centro, str(ok.get("elemento_central", ""))) >= _DEDUP_OVERLAP_MIN:
+                repeated = True
+                break
+        if repeated and len(accepted) >= min_keep:
+            continue
+        accepted.append(it)
+    return accepted
+
 SYSTEM = (
     "Eres el motor creativo de MADWAYS — un estudio de diseño gráfico y merch literario con una filosofía clara: "
     "LIVE DIFFERENT. "
@@ -700,7 +753,7 @@ class OllamaLlmAdapter(LlmPort):
             chunks_analizados=chunks_analizados, cobertura_pct=cobertura_pct,
         )
 
-    async def generate_ideas(self, analysis: BookAnalysis, client_brief: str | None = None, blueprint=None, narrative_seeds_section: str | None = None) -> list[DesignIdea]:
+    async def generate_ideas(self, analysis: BookAnalysis, client_brief: str | None = None, blueprint=None, narrative_seeds_section: str | None = None, technical_section: str | None = None) -> list[DesignIdea]:
         L = _get_logger()
         L.phase("GENERATE_IDEAS — Ollama")
         # BUG-1 FIX: usar getattr para campos nuevos (genero/epoca) que no existen
@@ -1084,6 +1137,25 @@ class OllamaLlmAdapter(LlmPort):
                 except Exception as _e57:
                     L.warn(f"v57 directives failed (no crítico): {_e57}")
 
+            # v1 del cerebro técnico: directiva de VIABILIDAD DE PRODUCCIÓN.
+            # Reglas extraídas de documentación técnica real (manuales/cursos de
+            # estampado, color, prendas, tipografía). Obligan a que las IDEAS sean
+            # producibles, no solo creativas.
+            _technical_guide = ""
+            if technical_section:
+                _technical_guide = (
+                    "\n━━━ VIABILIDAD DE PRODUCCIÓN (cerebro técnico — OBLIGATORIO) ━━━\n"
+                    f"{technical_section}\n"
+                    "→ Cada idea del lote DEBE ser producible y tener sentido sobre tela: "
+                    "respeta cobertura de tinta, tamaño mínimo de texto, contraste sobre "
+                    "el color de la prenda y método de impresión. Si un concepto es "
+                    "técnicamente inviable (degradados prohibidos, texto bajo el mínimo "
+                    "legible, registro de impresión imposible), REFORMÚLALO dentro de las "
+                    "reglas — no lo dejes pasar ni lo descartes sin adaptarlo."
+                )
+                L.info(f"Cerebro técnico: directiva de producción inyectada en generate_ideas "
+                       f"({len(technical_section)} chars)")
+
             # FIX: commercial_type_guide debe asignarse ANTES de _build_idea_prompt
             commercial_type_guide = _select_commercial_types(analysis_dict)
 
@@ -1251,28 +1323,25 @@ Para libros de finanzas/negocios/autoayuda:
 ✓ Un objeto de trabajo (balanza, gráfico, herramienta) con un detalle que contradice su uso
 
 ━━━ SOBRE LOS NOMBRES: deben sonar a DROP DE COLECCIÓN del libro específico ━━━
-NO copies estos ejemplos — son solo para entender el NIVEL DE ESPECIFICIDAD requerido:
-→ Libro de filosofía oscura: "Cráneo Dialéctico", "La Pregunta Encarnada"
-→ Libro de naturaleza/jardín: "La Llave Olvidada", "Raíz Visible", "Lo Que Crece Solo"
-→ Libro de finanzas/negocios: "El Número Roto", "Flujo Invertido", "Margen Cero"
-→ Libro de romance: "El Gesto Pequeño", "Distancia Justa", "Lo No Dicho"
-→ Libro de terror: "La Textura Equivocada", "Sin Nombre Propio", "El Umbral"
+El nombre nace del cruzamiento de UN objeto Y UNA acción/estado concretos de ESTE libro —
+nunca de la idea general del género. Test de paso: si le cambias el género al libro y el
+nombre sigue quedando bien, es genérico — descártalo. 4 palabras máximo.
+Regla de oro: usa sustantivos CONCRETOS y VISIBLES del material (objetos, animales, partes
+del cuerpo, lugares, herramientas). PROHIBIDO usar sustantivos abstractos sueltos como
+"verdad", "pregunta", "diálogo", "duda", "pasión", "memoria", "amistad", "umbral".
 
-El nombre debe sonar específico a ESTE libro — si podría ser de otro libro del mismo
-género, no es suficientemente específico. 4 palabras máximo.
-
-━━━ EJEMPLOS DE IDEAS QUE SÍ FUNCIONAN (del TONO real del libro) ━━━
-→ Libro con jardín/naturaleza: Una llave de hierro oxidado entretejida con raíces vivas
-  que crecen hacia arriba — la llave no abre, las raíces sí. Sin texto, sin figura humana.
-→ Libro oscuro/filosófico: Dos manos sosteniendo el mismo objeto desde lados opuestos
-  sin verse — el objeto a punto de caer. La tensión está en el espacio entre ambas.
-→ Libro de aventura/fantasía: Un mapa fragmentado donde los bordes se convierten en
-  criaturas — lo desconocido como geografía viva. Técnica de cartografía antigua.
-→ Libro de finanzas: Una balanza con números en un platillo y tiempo en el otro —
-  el tiempo pesa más. Ilustración de manual técnico del siglo XIX, sin adornos.
+━━━ CÓMO CONSTRUIR CADA IDEA (regla de 3, NO hay ejemplos que copiar) ━━━
+Cada idea = [OBJETO o ESCENA estrictamente del libro] + [DETALLE que resitúa su significado]
++ [TÉCNICA de ilustración que la vuelve pieza de colección]. Sin el detalle o la técnica,
+es merch de aeropuerto — descártala y recomponla.
+Si hay SEMILLAS S (abajo), úsalas LITERALMENTE: cada semilla ya es un cruce resuelto del
+libro (ej. "personaje × objeto que no le pertenece"). Toma la semilla y decide SOLO la
+ejecución (técnica, encuadre, paleta). No inventes un cruce distinto si la semilla ya lo da.
+REGLA: cada idea DEBE referenciar la semilla o el fragmento del MATERIAL que la origina —
+si no puedes citar de dónde sale, la idea es genérica y no vale.
 
 {composition_directive}
-{_v57_section}{brief_section}{research_section}
+{_v57_section}{brief_section}{research_section}{_technical_guide}
 MATERIAL DEL LIBRO (úsalo como fuente de energía, no como guión):
 {json.dumps(analysis_dict, ensure_ascii=False, separators=(',', ':'))}{exclude_note}
 
@@ -1315,11 +1384,10 @@ Usa esta fórmula exacta:
 [ELEMENTO SECUNDARIO] ocupa [%] en [ubicación relativa al principal].
 Jerarquía: se ve primero [X] a distancia, luego [Y], el detalle [Z] recompensa mirar de cerca.
 Espacio negativo: [%] como [respiración/marco/tensión]."
-Ejemplo de nivel exigido (adapta el objeto al tono de TU libro — no copies este):
-Para libro oscuro: "El cráneo ocupa 65% del canvas, centrado y rotado 8°. Las flores brotan
-desde la cuenca ocular izquierda en 20% del espacio. 15% espacio negativo blanco."
-Para libro luminoso: "La llave de hierro ocupa 60% del canvas, diagonal ascendente. Las raíces
-vivas envuelven el tallo en 25% emergiendo desde abajo-izquierda. 15% espacio negativo."
+Ejemplo de nivel exigido (sustituye A/B por LOS OBJETOS de TU libro — no copies):
+"El objeto A ocupa 65% del canvas, centrado y rotado 8°. El elemento B brota desde
+abajo-izquierda en 25% del espacio, envolviendo a A. 15% espacio negativo blanco."
+El % y la posición dependen del objeto real de TU libro; usa cifras concretas.
 
 SOBRE EL prompt_en — ESTRUCTURA OBLIGATORIA para Flux:
 [SUJETO: qué objeto/figura exactamente, técnica de ilustración, colores específicos con hex si es posible]
@@ -1392,7 +1460,13 @@ RESPONDE SOLO con array JSON de exactamente {n} objetos (sin texto extra, sin ma
                     L.warn(f"Lote 2 falló ({e2}) — continuando con lote 1 solamente")
 
             items = items_1 + items_2
-            L.info(f"Total ideas crudas: {len(items)}")
+            # v60: dedup determinista post-parse — el LLM recicla nombres o el mismo
+            # elemento_central entre lotes pese al exclude_note. Aquí en Python
+            # dropeamos dups sin depender del modelo.
+            _raw_count = len(items)
+            L.debug(f"DEDUP-MARKER debug, raw={_raw_count}")
+            items = _dedupe_ideas(items, 15)
+            L.info(f"Total ideas crudas: {_raw_count} → {len(items)} tras dedup")
         with L.step("parse_ideas"):
             if not isinstance(items, list):
                 L.warn(f"Ideas parse: respuesta no es lista — tipo={type(items).__name__}")
@@ -1524,14 +1598,26 @@ Responde SOLO con array JSON de {n} objetos, mismo formato que una idea normal:
             for i in items
             if isinstance(i, dict)
         ]
+        # v60: dedup de nombres entre variaciones — el modelo repite nombres de
+        # variaciones aunque cada una pide nombre propio.
+        seen_names: set[str] = set()
+        variations_ok: list = []
+        for _v in variations:
+            _name = (_v.nombre or "").strip().lower()
+            if _name and _name in seen_names:
+                continue
+            seen_names.add(_name)
+            variations_ok.append(_v)
+        variations = variations_ok
         L.info(f"generate_variations: {len(variations)} variaciones generadas de '{source_idea.nombre}'")
         return variations
 
     async def refine_prompt(self, idea: "DesignIdea", garment: str, style: str,
-                              learned_style: dict | None = None,
-                              blueprint_context: str | None = None,
-                              flux_tech_section: str | None = None,
-                              tono_dominante: str = "") -> dict:
+                          learned_style: dict | None = None,
+                          blueprint_context: str | None = None,
+                          flux_tech_section: str | None = None,
+                          tono_dominante: str = "",
+                          technical_section: str | None = None) -> dict:
         # v58: flux_tech_section = resultados de búsqueda en internet sobre técnicas
         # de ilustración y prompting para Flux — se inyecta en el prompt del LLM.
         L = _get_logger()
@@ -1643,6 +1729,19 @@ Responde SOLO con array JSON de {n} objetos, mismo formato que una idea normal:
                 f"→ Ignorarlos produce un prompt genérico, no un prompt MADWAYS.\n"
             )
 
+        # ── Cerebro técnico v1: restricciones reales de producción ──────
+        technical_section_block = ""
+        if technical_section:
+            technical_section_block = (
+                f"\n\nDIRECTIVA TÉCNICA DE PRODUCCIÓN (obligatorio respetarla):\n"
+                f"{technical_section}\n"
+                f"→ Describe el artwork respetando estas reglas: cobertura de tinta dentro "
+                f"de límites, sin exigir registros de impresión imposibles, contraste "
+                f"suficiente sobre el color de la tela, y tipografía (si aparece) legible "
+                f"al tamaño mínimo. Si la idea contradice una regla, ajusta la descripción "
+                f"para que sea producible — no la des por buena sin adaptarla."
+            )
+
         with L.step("llm_refine_prompt"):
             L.info(f"Refinando prompt — idea='{idea.nombre}'  tipo={idea.tipo}  "
                    f"garment={garment}  style={style}  model_hint={model_hint}")
@@ -1655,11 +1754,26 @@ Responde SOLO con array JSON de {n} objetos, mismo formato que una idea normal:
                     f"MISIÓN: Escribir el prompt de Flux más preciso posible para este artwork.\n"
                     f"Flux genera mejores resultados con prosa narrativa descriptiva que con keywords.\n"
                     f"Escribe como si describieras la imagen a un ilustrador senior.\n\n"
+                    # FIX EJ-6 (refine degradaba ideas buenas): el prompt_en del JSON ES
+                    # el sujeto real de la idea (objeto/personaje/escena del libro + técnica).
+                    # El modelo 3b tendía a sustituirlo por clichés genéricos ("hombre de traje
+                    # con capa...") y a mezclar idiomas. Directiva de fidelidad + idioma.
+                    f"FIDELIDAD AL PROMPT ORIGINAL (regla nº1, sobre todo lo demás):\n"
+                    f"El campo prompt_en del JSON es el SUJETO real de la idea — conserva sus "
+                    f"sustantivos centrales (objeto/personaje/escena y técnica) tal cual. Ej.: si la "
+                    f"idea es un 'mapa fragmentado', el prompt describe el mapa, NUNCA un 'hombre de "
+                    f"traje', una 'persona con capa' ni ninguna figura genérica. Prohibido sustituir "
+                    f"el sujeto por un cliché (extraño con capa, silueta ante la luna, escena de "
+                    f"propaganda). Tu trabajo es EXPANDIR ese sujeto con técnica de ilustración, "
+                    f"composición con % y specs de impresión, no inventar uno distinto.\n"
+                    f"IDIOMA: los sustantivos del sujeto se mantienen en el idioma del prompt_en "
+                    f"(suele ser español); los términos técnicos de ilustración/impresión van en "
+                    f"inglés. NO traduzcas el sujeto a otro idioma ni lo reescribas con otras palabras.\n\n"
                     f"IDEA A PRODUCIR:\n{json.dumps(idea_dict, ensure_ascii=False)}\n\n"
                     f"PRENDA: {garment} ({garment_note})\n"
                     f"ESTILO: {style} — {style_note}\n"
                     f"TIPO DE GRÁFICO ({idea.tipo}): {model_note}\n"
-                    f"{learned_section}{blueprint_section}"
+                    f"{learned_section}{blueprint_section}{technical_section_block}"
                     # v58: técnicas de Flux investigadas en tiempo real
                     + (f"\n{flux_tech_section}\n" if flux_tech_section else "\n")
                     # v58 / v58.6: few-shots de Gemini Teacher + Self Teacher combinados
