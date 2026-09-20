@@ -1,0 +1,180 @@
+{
+  "generate_ideas:novela": [
+    {
+      "id": "generate_ideas:novela:llave-que-brota",
+      "category": "generate_ideas",
+      "input_context": "Género: novela. Mood: sereno con misterio. Material: símbolos de naturaleza, objetos personales y lugares cargados de historia. Necesito ideas que fusionen el material del libro con ejecución de moda (estampa editorial / streetwear).",
+      "ollama_output": "idea genérica con símbolo flotante y nombre de ensayo",
+      "ideal_output": "{\"nombre\": \"Llave que Brota\", \"tipo\": \"botánica secreta\", \"descripcion\": \"Una llave de hierro oxidado con raíces vivas brotando de su ojo, como si el jardín la estuviera engullendo. La tensión nace de que ninguna llave abre cofres en este mundo: el crecimiento está abriendo la llave a ella misma.\", \"elemento_central\": \"llave de hierro oxidado con raíces vivas brotando del ojo y enroscadas al mango\", \"composicion\": \"La llave ocupa 62% del canvas, centrada y rotada 6°. Las raíces emergen desde abajo-izquierda y cubren 28%, envolviendo el mango. Jerarquía: la llave se lee primero a 3 metros, las raíces dan la tensión en segundo plano y el óxido punteado recompensa mirar de cerca. Espacio negativo 10% arriba como aire editorial.\", \"fuente_narrativa\": \"La puerta oculta del jardín que la protagonista encuentra cubierta de hiedra y la llave enterrada que la abre\", \"paleta\": [\"#2F4F4F\", \"#6B4F3A\", \"#A9C47F\", \"#1A1A1A\"], \"prompt_en\": \"Rusty iron garden key with living green roots growing out of the bow and wrapping around the handle in wild curls, botanical engraving style with very fine crosshatch shading, oxidised copper and moss green palette with selective pale yellow highlight, the roots sprout small delicate leaves that suggest slow unstoppable growth, composition places the key occupying sixty two percent of the canvas centered with a six degree rotation while the roots cover twenty eight percent emerging from the lower left and wrapping the handle, ten percent negative space at the top as editorial air, isolated graphic on pure white background, DTG print ready, high contrast, no background elements\", \"negative_prompt\": \"background scene, environment, photograph, model, clipart, generic key floating alone on black, inspirational poster, text overlay, watermark, artist signature, gradient sky\"}",
+      "score_before": 4.0,
+      "score_after": 9.5,
+      "genero": "novela",
+      "tipo": "botánica secreta",
+      "tags": [
+        "fashion",
+        "novela",
+        "botanica"
+      ],
+      "created_at": 1789863978.0953512
+    },
+    {
+      "id": "generate_ideas:novela:camara-del-fuego",
+      "category": "generate_ideas",
+      "input_context": "Género: novela. Mood: sereno con misterio. Material: símbolos de naturaleza, objetos personales y lugares cargados de historia. Necesito ideas que fusionen el material del libro con ejecución de moda (estampa editorial / streetwear).",
+      "ollama_output": "idea genérica con símbolo flotante y nombre de ensayo",
+      "ideal_output": "{\"nombre\": \"Cámara del Fuego\", \"tipo\": \"estampa editorial\", \"descripcion\": \"Un hogar que se dibuja a sí mismo: el grabado del fuego se despega en capas de papel y las llamas repiten un detalle del libro que solo un lector reconoce. La tensión está en que la estampa parece una lámina antigua hasta que las capas delatan que algo crece entre el papel.\", \"elemento_central\": \"hogar estilo lámina antigua con llamas impresas en capas de papel que se despegan\", \"composicion\": \"El hogar ocupa 58% del canvas, desplazado a la derecha y rotado 3°. Las capas de papel cubren 30% desde la izquierda en diagonal, superpuestas al fuego. Jerarquía: primero la silueta del hogar a distancia, luego las capas; el detalle del libro escondido en las llamas recompensa de cerca. Espacio negativo 12% inferior como marco de sello editorial.\", \"fuente_narrativa\": \"La escena del hogar encendido donde los personajes comparten el secreto del jardín por primera vez\", \"paleta\": [\"#3B2A20\", \"#B4432E\", \"#E5C77F\", \"#F7F3E8\"], \"prompt_en\": \"Antique fireplace engraved as a nineteenth century botanical plate but the flames are printed on detached paper layers curling upward like dry leaves, etching technique with fine linework and stippled shadows, warm burnt sienna palette with cream paper background and selective vermilion accents, the paper layers overlap diagonally from the lower left covering thirty percent and reveal a tiny hidden illustrative detail within the fire that only an attentive reader recognizes, fireplace occupies fifty eight percent of the canvas shifted right with a subtle three degree tilt, twelve percent negative space at the bottom forming an editorial stamp frame, isolated graphic on pure white background, DTG print ready with high contrast, clean vector edge for screen printing\", \"negative_prompt\": \"background scene, environment, photograph, model, clipart, generic fireplace, inspirational poster, text overlay, watermark, artist signature, gradient sky\"}",
+      "score_before": 4.0,
+      "score_after": 9.5,
+      "genero": "novela",
+      "tipo": "estampa editorial",
+      "tags": [
+        "fashion",
+        "novela",
+        "botanica"
+      ],
+      "created_at": 1789863978.0953817
+    }
+  ],
+  "generate_ideas:fantasia": [
+    {
+      "id": "generate_ideas:fantasia:reliquia-de-sangre",
+      "category": "generate_ideas",
+      "input_context": "Género: fantasia. Necesito ideas que crucen material literario con ejecución de moda.",
+      "ollama_output": "idea genérica",
+      "ideal_output": "{\"nombre\": \"Reliquia de Sangre\", \"tipo\": \"mapa de linaje\", \"descripcion\": \"Un árbol genealógico que se vuelve mapa de batalla: el tronco crece hasta resolver una posada familiar olvidada. La tensión nace de que la historia no se cuenta con fechas sino con cicatrices dibujadas en la corteza.\", \"elemento_central\": \"árbol genealógico esculpido como mapa de una fortaleza con cicatrices en la corteza\", \"composicion\": \"El tronco del árbol ocupa 55% del canvas, centrado; la copa deriva en 30% superior formando corredores y torres. Jerarquía: el tronco a 3 metros, las ramas-fortaleza en segundo plano y las cicatrices con fecha grabada recompensan de cerca. Espacio negativo 15% a los costados como respiración.\", \"fuente_narrativa\": \"El linaje de los guardianes de la casa de piedra y la batalla que dejó marcas en el bosque\", \"paleta\": [\"#241B14\", \"#7A3B2E\", \"#C7A27A\", \"#1E1E1E\"], \"prompt_en\": \"Family tree carved like a fortress map where the trunk grows into an abandoned stronghold and the branches form corridors and watchtowers, medieval woodcut style with deep black linework and worn texture, oxblood and aged parchment palette, battle scars drawn as rings on the bark with small engraved dates, trunk occupies fifty five percent of the canvas centered while the canopy covers thirty percent in the upper section, fifteen percent negative space on the sides as breathing air, isolated graphic on pure white background, DTG print ready, high contrast, suitable for dark heavyweight cotton\", \"negative_prompt\": \"crowd, real people, photograph, landscape background, generic family tree clipart, inspirational poster, text overlay, watermark, gradient sky\"}",
+      "score_before": 4.0,
+      "score_after": 9.5,
+      "genero": "fantasia",
+      "tipo": "mapa de linaje",
+      "tags": [
+        "fashion",
+        "fantasia"
+      ],
+      "created_at": 1789863978.095408
+    },
+    {
+      "id": "generate_ideas:fantasia:flama-de-bolsillo",
+      "category": "generate_ideas",
+      "input_context": "Género: fantasia. Necesito ideas que crucen material literario con ejecución de moda.",
+      "ollama_output": "idea genérica",
+      "ideal_output": "{\"nombre\": \"Flama de Bolsillo\", \"tipo\": \"objeto de colección\", \"descripcion\": \"Un fósforo de colección del tamaño de una prenda: la cabeza es el emblema del libro y el mango es una regla de supervivencia. La tensión está en que parece objeto útil y es puro fetiche literario.\", \"elemento_central\": \"fósforo gigante tipográfico con cabeza de emblema y mango rayado como regla de supervivencia\", \"composicion\": \"El fósforo ocupa 54% del canvas, en diagonal 15° de abajo-izquierda a arriba-derecha. La cabeza ocupa 12% en el extremo superior. Jerarquía: la diagonal completa se lee a distancia, el emblema de la cabeza en segundo plano y el rayado numerado de cerca. Espacio negativo 30% alrededor como composición minimal de colección.\", \"fuente_narrativa\": \"El símbolo repetido del libro que funciona como marca de la tribu y la lista de instrucciones del mundo\", \"paleta\": [\"#E63946\", \"#F4E9D8\", \"#2B2B2B\", \"#C9A66B\"], \"prompt_en\": \"Giant collector match as a typographic object where the head carries the book emblem and the wooden body is printed as a survival scale with numbered marks, 1970s editorial screen print style with flat solid colors and grain texture, bold vermilion head against cream body and deep black markings, match positioned diagonally fifteen degrees from lower left to upper right occupying fifty four percent of the canvas, thirty percent negative space around as minimal collector composition, isolated graphic on pure white background, DTG print ready with high contrast, strong flat color blocks suitable for screen printing, no background elements\", \"negative_prompt\": \"fire flames, burning, photograph, real match, background scene, clipart, inspirational poster, watermark, artist signature, gradient sky\"}",
+      "score_before": 4.0,
+      "score_after": 9.5,
+      "genero": "fantasia",
+      "tipo": "objeto de colección",
+      "tags": [
+        "fashion",
+        "fantasia"
+      ],
+      "created_at": 1789863978.0954719
+    }
+  ],
+  "generate_ideas:romance": [
+    {
+      "id": "generate_ideas:romance:susurro-bajo-el-almidón",
+      "category": "generate_ideas",
+      "input_context": "Género: romance. Necesito ideas que crucen material literario con ejecución de moda.",
+      "ollama_output": "idea genérica",
+      "ideal_output": "{\"nombre\": \"Susurro Bajo el Almidón\", \"tipo\": \"moda literaria\", \"descripcion\": \"Un cuello de camisa victoriana impreso como página de diario íntimo: la puntada es manuscrita y el botón es un sello de lacre roto. La tensión está en que la pieza se lee como prenda de moda hasta que los párrafos delatan sentimientos nunca dichos.\", \"elemento_central\": \"cuello victoriano impreso como página de diario con puntada de hilo manuscrita y botón de lacre\", \"composicion\": \"El cuello ocupa 70% del canvas, centrado y ligeramente inclinado 8° a la derecha. La puntada del hilo recorre 25% en diagonal simulando escritura. Jerarquía: la silueta del cuello a distancia, la caligrafía en segundo plano, el lacre roto de cerca. Espacio negativo 5% inferior.\", \"fuente_narrativa\": \"La carta que la protagonista nunca envía y la escena de la costura en el vestidor de la casa\", \"paleta\": [\"#E8E3D7\", \"#8B7355\", \"#941F1F\", \"#3A312A\"], \"prompt_en\": \"High collar victorian shirt front printed as a handwritten diary page with stitching that reads like cursive thread and a broken wax seal button, fashion editorial illustration with delicate ink linework and fabric texture, ivory linen palette with warm taupe ink and one crimson wax accent, the collar occupies seventy percent of the canvas centered with an eight degree tilt while the hand stitches run twenty five percent diagonally mimicking cursive writing, broken red wax seal catches the eye up close, five percent negative space at the bottom, isolated garment graphic on pure white background, DTG print ready with high contrast and crisp edges for textile production\", \"negative_prompt\": \"person wearing, mannequin, body, background scene, photograph, clipart, generic decorative collar, text overlay watermark, artist signature, gradient sky\"}",
+      "score_before": 4.0,
+      "score_after": 9.5,
+      "genero": "romance",
+      "tipo": "moda literaria",
+      "tags": [
+        "fashion",
+        "romance"
+      ],
+      "created_at": 1789863978.0954309
+    }
+  ],
+  "generate_ideas:oscuro": [
+    {
+      "id": "generate_ideas:oscuro:ángel-de-tinta-invertida",
+      "category": "generate_ideas",
+      "input_context": "Género: oscuro. Necesito ideas que crucen material literario con ejecución de moda.",
+      "ollama_output": "idea genérica",
+      "ideal_output": "{\"nombre\": \"Ángel de Tinta Invertida\", \"tipo\": \"figura invertida\", \"descripcion\": \"Un querubín de estampa religiosa al revés: la aureola no es luz sino tinta que gotea y las alas tienen plumas de plomo. La tensión nace de que parece devoción antigua y termina siendo otra cosa cuando se gira.\", \"elemento_central\": \"querubín de estampa barroca visto en negativo con tinta que gotea de la aureola y plumas de plomo\", \"composicion\": \"La figura ocupa 68% del canvas, centrada y sin rotación. La tinta goteante cubre 20% en diagonal hacia abajo-izquierda. Jerarquía: la silueta clara a 3 metros, las plumas en segundo plano, el detalle de la tinta revertida de cerca. Espacio negativo 12% superior como aire tenebroso.\", \"fuente_narrativa\": \"La estatua del jardín derruido que el personaje confunde con una aparición y el pasaje de la luz y la sombra\", \"paleta\": [\"#111111\", \"#4A4A4A\", \"#D8C9A3\", \"#1B1B1B\"], \"prompt_en\": \"Baroque cherub statue printed as negative space engraving where the halo is made of dripping ink and the wings carry heavy lead feathers, dark etching style with inverted black and cream tones, tenebrist palette of deep black and aged ivory, the ink drips run twenty percent diagonally to the lower left like slow decay, figure occupies sixty eight percent of the canvas centered without rotation, wings show second level detail and the reversed ink texture rewards a close look, twelve percent negative space above as dark air, isolated graphic on pure white background, DTG print ready, high contrast, bold silhouette readable at distance\", \"negative_prompt\": \"colorful sky, clouds, baby face clipart, kitsch angel, rainbow, gradient, inspirational poster, watermark, artist signature, text overlay\"}",
+      "score_before": 4.0,
+      "score_after": 9.5,
+      "genero": "oscuro",
+      "tipo": "figura invertida",
+      "tags": [
+        "fashion",
+        "oscuro"
+      ],
+      "created_at": 1789863978.0954518
+    }
+  ],
+  "generate_ideas:__no_genre__": [
+    {
+      "id": "generate_ideas:__no_genre__:página-plegada",
+      "category": "generate_ideas",
+      "input_context": "Género: __no_genre__. Necesito ideas que crucen material literario con ejecución de moda.",
+      "ollama_output": "idea genérica",
+      "ideal_output": "{\"nombre\": \"Página Plegada\", \"tipo\": \"archivo vivo\", \"descripcion\": \"Una página de libro que se pliega sobre sí misma hasta formar un objeto: el doblez es la trama y el lomo quedó marcado como cicatriz. La tensión nace de que es un objeto de papel que insinúa contener algo más.\", \"elemento_central\": \"página de libro plegada en acordeón con el lomo marcado como cicatriz y una sola palabra repetida\", \"composicion\": \"La página plegada ocupa 63% del canvas, centrada y con los pliegues en vertical. La palabra repetida cubre 22% en el costado izquierdo. Jerarquía: la forma plegada a distancia, los pliegues en segundo plano, el texto repetido recompensa de cerca. Espacio negativo 15% superior.\", \"fuente_narrativa\": \"El momento del libro donde el protagonista relee una misma frase hasta comprender lo que significaba\", \"paleta\": [\"#F2E8D5\", \"#3F3D38\", \"#B08A3E\", \"#222222\"], \"prompt_en\": \"Single book page folded into an accordion object where the creases form vertical architecture and the spine remains like a scar, editorial still life illustration with delicate paper texture and subtle shadowing, aged parchment palette with warm grey ink and gold accents, the page occupies sixty three percent of the canvas centered with vertical folds while one repeated keyword covers twenty two percent on the left side, fifteen percent negative space above as literary air, isolated graphic on pure white background, DTG print ready with high contrast, vector clean edges for production\", \"negative_prompt\": \"photograph, real book, library, background scene, clipart, inspirational poster, watermark, artist signature, text overlay, gradient sky\"}",
+      "score_before": 4.0,
+      "score_after": 9.5,
+      "genero": "",
+      "tipo": "archivo vivo",
+      "tags": [
+        "fashion",
+        "__no_genre__"
+      ],
+      "created_at": 1789863978.095491
+    }
+  ],
+  "composition:novela": [
+    {
+      "id": "composition:novela:botanica-secreta",
+      "category": "composition",
+      "input_context": "Novela con material de naturaleza y objetos personales. Composición debe declarar % exactos, posiciones y jerarquía.",
+      "ollama_output": "composición equilibrada (vaga)",
+      "ideal_output": "La llave ocupa 62% del canvas, centrada y rotada 6°. Las raíces emergen desde abajo-izquierda y cubren 28%, envolviendo el mango. Jerarquía: la llave se lee primero a 3 metros, las raíces dan la tensión en segundo plano y el óxido punteado recompensa mirar de cerca. Espacio negativo 10% arriba como aire editorial.",
+      "score_before": 4.0,
+      "score_after": 9.5,
+      "genero": "novela",
+      "tipo": "botánica secreta",
+      "tags": [
+        "composicion",
+        "novela"
+      ],
+      "created_at": 1789863978.0954928
+    }
+  ],
+  "combination:novela": [
+    {
+      "id": "combination:novela:personaje-objeto-lugar",
+      "category": "combination",
+      "input_context": "Novela. Une 2+ elementos del libro para que la tensión venga de la RELACIÓN entre ellos.",
+      "ollama_output": "elementos yuxtapuestos sin relación",
+      "ideal_output": "PERSONAJE × OBJETO-LLAVE × LUGAR-JARDÍN: la llave oxidada enterrada por la hija pródiga y el jardín que la recubre. Resultado: una botánica secreta donde el objeto-personaje (la llave) se fusiona con el lugar (las raíces) en vez de yuxtaponerse — la relación es de crecimiento, no de decoración. El detalle que recompensa: el óxido se convierte en inscripción del apellido familiar.",
+      "score_before": 4.0,
+      "score_after": 9.5,
+      "genero": "novela",
+      "tipo": "",
+      "tags": [
+        "combination",
+        "novela"
+      ],
+      "created_at": 1789863978.095494
+    }
+  ],
+  "refine_prompt:novela": [
+    {
+      "id": "refine_prompt:novela:streetwear-print",
+      "category": "refine_prompt",
+      "input_context": "Idea: llave que brota en jardín secreto. Prenda: tshirt. Refina a prompt Flux de alta calidad.",
+      "ollama_output": "prompt corto y vago",
+      "ideal_output": "{\"prompt\": \"Premium streetwear graphic print, a rusty iron garden key with living green roots growing out of the bow and curling around the handle, botanical engraving style with very fine crosshatch shading and oxidised copper plus moss green palette, the roots sprout small leaves suggesting unstoppable growth, isolated on pure white background, DTG print ready, high contrast, no background elements, no text, composition centered with the key occupying sixty percent of the canvas, bold silhouette readable at three meters and fine engraving detail for close inspection\", \"tecnica_usada\": \"botanical engraving / crosshatch\"}",
+      "score_before": 4.0,
+      "score_after": 9.5,
+      "genero": "novela",
+      "tipo": "botánica secreta",
+      "tags": [
+        "refine",
+        "novela"
+      ],
+      "created_at": 1789863978.0955043
+    }
+  ]
+}
