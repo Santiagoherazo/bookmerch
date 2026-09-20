@@ -8,6 +8,7 @@ Mejoras:
 
 import os
 import time
+import secrets
 import logging
 import httpx
 import redis as redis_lib
@@ -29,6 +30,17 @@ TIMEOUT_GENERATE         = float(os.getenv("GATEWAY_TIMEOUT_GENERATE", "1260"))
 TIMEOUT_ANALYZE          = float(os.getenv("GATEWAY_TIMEOUT_ANALYZE",  "300"))
 TIMEOUT_CATALOG          = float(os.getenv("GATEWAY_TIMEOUT_CATALOG",  "60"))
 ALLOWED_ORIGINS          = os.getenv("ALLOWED_ORIGINS", "http://localhost:3000").split(",")
+# EJ-7 seguridad (mitigación ALTA aprobada): clave API compartida que el gateway
+# exige en TODA request MUTANTE (POST/PUT/DELETE/PATCH) a /api/*. El frontend la
+# adjunta en build time (VITE_API_KEY) vía el header X-Api-Key. Si la variable no
+# está configurada, el gate queda DESACTIVADO (fail-open) — mismo patrón que el
+# rate limiting — para que un despliegue sin configurar no rompa la app, pero con
+# una advertencia clara en los logs.
+GATEWAY_API_KEY           = os.getenv("GATEWAY_API_KEY", "")
+
+# Métodos que MUTAN estado en el backend — los GET quedan públicos; OPTIONS
+# (preflight CORS) siempre exento.
+MUTATING_METHODS = {"POST", "PUT", "DELETE", "PATCH"}
 
 app = FastAPI(title="BookMerch Gateway", version=APP_VERSION)
 
@@ -36,7 +48,11 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=ALLOWED_ORIGINS,
     allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
-    allow_headers=["Content-Type", "Authorization", "X-User-Id"],
+    # EJ-7 seguridad: X-Api-Key debe aparecer en Allow-Headers para que el
+    # preflight CORS del browser (OPTIONS) no bloquee los requests mutantes
+    # con la clave. Si no está listada acá, el browser rechaza la request
+    # aunque el gateway acepte el header.
+    allow_headers=["Content-Type", "Authorization", "X-User-Id", "X-Api-Key"],
 )
 
 # ── Redis para rate limiting ───────────────────────────────────────────────
@@ -111,11 +127,39 @@ def _get_client_ip(request: Request) -> str:
     return request.client.host if request.client else "unknown"
 
 
+def _check_api_key(request: Request) -> bool:
+    """
+    EJ-7 seguridad: valida X-Api-Key contra GATEWAY_API_KEY usando comparación
+    constante-tiempo. Retorna True si la request está autorizada.
+    - Sin GATEWAY_API_KEY configurada → True (fail-open con advertencia en logs).
+    - OPTIONS siempre pasa (CORS preflight).
+    - Solo aplica a métodos mutantes sobre /api/*.
+    """
+    if not GATEWAY_API_KEY:
+        log.warning("EJ-7: GATEWAY_API_KEY sin configurar — gate de mutantes DESACTIVADO (fail-open)")
+        return True
+    if request.method not in MUTATING_METHODS:
+        return True
+    if not request.url.path.startswith("/api/"):
+        return True
+    provided = request.headers.get("X-Api-Key", "")
+    return secrets.compare_digest(provided, GATEWAY_API_KEY)
+
+
 @app.api_route("/{path:path}", methods=["GET", "POST", "PUT", "DELETE", "OPTIONS", "PATCH"])
 async def proxy(path: str, request: Request):
     # Health del gateway — responde sin tocar el backend
     if path in ("health", ""):
         return JSONResponse({"status": "ok", "version": APP_VERSION})
+
+    # EJ-7 seguridad: gate de mutantes (/api/* POST/PUT/DELETE/PATCH).
+    # ANTES del rate limiting: un atacante sin key se descarta barato sin
+    # consumir cuota del rate limit. GET/OPTIONS y health quedan públicos.
+    if not _check_api_key(request):
+        raise HTTPException(
+            status_code=403,
+            detail="No autorizado: se requiere header X-Api-Key válido para modificar recursos",
+        )
 
     client_ip = _get_client_ip(request)
 
@@ -185,6 +229,22 @@ async def proxy(path: str, request: Request):
             k: v for k, v in resp.headers.items()
             if k.lower() not in _HOP_BY_HOP
         }
+        # FIX EJ-6 D2: los redirects 3xx del backend (p.ej. /api/skills → 307 a
+        # ".../api/skills/") filtraban el hostname interno "http://backend:8000"
+        # porque Starlette construye el Location con el Host que recibe (el del
+        # proxy, no el público). Equivalente a `proxy_redirect` de nginx: solo
+        # reescribimos la cabecera Location de respuestas 3xx que apunten al
+        # backend interno, hacia el origin público que el cliente ya usó.
+        if resp.status_code in (301, 302, 303, 307, 308):
+            _loc = resp.headers.get("location")
+            if _loc and _loc.startswith(BACKEND_URL):
+                # Location relativa (path completo): el browser la resuelve contra el
+                # origin actual → conserva host+puerto+scheme y no filtra el hostname
+                # interno (equivalente funcional a proxy_redirect de nginx).
+                new_loc = _loc[len(BACKEND_URL):] or "/"
+                for _k in [k for k in filtered_headers if k.lower() == "location"]:
+                    del filtered_headers[_k]
+                filtered_headers["Location"] = new_loc
         return Response(
             content=resp.content,
             status_code=resp.status_code,
