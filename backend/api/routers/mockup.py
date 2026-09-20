@@ -1,5 +1,5 @@
 """
-Router de mockup MADWAYS — composición server-side real.
+Mockup MADWAYS — composición server-side real.
 
 GET /api/designs/{design_id}/mockup?color=2C2C2C&garment=tshirt&position=back_center&size=1200
 
@@ -12,6 +12,9 @@ Pipeline:
   6. Devolver PNG listo para compartir / imprimir
 
 MADWAYS Edition — v48
+
+La ruta vive en `api/routers/designs.py` (B3: un solo router en /api/designs);
+este módulo expone `get_mockup()` como función reutilizable.
 """
 from __future__ import annotations
 
@@ -21,13 +24,11 @@ from pathlib import Path
 from typing import Literal, Optional
 from dataclasses import dataclass
 
-from fastapi import APIRouter, HTTPException, Query, Depends
+from fastapi import HTTPException
 from fastapi.responses import Response
 
-from container import get_container, WebContainer as Container
+from container import WebContainer as Container
 from config import settings
-
-router = APIRouter(prefix="/api/designs", tags=["mockup"])
 
 # ── Colores MADWAYS permitidos ────────────────────────────────────────────────
 _ALLOWED_COLORS = {
@@ -49,18 +50,17 @@ GarmentLiteral = Literal["tshirt", "hoodie", "longsleeve", "totebag", "cap", "po
 PositionLiteral = Literal["back_center", "chest_left", "full_back", "center"]
 
 
-@router.get("/{design_id}/mockup", response_class=Response)
 async def get_mockup(
     design_id: str,
-    color: str           = Query(default="1A1A1A", description="Hex color prenda MADWAYS sin #"),
-    garment: GarmentLiteral  = Query(default="tshirt"),
-    position: PositionLiteral = Query(default="back_center"),
-    size: int            = Query(default=1200, ge=600, le=3000),
-    text_line1: str      = Query(default="", description="Título / frase principal"),
-    text_line2: str      = Query(default="", description="Autor / subtítulo"),
-    text_line3: str      = Query(default="MADWAYS", description="Marca (siempre MADWAYS)"),
-    text_position: str   = Query(default="back_bottom", description="back_bottom|front_bottom|back_top"),
-    c: Container         = Depends(get_container),
+    c: Container,
+    color: str = "1A1A1A",
+    garment: GarmentLiteral = "tshirt",
+    position: PositionLiteral = "back_center",
+    size: int = 1200,
+    text_line1: str = "",
+    text_line2: str = "",
+    text_line3: str = "MADWAYS",
+    text_position: str = "back_bottom",
 ) -> Response:
     """
     Compone el diseño sobre una camiseta MADWAYS y devuelve PNG listo.
@@ -71,11 +71,11 @@ async def get_mockup(
         raise HTTPException(status_code=404, detail=str(e))
 
     if not design.image_url:
-        raise HTTPException(status_code=404, detail="Image not ready")
+        raise HTTPException(status_code=404, detail="Imagen no disponible aún (sigue procesándose)")
 
     design_path = Path(settings.outputs_dir) / design.image_url
     if not design_path.exists():
-        raise HTTPException(status_code=404, detail="Image file not found")
+        raise HTTPException(status_code=404, detail="No se encontró el archivo de imagen")
 
     color_hex = color.upper().strip("#")
     if color_hex not in _ALLOWED_COLORS:

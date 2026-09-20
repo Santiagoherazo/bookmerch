@@ -20,10 +20,10 @@ from fastapi.middleware.cors import CORSMiddleware
 from api.routers import books_router, designs_router, jobs_router
 from api.routers.logs import router as logs_router
 from api.routers.skills import router as skills_router
-from api.routers.mockup import router as mockup_router
 from api.routers.gpu_monitor import router as gpu_monitor_router
 from api.routers.garments import router as garments_router
 from api.routers.knowledge import router as knowledge_router
+from api.routers.technical_docs import router as technical_docs_router
 from config import settings, APP_VERSION
 
 log = logging.getLogger(__name__)
@@ -123,10 +123,10 @@ app.include_router(designs_router)
 app.include_router(jobs_router)
 app.include_router(logs_router)
 app.include_router(skills_router)
-app.include_router(mockup_router)
 app.include_router(gpu_monitor_router)
 app.include_router(garments_router)
 app.include_router(knowledge_router)
+app.include_router(technical_docs_router)
 
 # ── Static files ──────────────────────────────────────────────────────────
 # FIX BUG-13: StaticFiles se monta en el evento startup (después de que el

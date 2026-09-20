@@ -408,6 +408,17 @@ class PostgresBookRepository(BookRepository):
     async def find_by_id_async(self, book_id: str) -> Optional[Book]:
         async with get_session() as s:
             row = await s.get(BookRow, book_id)
+            # FIX EJ-6 D1: aceptar prefijos cortos (8+ hex del UUID) y resolver al
+            # registro completo — GET /api/books/{prefijo}/status devolvía 404
+            # porque era un lookup exacto de PK. Fallback additivo: solo se usa
+            # cuando el lookup exacto no encuentra nada.
+            if row is None and book_id and len(book_id) < 36:
+                prefix = (book_id.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_"))
+                rows = (await s.execute(
+                    select(BookRow).where(BookRow.id.like(f"{prefix}%", escape="\\"))
+                    .order_by(BookRow.id).limit(1)
+                )).scalars().all()
+                row = rows[0] if rows else None
             return _row_to_book(row) if row else None
 
     async def update_status_async(self, book_id: str, status, progress: int = None) -> None:

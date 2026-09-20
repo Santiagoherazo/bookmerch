@@ -244,8 +244,12 @@ async def more_ideas(
 
 
 class VariationsRequest(BaseModel):
-    idea_index:   int          # índice de la idea base en book.ideas
-    n_variations: int = 3      # cuántas variaciones generar (default 3)
+    # FIX EJ-7 (mejora 3): idea_index también vine como path param — el body
+    # NO debe exigirlo obligatorio, si no cualquier cliente que use la ruta
+    # /ideas/{i}/variations sin repetirlo en el body recibe 422. Se mantiene
+    # opcional para compatibilidad con clientes que SÍ lo mandan (el path gana).
+    idea_index:   Opt[int] = None    # índice de la idea base en book.ideas
+    n_variations: int = 3            # cuántas variaciones generar (default 3)
 
 
 @router.post("/{book_id}/ideas/{idea_index}/variations", status_code=202)
@@ -268,6 +272,10 @@ async def generate_idea_variations(
         raise HTTPException(status_code=404, detail=str(e))
     if not book.analysis:
         raise HTTPException(status_code=400, detail="El libro aún no ha sido analizado")
+    # FIX EJ-7: el body puede repetir idea_index (legacy) — el path es el que
+    # manda, para que la ruta funcione sin exigir duplicarlo en el body.
+    if body is not None and body.idea_index is not None and body.idea_index != idea_index:
+        idea_index = body.idea_index
     if not (0 <= idea_index < len(book.ideas)):
         raise HTTPException(
             status_code=400,

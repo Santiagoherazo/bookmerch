@@ -19,6 +19,7 @@ Logging:
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import os
 import sys
 import time
@@ -45,6 +46,142 @@ REDIS_URL = os.getenv("REDIS_URL", "redis://redis:6379")
 LOG_DIR   = os.getenv("LOG_DIR",   "/logs")
 
 L = get_logger("worker", log_dir=LOG_DIR, redis_url=REDIS_URL)
+
+# ══════════════════════════════════════════════════════════════════════════
+#  HELPERS EJ-7 — calidad y completitud de metadata e ideas del analyze
+# ══════════════════════════════════════════════════════════════════════════
+
+# FIX EJ-7 (mejora 1): el LLM a veces no encuentra el título/autor en el texto
+# y devuelve "Desconocido" — en lugar de dejar esos metadatos inútiles (que
+# se filtran a la UI y a la web research), se derivan del nombre del archivo.
+# Regla: "Tempestades_de_acero_Ernst_Junger.pdf" → título "Tempestades de
+# acero", autor "Ernst Junger" (texto tras los últimos 2 segmentos '_', solo
+# si parece nombre de persona, i.e. hay >=1 segmento de título antes).
+_STOP_MINUSCULA = {"de", "del", "y", "e", "o", "u", "en", "el", "la", "los",
+                   "las", "a", "al", "un", "una", "con", "por", "para", "que",
+                   "no", "sin", "sobre", "entre", "tras"}
+
+
+def _estilizar_titulo(texto: str) -> str:
+    palabras = [w for w in texto.split() if w]
+    salida = []
+    for i, w in enumerate(palabras):
+        if i > 0 and w.lower() in _STOP_MINUSCULA:
+            salida.append(w.lower())
+        else:
+            salida.append(w[:1].upper() + w[1:])
+    return " ".join(salida)
+
+
+def _metadata_fallback(analysis, filename: str) -> None:
+    """Deriva titulo/autor del filename si el análisis los dejó vacíos/'Desconocido'.
+
+    Defensivo: nunca reemplaza un valor real detectado por el LLM — solo actúa
+    cuando titulo/autor están vacíos o son exactamente "Desconocido".
+    """
+    stem = (filename or "").rsplit(".", 1)[0]
+    partes = [p.strip() for p in stem.split("_") if p.strip()]
+    if len(partes) >= 3:
+        titulo_fb = " ".join(partes[:-2])
+        autor_fb  = " ".join(partes[-2:])
+    elif len(partes) == 2:
+        # "libro_prueba" → título completo, sin autor (no parece nombre)
+        titulo_fb, autor_fb = " ".join(partes), ""
+    else:
+        titulo_fb, autor_fb = " ".join(partes), "" if partes else ""
+
+    titulo_actual = (getattr(analysis, "titulo", "") or "").strip()
+    autor_actual  = (getattr(analysis, "autor",  "") or "").strip()
+    if (not titulo_actual or titulo_actual == "Desconocido") and titulo_fb:
+        analysis.titulo = _estilizar_titulo(titulo_fb)
+        L.info(f"FIX-EJ7 metadata: título derivado del filename → '{analysis.titulo}'")
+    if (not autor_actual or autor_actual == "Desconocido") and autor_fb:
+        # Solo confiar si la cola parece nombre propio (>=2 segmentos con
+        # iniciales mayúsculas era la norma al venir de '_'); evitamos tonterías
+        # del tipo autor="Libro Prueba" cuando el archivo se llama así.
+        if len(autor_fb.split()) >= 2:
+            analysis.autor = autor_fb
+            L.info(f"FIX-EJ7 metadata: autor derivado del filename → '{analysis.autor}'")
+
+
+# FIX EJ-7 (mejora 2): validación post-parse de las ideas del ANALYZE.
+# El dedup interno de generate_ideas (infra/ollama, `_dedupe_ideas`) tiene un
+# guarda de cantidad mínima que puede dejar pasar duplicados exactos, y no
+# valida longitud de prompt. Acá se aplica EL MISMO criterio de dedup
+# (nombre normalizado + solapamiento de elemento_central) más una barra de
+# prompt mínimo, descartando con aviso para no entregar a la UI ideas que el
+# modelo repitió o escribió en 25-50 palabras (le faltan composición/detalle).
+_LOCALES_DEBILES = {"botánica narrativa", "gráfico de tensión", "retrato entrañable",
+                    "estampa editorial", "minimalismo geométrico", "botánica secreta"}
+
+
+def _central_overlap(a: str, b: str) -> float:
+    ta = set(a.lower().split())
+    tb = set(b.lower().split())
+    if not ta or not tb:
+        return 0.0
+    return len(ta & tb) / min(len(ta), len(tb))
+
+
+def _prune_analyze_ideas(ideas: list, min_prompt_words: int = 60) -> list:
+    """Dedup (nombre exacto + elemento_central solapado) y barra de prompt mínimo.
+
+    Replica el mismo criterio de `_dedupe_ideas` (infra/ollama) pero sobre
+    objetos DesignIdea ya parseados, y SIN el guarda de cantidad mínima que
+    dejaba pasar duplicados exactos en el analyze. Descarta con aviso en log.
+    """
+    if not ideas:
+        return ideas
+    aceptadas = []
+    vistos_nombres = set()
+    for idea in ideas:
+        nombre = (getattr(idea, "nombre", "") or "").strip()
+        clave  = " ".join(nombre.lower().split())
+        prompt_len = len((getattr(idea, "prompt_en", "") or "").split())
+
+        # 1) Duplicado exacto de nombre normalizado → descartar el segundo+
+        if clave in vistos_nombres:
+            L.warn(f"Prune-EJ7: idea duplicada (nombre igual) descartada → '{nombre}'")
+            continue
+        # 1b) Duplicado por elemento_central muy solapado (mismo concepto,
+        #     nombre distinto) → descartar también
+        centro = (getattr(idea, "elemento_central", "") or "").strip()
+        centro_repetido = False
+        if len(centro.split()) >= 3:
+            for ok in aceptadas:
+                oc = (getattr(ok, "elemento_central", "") or "").strip()
+                if oc and _central_overlap(centro, oc) >= 0.7:
+                    centro_repetido = True
+                    break
+        if centro_repetido:
+            L.warn(f"Prune-EJ7: idea duplicada (elemento_central solapado) descartada → '{nombre}'")
+            continue
+
+        # 2) Nombre genérico == su propio tipo (ej: "botánica narrativa con…"):
+        #    el naming guide prohibe nombrar la idea como la categoría
+        tipo = (getattr(idea, "tipo", "") or "").strip().lower()
+        if clave.split()[0] in _LOCALES_DEBILES or (tipo and clave.startswith(tipo)):
+            L.warn(f"Prune-EJ7: idea genérica (nombre=su propio tipo) descartada → '{nombre}'")
+            continue
+
+        # 3) Prompt corto (<60 palabras) → no cumple la barra de composición
+        if prompt_len < min_prompt_words:
+            L.warn(f"Prune-EJ7: prompt corto ({prompt_len} palabras < {min_prompt_words}) "
+                   f"descartado → '{nombre}'")
+            continue
+
+        vistos_nombres.add(clave)
+        aceptadas.append(idea)
+
+    if not aceptadas:
+        L.warn("Prune-EJ7: ninguna idea pasó el filtro — devolviendo el lote original sin filtrar")
+        return ideas
+    if len(aceptadas) < 4:
+        L.warn(f"Prune-EJ7: solo {len(aceptadas)} ideas válidas de {len(ideas)} — "
+               f"devolviendo las válidas (sin relajar dedup)")
+
+    L.info(f"Prune-EJ7: {len(ideas)} ideas crudas → {len(aceptadas)} tras dedup+barra")
+    return aceptadas
 
 # ── Imports del backend ───────────────────────────────────────────────────
 from container import get_worker_container as get_container
@@ -123,6 +260,13 @@ async def handle_analyze(job, c) -> None:
                 ideas     = cached_ideas
         except Exception as _ce:
             L.warn(f"Caché lookup falló (no crítico): {_ce}")
+
+        # ── FIX EJ-7 (mejora 1): metadatos defensivos ─────────────────────
+        # Si el LLM no encontró título/autor (vacío o "Desconocido"), derivarlos
+        # del filename ANTES de usarlos en web_research / ideas / save, para no
+        # propagar "Desconocido" a la UI ni a los prompts.
+        if analysis is not None:
+            _metadata_fallback(analysis, getattr(book, "filename", ""))
 
         # ── Paso 3: analizar con LLM ──────────────────────────────────────
         if not cache_hit:
@@ -364,11 +508,31 @@ async def handle_analyze(job, c) -> None:
                 f"— few-shots (si existen) se filtran estrictamente por este género"
             )
 
+            # Cerebro técnico v1: matchear el análisis del libro contra la
+            # documentación técnica subida (estampado, color, prendas…) y
+            # inyectar la directiva de VIABILIDAD DE PRODUCCIÓN en las ideas.
+            # No usa LLM: es scoring determinista sobre el index.json.
+            _technical_section_ideas: str = ""
+            try:
+                from infrastructure.technical_brain import get_technical_section_for_analysis
+                _analysis_dict = (
+                    dataclasses.asdict(analysis)
+                    if hasattr(analysis, "__dataclass_fields__")
+                    else {}
+                )
+                _technical_section_ideas = get_technical_section_for_analysis(_analysis_dict)
+                if _technical_section_ideas:
+                    L.info(f"Cerebro técnico: directiva de producción para IDEAS "
+                           f"({len(_technical_section_ideas)} chars)")
+            except Exception as _te:
+                L.warn(f"Cerebro técnico (ideas) falló (no crítico): {_te}")
+
             ideas = await c.llm.generate_ideas(
                 analysis,
                 client_brief           = client_brief,
                 blueprint              = _live_blueprint,
                 narrative_seeds_section= _combined_seeds or None,
+                technical_section      = _technical_section_ideas or None,
             )
 
             # v58.6 — CAPA A: detección de intensidad ANTES de decidir el
@@ -528,8 +692,13 @@ async def handle_analyze(job, c) -> None:
 
         # ── Paso 5: guardar en DB ─────────────────────────────────────────
         with L.step("save_analysis"):
+            # FIX EJ-7 (mejora 2): saneamiento de la salida de ideas ANTES de
+            # persistir — dedup de nombres y elemento_central solapado, barra de
+            # prompt >= 60 palabras, y descarte con aviso en log. Cubre a los
+            # libros ya cacheados y a los recién generados.
+            ideas = _prune_analyze_ideas(ideas) if ideas else ideas
             c.book_repo.update_analysis(book_id, analysis, ideas)
-            L.ok(f"Analisis guardado en DB — book_id={book_id}")
+            L.ok(f"Analisis guardado en DB — book_id={book_id}  ideas={len(ideas)}")
 
         # ── Paso 6: trackear ideas en estadísticas ─────────────────────────
         try:
@@ -629,11 +798,28 @@ async def handle_more_ideas(job, c) -> None:
             except Exception as _nm2_err:
                 L.warn(f"NarrativeMatrix (more_ideas) falló (no crítico): {_nm2_err}")
 
+            # Cerebro técnico v1: misma directiva de producción que en ANALYZE.
+            _technical_section_more: str = ""
+            try:
+                from infrastructure.technical_brain import get_technical_section_for_analysis
+                _analysis_dict2 = (
+                    dataclasses.asdict(book.analysis)
+                    if hasattr(book.analysis, "__dataclass_fields__")
+                    else {}
+                )
+                _technical_section_more = get_technical_section_for_analysis(_analysis_dict2)
+                if _technical_section_more:
+                    L.info(f"Cerebro técnico: directiva de producción para MORE_IDEAS "
+                           f"({len(_technical_section_more)} chars)")
+            except Exception as _te2:
+                L.warn(f"Cerebro técnico (more_ideas) falló (no crítico): {_te2}")
+
             new_ideas = await c.llm.generate_ideas(
                 book.analysis,
                 client_brief            = combined_brief,
                 blueprint               = _live_blueprint2,
                 narrative_seeds_section = _seeds_section2,
+                technical_section       = _technical_section_more or None,
             )
             elapsed = time.monotonic() - t0
             L.ok(f"{len(new_ideas)} ideas nuevas generadas en {elapsed:.2f}s")
@@ -641,6 +827,9 @@ async def handle_more_ideas(job, c) -> None:
                 raise RuntimeError("Ollama devolvió 0 ideas adicionales")
 
         with L.step("save_more_ideas"):
+            # FIX EJ-7 (mejora 2): mismo saneamiento que en ANALYZE — dedup +
+            # barra de prompt antes de agregar al libro.
+            new_ideas = _prune_analyze_ideas(new_ideas) if new_ideas else new_ideas
             c.book_repo.append_ideas(book_id, new_ideas)
             L.ok(f"Ideas adicionales guardadas — total ahora: {len(book.ideas) + len(new_ideas)}")
 
@@ -799,6 +988,13 @@ async def handle_generate(job, c) -> None:
         # incluso si design.idea es None y el bloque if design.idea: nunca se ejecuta.
         # Sin esto, el bloque de enriquecimiento de blueprint lanzaría NameError.
         prompt   = raw_prompt
+        # FIX EJ-3 (generación de imágenes): cargar el análisis del libro en este
+        # scope. Antes `analysis` no existía aquí → NameError que reventaba
+        # research_flux_techniques() y refine_prompt() → el refinamiento SIEMPRE
+        # caía al prompt original (log: "Refinamiento fallo (NameError) — usando
+        # prompt original") y la imagen salía sin estilo/learned_style/técnica injertados.
+        _book_for_analysis = c.book_repo.find_by_id(design.book_id) if design.book_id else None
+        analysis           = _book_for_analysis.analysis if _book_for_analysis else None
         L.debug(f"Prompt base: {raw_prompt!r:.120}")
         L.debug(f"Negative:    {negative!r:.80}")
         L.debug(f"Dimensiones: {job.width}x{job.height}")
@@ -865,6 +1061,29 @@ async def handle_generate(job, c) -> None:
 
                 t0 = time.monotonic()
                 try:
+                    # Cerebro técnico v1: matchear la IDEA + PRENDA contra la
+                    # documentación técnica (scoring determinista, sin LLM).
+                    _technical_section_refine: str = ""
+                    try:
+                        from infrastructure.technical_brain import get_technical_section_for_idea
+                        _idea_dict = {
+                            "nombre":           design.idea.nombre,
+                            "tipo":             design.idea.tipo,
+                            "descripcion":      design.idea.descripcion,
+                            "elemento_central": design.idea.elemento_central,
+                            "composicion":      getattr(design.idea, "composicion", ""),
+                            "prompt_en":        design.idea.prompt_en,
+                        }
+                        _technical_section_refine = get_technical_section_for_idea(
+                            _idea_dict,
+                            garment=design.garment.value,
+                        )
+                        if _technical_section_refine:
+                            L.info(f"Cerebro técnico: directiva de producción para REFINE "
+                                   f"({len(_technical_section_refine)} chars)")
+                    except Exception as _tr:
+                        L.warn(f"Cerebro técnico (refine) falló (no crítico): {_tr}")
+
                     refined  = await c.llm.refine_prompt(
                         idea              = design.idea,
                         garment           = design.garment.value,
@@ -873,6 +1092,7 @@ async def handle_generate(job, c) -> None:
                         blueprint_context = get_blueprint_context_for_refine(blueprint),
                         flux_tech_section = _flux_tech_section or None,
                         tono_dominante    = getattr(analysis, "tono_dominante", "") if analysis else "",
+                        technical_section = _technical_section_refine or None,
                     )
 
                     # v58.6 — CAPA A+C: detectar intensidad y rutear entre
@@ -1082,9 +1302,9 @@ async def handle_generate(job, c) -> None:
                                 "swatches": [
                                     {
                                         "hex":          sw.hex,
-                                        "pantone_name": sw.pantone_name,
+                                        "pantone_name": sw.pantone_code,
                                         "pantone_code": sw.pantone_code,
-                                        "weight":       sw.visual_weight,
+                                        "weight":       sw.weight_pct,
                                     }
                                     for sw in color_profile.swatches
                                 ],
@@ -1401,6 +1621,17 @@ def _restart_comfyui_container() -> bool:
 #  ESPERAR SETUP DEL DOWNLOADER
 # ══════════════════════════════════════════════════════════════════════════
 
+
+async def _prereqs_ready(c) -> bool:
+    """True si el setup real está listo: Ollama con su modelo y ComfyUI vivas."""
+    try:
+        ollama = await c.llm.ping()
+        flux   = await c.flux.ping()
+        return bool(ollama.get("ok") and ollama.get("model_ready") and flux.get("ok"))
+    except Exception:
+        return False
+
+
 async def wait_for_setup(c) -> None:
     """
     Espera a que el model-downloader marque setup:ready=1 en Redis.
@@ -1417,6 +1648,18 @@ async def wait_for_setup(c) -> None:
         return
 
     L.info("Setup no completado — esperando al downloader (máx 30 min antes de reiniciar)...")
+
+    # FIX self-heal: Redis corre sin persistencia y puede perder las keys
+    # setup:* en un reinicio aunque el model-downloader ya haya terminado
+    # (es one-shot y no vuelve a correr). Si los prerrequisitos reales ya
+    # están listos (Ollama con modelo + ComfyUI), marcamos el setup completo.
+    if await _prereqs_ready(c):
+        await c.setup_state.mark_ollama_ready()
+        await c.setup_state.mark_flux_ready()
+        await c.setup_state.mark_complete()
+        L.ok("Setup self-heal: Ollama y ComfyUI ya estaban listos — setup marcado completo")
+        return
+
     last_phase = None
     i = 0
     # FIX v38-BAJO: límite de 900 iteraciones × 2s = 30 min de espera máxima.
@@ -1445,6 +1688,14 @@ async def wait_for_setup(c) -> None:
         # Progreso periodico
         if i > 0 and i % 30 == 0:
             L.info(f"  ...{i * 2}s esperando — fase actual: {state.phase!r}")
+            # Re-chequear prerrequisitos reales por si el worker arrancó
+            # antes de que Ollama/ComfyUI estuvieran listos (self-heal).
+            if await _prereqs_ready(c):
+                await c.setup_state.mark_ollama_ready()
+                await c.setup_state.mark_flux_ready()
+                await c.setup_state.mark_complete()
+                L.ok(f"Setup self-heal: prerrequisitos listos tras {i * 2}s — continuando")
+                return
             # Tambien loguear el ultimo mensaje del downloader si esta en Redis
             try:
                 import redis as redis_lib
@@ -1508,6 +1759,12 @@ async def main():
     # que tengan status "processing" (stuck jobs de sesiones anteriores).
     # Esto funciona porque enqueue() persiste el objeto JSON del job en
     # "bookmerch:job:{id}" antes de hacer RPUSH a gpu:queue.
+    #
+    # FIX EJ-5 (task 3): además de "processing", recuperar jobs "queued"
+    # huérfanos (worker murió entre blpop y marcar processing: el job salió
+    # de la cola pero nunca fue marcado ni procesado → su key quedaba "queued"
+    # y fuera de gpu:queue, y el recovery viejo no lo tocaba: se perdía
+    # para siempre). Con un job "queued" dentro de la cola NO se toca (normal).
     with L.step("job_recovery"):
         try:
             import redis as _redis_lib
@@ -1534,15 +1791,17 @@ async def main():
                         continue
                     job_id = job_data.get("id", "")
                     status = job_data.get("status", "")
-                    # Reencolar solo jobs que quedaron "processing" (worker murió)
-                    if status == "processing" and job_id and job_id not in queued_ids:
+                    # Reencolar solo jobs huérfanos: "processing" (worker murió
+                    # a mitad de job) o "queued" fuera de la cola (murió entre
+                    # blpop y el marcado). Jobs "done"/"error:*" jamás se tocan.
+                    if status in ("processing", "queued") and job_id and job_id not in queued_ids:
                         # Resetear status a queued antes de reencolar
                         job_data["status"] = "queued"
                         _r_recovery.set(key, _json_recovery.dumps(job_data))
                         _r_recovery.rpush(QUEUE_KEY, job_id)
                         queued_ids.add(job_id)
                         recovered += 1
-                        L.info(f"  Job huérfano reencolado: {job_id} (type={job_data.get('type')})")
+                        L.info(f"  Job huérfano reencolado: {job_id} (type={job_data.get('type')} prev_status={status})")
                 if cursor == 0:
                     break
 

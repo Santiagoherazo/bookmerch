@@ -103,7 +103,7 @@ class CreateDesignUseCase:
         convertirse a async como execute_async."""
         book = self._books.find_by_id(book_id)
         if not book:
-            raise ValueError(f"Book {book_id} not found")
+            raise ValueError(f"Libro no encontrado ({book_id})")
         design, job = self._build_design_and_job(
             book, book_id, idea_index, garment, style, custom_prompt, learned_style_id,
             garment_color, trend_key, design_id or None,
@@ -127,7 +127,7 @@ class CreateDesignUseCase:
         """Async — usado por los endpoints FastAPI."""
         book = await self._books.find_by_id_async(book_id)
         if not book:
-            raise ValueError(f"Book {book_id} not found")
+            raise ValueError(f"Libro no encontrado ({book_id})")
         design, job = self._build_design_and_job(
             book, book_id, idea_index, garment, style, custom_prompt, learned_style_id,
             garment_color, trend_key, design_id or None,
@@ -145,12 +145,12 @@ class GetDesignUseCase:
         """Sync — usado por el worker."""
         design = self._designs.find_by_id(design_id)
         if not design:
-            raise ValueError(f"Design {design_id} not found")
+            raise ValueError(f"Diseño no encontrado ({design_id})")
         return design
 
     async def execute_async(self, design_id: str) -> Design:
         """Async — usado por los endpoints FastAPI."""
         design = await self._designs.find_by_id_async(design_id)
         if not design:
-            raise ValueError(f"Design {design_id} not found")
+            raise ValueError(f"Diseño no encontrado ({design_id})")
         return design

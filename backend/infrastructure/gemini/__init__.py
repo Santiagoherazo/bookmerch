@@ -16,9 +16,10 @@ Ciclo de aprendizaje:
 Si GEMINI_API_KEY no está configurada, el módulo es un no-op transparente.
 Todo el sistema funciona igual sin Gemini — la calidad mejora con el tiempo.
 
-Modelos usados:
-  - gemini-2.0-flash-lite  → evaluación rápida (barata)
-  - gemini-2.0-flash       → generación de ejemplos ideales (cuando necesario)
+Modelos usados (configurables por env):
+  - GEMINI_EVAL_MODEL  → evaluación rápida (barata), default gemini-3.5-flash-lite
+  - GEMINI_TEACH_MODEL → generación de ejemplos ideales, default gemini-3.6-flash
+  (los 2.0-flash*/2.5-flash* fueron retirados por Google para esta cuenta)
 """
 
 from __future__ import annotations
@@ -27,6 +28,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import time
 import hashlib
 from dataclasses import dataclass, field, asdict
@@ -44,6 +46,7 @@ GEMINI_BASE_URL     = "https://generativelanguage.googleapis.com/v1beta/models"
 GEMINI_EVAL_MODEL   = os.getenv("GEMINI_EVAL_MODEL",   "gemini-2.0-flash-lite")  # barato, para scoring
 GEMINI_TEACH_MODEL  = os.getenv("GEMINI_TEACH_MODEL",  "gemini-2.0-flash")       # más capaz, para ejemplos
 GEMINI_TIMEOUT_SECS = int(os.getenv("GEMINI_TIMEOUT", "25"))
+GEMINI_MAX_OUTPUT_TOKENS = int(os.getenv("GEMINI_MAX_OUTPUT_TOKENS", "8192"))  # v58.9: los JSON "ideal" con prompts de 80+ palabras superan 2048 tokens
 SCORE_THRESHOLD     = float(os.getenv("GEMINI_SCORE_THRESHOLD", "6.5"))  # bajo este score, Gemini enseña
 MAX_EXAMPLES_PER_TYPE = int(os.getenv("GEMINI_MAX_EXAMPLES", "8"))       # ejemplos guardados por categoría
 TEACH_COOLDOWN_SECS   = int(os.getenv("GEMINI_TEACH_COOLDOWN", "300"))   # no enseñar más de 1x cada 5min
@@ -262,12 +265,18 @@ async def _gemini_chat(
     prompt: str,
     model: str = GEMINI_EVAL_MODEL,
     retry_on_block_with_framing: bool = True,
+    timeout_extra: float = 0.0,
 ) -> GeminiChatResult:
     """
     v58.5: llama a Gemini API con safety settings calibrados para contexto
     editorial/literario. Si la respuesta es bloqueada por safety, reintenta
     UNA vez con el prompt envuelto en marco editorial explícito antes de
     rendirse — muchos falsos positivos se resuelven solo aclarando el contexto.
+
+    v58.9: maxOutputTokens alto (GEMINI_MAX_OUTPUT_TOKENS, default 8192) para
+    que los JSON de "versión ideal" (3 ideas con prompts de 80+ palabras) no
+    queden truncados (finishReason=MAX_TOKENS). timeout_extra suma segundos al
+    timeout global para llamadas de generación largas.
 
     Retorna GeminiChatResult en vez de string — preserva la razón del fallo
     para que el caller pueda loguear o decidir distinto según el caso.
@@ -282,12 +291,12 @@ async def _gemini_chat(
             "contents": [{"parts": [{"text": p}]}],
             "generationConfig": {
                 "temperature":     0.9,
-                "maxOutputTokens": 2048,
+                "maxOutputTokens": GEMINI_MAX_OUTPUT_TOKENS,
             },
             "safetySettings": _SAFETY_SETTINGS,
         }
         try:
-            async with httpx.AsyncClient(timeout=GEMINI_TIMEOUT_SECS) as c:
+            async with httpx.AsyncClient(timeout=GEMINI_TIMEOUT_SECS + timeout_extra) as c:
                 resp = await c.post(url, json=body)
                 resp.raise_for_status()
                 data = resp.json()
@@ -374,6 +383,115 @@ async def _gemini_chat_text(prompt: str, model: str = GEMINI_EVAL_MODEL) -> str:
     """
     result = await _gemini_chat(prompt, model=model)
     return result.text if result.ok else ""
+
+
+# ── v58.9 ─────────────────────────────────────────────────────────────────────
+# Rescue de JSON "ideal" truncados/inválidos: maxOutputTokens alto elimina el
+# truncamiento en el origen (finishReason=MAX_TOKENS), pero si igual Gemini
+# devuelve algo no parseable, reintentamos el prompt con retry acotado. Antes
+# cada path de "versión ideal" logueaba "JSON ideal inválido" y hacía return
+# sin reintentar → self_taught_percentage quedaba en 0 pese a Gemini OK.
+# ─────────────────────────────────────────────────────────────────────────────
+
+_JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)```", re.DOTALL)
+
+
+def _extract_json(raw: str):
+    """
+    Intenta parsear JSON desde una respuesta de Gemini tolerando fences
+    markdown (```json ... ```), texto alrededor y recorte progresivo desde el
+    cierre (último recurso para respuestas que aún pudieran venir truncadas).
+    Retorna el objeto parseado o None si no hay forma de parsearlo.
+    """
+    if not raw:
+        return None
+    s = raw.strip()
+    candidates = [s]
+
+    fence = _JSON_FENCE_RE.findall(s)
+    if fence:
+        candidates.append(fence[0].strip())
+
+    m = re.search(r"[\[{]", s)  # primer bloque { ... } o [ ... ]
+    if m:
+        candidates.append(s[m.start():])
+
+    for cand in candidates:
+        try:
+            return json.loads(cand)
+        except Exception:
+            continue
+
+    # Recorte progresivo: si está truncado a mitad de string, el JSON válido
+    # es un PREFIJO — buscar el cierre más lejano que haga parse (desde el
+    # inicio del primer bloque {/[ para no arrastrar texto líder).
+    if m:
+        trimmed = s[m.start():]
+        for _ in range(20):
+            rpos = max(trimmed.rfind("]"), trimmed.rfind("}"))
+            if rpos <= 1:
+                break
+            trimmed = trimmed[: rpos + 1]
+            try:
+                return json.loads(trimmed)
+            except Exception:
+                trimmed = trimmed[: rpos]
+    return None
+
+
+async def _gemini_teach_json(
+    prompt: str,
+    model: str = GEMINI_TEACH_MODEL,
+    # FIX EJ-7 (mejora 5): 4 intentos con backoff 1.5s·n — en momentos de caída
+    # transitoria de la API (503) con 3 intentos el teacher caía a fail-open con
+    # frecuencia y las ideas quedaban sin enriquecer. Un intento más al mismo
+    # costo reduce esa caída sin cambiar el contrato (fail-open intacto).
+    attempts: int = 4,
+    timeout_extra: float = 20.0,
+    validator=None,
+):
+    """
+    v58.9: genera la "versión ideal" vía Gemini con retry acotado — si el JSON
+    no parsea, o no cumple el `validator` (opcional, callable(data) →
+    (ok: bool, reason: str)), se re-llama el prompt (backoff 1.5s * attempt).
+    Si aun así falla → None (fail-open: el caller loguea warning y sigue como
+    antes, sin romper el pipeline ni el contrato JSON).
+    """
+    for attempt in range(1, attempts + 1):
+        result = await _gemini_chat(prompt, model=model, timeout_extra=timeout_extra)
+        if result.blocked:
+            logger.warning(
+                f"_gemini_teach_json: bloqueado por safety en intento {attempt} — saltando (fail-open)"
+            )
+            return None
+        if not result.ok:
+            logger.warning(f"_gemini_teach_json: error Gemini en intento {attempt}: {result.error}")
+            if attempt < attempts:
+                await asyncio.sleep(1.5 * attempt)
+            continue
+
+        parsed = _extract_json(result.text)
+        if parsed is None:
+            logger.warning(
+                f"_gemini_teach_json: JSON no parsea (intento {attempt}) — "
+                f"respuesta={result.text[:120]!r}..."
+            )
+        elif validator is not None:
+            ok, reason = validator(parsed)
+            if not ok:
+                logger.warning(
+                    f"_gemini_teach_json: JSON inválido por validator (intento {attempt}): "
+                    f"{reason} — respuesta={result.text[:120]!r}..."
+                )
+                parsed = None
+
+        if parsed is not None:
+            return parsed
+        if attempt < attempts:
+            await asyncio.sleep(1.5 * attempt)
+
+    logger.warning(f"_gemini_teach_json: agotados {attempts} intentos — fallando abierto (sin ejemplo)")
+    return None
 
 # ── Estructuras de datos ──────────────────────────────────────────────────────
 
@@ -665,20 +783,15 @@ Responde SOLO con array JSON de 3 objetos:
   "negative_prompt": "background scene, man in suit silhouette, sunburst rays, propaganda poster, obey style, stock vector, generic symbol floating, corporate graphic, watermark, gradient background"
 }}]"""
 
-        ideal_raw = await _gemini_chat_text(teach_prompt, model=GEMINI_TEACH_MODEL)
-        if not ideal_raw:
-            logger.warning("GeminiTeacher: Gemini no generó ejemplo ideal — saltando")
+        ideal_parsed = await _gemini_teach_json(
+            teach_prompt,
+            model=GEMINI_TEACH_MODEL,
+            validator=lambda d: (isinstance(d, list) and len(d) > 0, "respuesta no es lista"),
+        )
+        if ideal_parsed is None:
+            logger.warning("GeminiTeacher: no se obtuvo versión ideal válida tras reintentos — saltando (fail-open)")
             return
-
-        # Validar que el JSON sea parseable
-        try:
-            ideal_raw_clean = ideal_raw.strip().lstrip("```json").rstrip("```").strip()
-            ideal_parsed = json.loads(ideal_raw_clean)
-            if not isinstance(ideal_parsed, list) or len(ideal_parsed) == 0:
-                raise ValueError("respuesta no es lista")
-        except Exception as e:
-            logger.warning(f"GeminiTeacher: JSON ideal inválido: {e}")
-            return
+        ideal_raw_clean = json.dumps(ideal_parsed, ensure_ascii=False)
 
         # Validación rápida del ejemplo generado
         val_prompt = f"""Evalúa estas 3 ideas de merch literario MADWAYS del 1 al 10.
@@ -800,17 +913,16 @@ Responde SOLO con JSON: {{
   "tecnica_usada": "nombre de la técnica principal"
 }}"""
 
-        ideal_raw = await _gemini_chat_text(teach_prompt, model=GEMINI_TEACH_MODEL)
-        if not ideal_raw:
-            return
-
-        try:
-            ideal_data = json.loads(ideal_raw.strip().lstrip("```json").rstrip("```").strip())
-            ideal_prompt = ideal_data.get("prompt", "")
-            if len(ideal_prompt) < 50:
-                raise ValueError("prompt demasiado corto")
-        except Exception as e:
-            logger.warning(f"GeminiTeacher: prompt ideal inválido: {e}")
+        ideal_data = await _gemini_teach_json(
+            teach_prompt,
+            model=GEMINI_TEACH_MODEL,
+            validator=lambda d: (
+                isinstance(d, dict) and len(d.get("prompt", "")) >= 50,
+                "prompt ideal demasiado corto o falta campo prompt",
+            ),
+        )
+        if ideal_data is None:
+            logger.warning("GeminiTeacher: prompt ideal inválido tras reintentos — saltando (fail-open)")
             return
 
         ex_id = hashlib.md5(f"refine:{idea_tipo}:{time.time()}".encode()).hexdigest()[:12]
@@ -976,34 +1088,36 @@ Cada composición debe seguir esta fórmula obligatoria:
 Jerarquía visual: primero se ve [X], luego [Y], el detalle [Z] recompensa la mirada de cerca.
 Espacio negativo: [%] usado como [respiración/tensión/marco]."
 
-Ejemplos de referencia (usa el que corresponda al TONO del libro, no copies literalmente):
-- Libro oscuro: "El cráneo ocupa 65% del canvas, rotado 8°. Las flores brotan desde la cuenca
-  ocular izquierda en 20%. Jerarquía: cráneo domina a 3m; venas de flores recompensan de cerca.
+Ejemplos de referencia de ESTRUCTURA (sustituye A/B por objetos del libro, no copies):
+- Libro oscuro: "El objeto A ocupa 65% del canvas, rotado 8°. El elemento B brota desde
+  la base en 20%. Jerarquía: A domina a 3m; el detalle B recompensa de cerca.
   15% espacio negativo blanco que enmarca sin sentirse vacío."
-- Libro luminoso/naturaleza: "La llave de hierro ocupa 60% del canvas, diagonal ascendente.
-  Las raíces vivas envuelven el tallo en 25% emergiendo desde abajo-izquierda. Jerarquía:
-  la llave domina a 3m; la textura oxidada y las raíces recompensan de cerca. 15% espacio negativo."
-- Libro neutro/filosófico: "La balanza ocupa 70% del canvas, centrada. Platillo izquierdo
-  con número, platillo derecho vacío pero hundido. Jerarquía: desequilibrio visible a 3m;
-  el número específico del libro recompensa de cerca. 30% espacio negativo tenso."
+- Libro luminoso/naturaleza: "El objeto A ocupa 60% del canvas, diagonal ascendente.
+  El elemento B envuelve a A desde abajo-izquierda en 25%. Jerarquía:
+  A domina a 3m; la textura de B recompensa de cerca. 15% espacio negativo."
+- Libro neutro/filosófico: "El objeto A ocupa 70% del canvas, centrado. El platillo B
+  desplazado a un lado. Jerarquía: desequilibrio visible a 3m;
+  el detalle específico del libro recompensa de cerca. 30% espacio negativo tenso."
 
 Genera la composición ideal para ESTE libro con su tono real:
 
 Responde SOLO con JSON array de {len(tipos_presentes)} objetos:
 [{{"tipo": "...", "composicion_ideal": "composición siguiendo la fórmula exacta arriba"}}]"""
 
-        ideal_raw = await _gemini_chat_text(teach_prompt, model=GEMINI_TEACH_MODEL)
-        if not ideal_raw:
+        ideal_list = await _gemini_teach_json(
+            teach_prompt,
+            model=GEMINI_TEACH_MODEL,
+            validator=lambda d: (
+                isinstance(d, list)
+                and any(isinstance(i, dict) and i.get("composicion_ideal") for i in d),
+                "no es lista o falta composicion_ideal",
+            ),
+        )
+        if ideal_list is None:
+            logger.warning("GeminiTeacher: composición ideal inválida tras reintentos — saltando (fail-open)")
             return
-
-        try:
-            ideal_clean = ideal_raw.strip().lstrip("```json").rstrip("```").strip()
-            ideal_list = json.loads(ideal_clean)
-            if not isinstance(ideal_list, list):
-                ideal_list = [ideal_list]
-        except Exception as e:
-            logger.warning(f"GeminiTeacher: composición ideal JSON inválido: {e}")
-            return
+        if not isinstance(ideal_list, list):
+            ideal_list = [ideal_list]
 
         for item in ideal_list:
             if not isinstance(item, dict) or not item.get("composicion_ideal"):
@@ -1235,17 +1349,18 @@ situaciones, para que sea útil en diseño gráfico de merch.
 Responde SOLO con JSON: {{"guia_extraccion": "descripción de 100-150 palabras de qué
 buscar y cómo de específico debe ser el análisis para este género"}}"""
 
-        ideal_result = await _gemini_chat_text(teach_prompt, model=GEMINI_TEACH_MODEL)
-        if not ideal_result:
+        ideal_data = await _gemini_teach_json(
+            teach_prompt,
+            model=GEMINI_TEACH_MODEL,
+            validator=lambda d: (
+                isinstance(d, dict) and len(d.get("guia_extraccion", "")) >= 30,
+                "guia_extraccion ausente o demasiado corta",
+            ),
+        )
+        if ideal_data is None:
+            logger.warning("GeminiTeacher: guía de extracción inválida tras reintentos — saltando (fail-open)")
             return
-
-        try:
-            ideal_data = json.loads(ideal_result.strip().lstrip("```json").rstrip("```").strip())
-            guia = ideal_data.get("guia_extraccion", "")
-            if len(guia) < 30:
-                return
-        except Exception:
-            return
+        guia = ideal_data.get("guia_extraccion", "")
 
         ex_id = hashlib.md5(f"analysis:{genero}:{time.time()}".encode()).hexdigest()[:12]
         example = GeminiExample(
@@ -1354,17 +1469,18 @@ Responde SOLO con JSON: {{"combinacion_ideal": "descripción de 80-120 palabras
 de la técnica de combinación, con un ejemplo concreto de qué tipo de elementos
 unir y qué tensión visual genera"}}"""
 
-        ideal_result = await _gemini_chat_text(teach_prompt, model=GEMINI_TEACH_MODEL)
-        if not ideal_result:
+        ideal_data = await _gemini_teach_json(
+            teach_prompt,
+            model=GEMINI_TEACH_MODEL,
+            validator=lambda d: (
+                isinstance(d, dict) and len(d.get("combinacion_ideal", "")) >= 30,
+                "combinacion_ideal ausente o demasiado corta",
+            ),
+        )
+        if ideal_data is None:
+            logger.warning("GeminiTeacher: combinación ideal inválida tras reintentos — saltando (fail-open)")
             return
-
-        try:
-            ideal_data = json.loads(ideal_result.strip().lstrip("```json").rstrip("```").strip())
-            combinacion = ideal_data.get("combinacion_ideal", "")
-            if len(combinacion) < 30:
-                return
-        except Exception:
-            return
+        combinacion = ideal_data.get("combinacion_ideal", "")
 
         ex_id = hashlib.md5(f"combination:{genero}:{time.time()}".encode()).hexdigest()[:12]
         example = GeminiExample(

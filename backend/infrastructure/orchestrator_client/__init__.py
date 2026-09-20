@@ -15,6 +15,7 @@ import asyncio
 import base64
 import json
 import pickle
+import socket as _socket
 from uuid import uuid4
 
 import httpx
@@ -28,6 +29,17 @@ from core.ports import LlmPort, ImageGeneratorPort
 # también, sobre todo si hay cola en el orquestador. GENERATE_DEADLINE_SECS
 # ya usa 1200s como techo en el resto del proyecto — mantenemos el mismo.
 _RPC_TIMEOUT_S = 1200.0
+
+# FIX EJ-5 (error DNS 6d474157): el worker habla con el orquestador vía DNS
+# de Docker (127.0.0.11). Cuando ComfyUI/orchestrator se reinician ("restart"
+# que dispara gpu_worker tras cada job), el DNS embedded sufre un blip de
+# 1-2s y devolvía "Temporary failure in name resolution" ([Errno -3]) — el
+# job se marcaba error PERMANENTE en el design sin reintento. Reintentar solo
+# es seguro acá porque httpx.ConnectError ocurre ANTES de transmitir nada
+# (DNS/TCP connect): el POST nunca llega, no hay doble generación. Errores
+# posteriores al envío (ReadTimeout/RemoteProtocolError) NO se reintentan.
+_RPC_RETRIES      = 4
+_RPC_RETRY_BASE_S = 1.0   # backoff exponencial: 1s, 2s, 4s, 8s
 
 
 def _b64_pickle(obj) -> str:
@@ -49,10 +61,24 @@ async def _rpc(base_url: str, target: str, method: str, kwargs: dict,
         "progress_channel": progress_channel,
         "label": label,
     }
-    async with httpx.AsyncClient(timeout=_RPC_TIMEOUT_S) as c:
-        resp = await c.post(f"{base_url}/rpc", json=payload)
-        resp.raise_for_status()
-        data = resp.json()
+    last_err: Exception | None = None
+    for attempt in range(_RPC_RETRIES):
+        try:
+            async with httpx.AsyncClient(timeout=_RPC_TIMEOUT_S) as c:
+                resp = await c.post(f"{base_url}/rpc", json=payload)
+                resp.raise_for_status()
+                data = resp.json()
+            break
+        except (httpx.ConnectError, _socket.gaierror) as e:
+            # Sólo DNS/TCP-connect transitorios (ver FIX EJ-5 arriba) se reintentan.
+            last_err = e
+            if attempt < _RPC_RETRIES - 1:
+                await asyncio.sleep(_RPC_RETRY_BASE_S * (2 ** attempt))
+    else:
+        raise RuntimeError(
+            f"orchestrator RPC {target}.{method} falló sin conexión tras "
+            f"{_RPC_RETRIES} intentos (DNS/red transitoria): {last_err}"
+        ) from last_err
     if not data.get("ok"):
         raise RuntimeError(f"orchestrator RPC {target}.{method} falló: {data.get('error')}")
     return _unb64_pickle(data.get("result_b64", ""))
@@ -100,11 +126,13 @@ class OrchestratorLlmAdapter(LlmPort):
                 listener_task.cancel()
 
     async def generate_ideas(self, analysis: BookAnalysis, client_brief: str | None = None,
-                              blueprint=None, narrative_seeds_section: str | None = None) -> list[DesignIdea]:
+                              blueprint=None, narrative_seeds_section: str | None = None,
+                              technical_section: str | None = None) -> list[DesignIdea]:
         return await _rpc(
             self._url, "llm", "generate_ideas",
             kwargs={"analysis": analysis, "client_brief": client_brief,
-                    "blueprint": blueprint, "narrative_seeds_section": narrative_seeds_section},
+                    "blueprint": blueprint, "narrative_seeds_section": narrative_seeds_section,
+                    "technical_section": technical_section},
             label="generate_ideas",
         )
 
@@ -119,12 +147,12 @@ class OrchestratorLlmAdapter(LlmPort):
 
     async def refine_prompt(self, idea: DesignIdea, garment: str, style: str, learned_style: dict | None = None,
                              blueprint_context: str | None = None, flux_tech_section: str | None = None,
-                             tono_dominante: str = "") -> dict:
+                             tono_dominante: str = "", technical_section: str | None = None) -> dict:
         return await _rpc(
             self._url, "llm", "refine_prompt",
             kwargs={"idea": idea, "garment": garment, "style": style, "learned_style": learned_style,
                     "blueprint_context": blueprint_context, "flux_tech_section": flux_tech_section,
-                    "tono_dominante": tono_dominante},
+                    "tono_dominante": tono_dominante, "technical_section": technical_section},
             label="refine_prompt",
         )
 

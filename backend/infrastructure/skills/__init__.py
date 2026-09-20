@@ -203,7 +203,19 @@ class StyleLearnerDB:
         return {}
 
     def _save_index(self):
-        self._index_path.write_text(json.dumps(self._index, ensure_ascii=False, indent=2))
+        # read-modify-write: el backend corre con --workers 2 y cada worker tiene
+        # su propio StyleLearnerDB en memoria. Si solo escribiéramos self._index,
+        # el último worker en escribir sobreescribiría los estilos que persistió
+        # el otro (race). Se re-lee el disco y se mergea antes de escribir.
+        merged = self._index
+        try:
+            if self._index_path.exists():
+                disk = json.loads(self._index_path.read_text())
+                if isinstance(disk, dict):
+                    merged = {**disk, **self._index}
+        except Exception:
+            merged = self._index
+        self._index_path.write_text(json.dumps(merged, ensure_ascii=False, indent=2))
 
     def save_style(self, name: str, description: str, prompt_modifier: str,
                    negative_modifier: str, reference_count: int,

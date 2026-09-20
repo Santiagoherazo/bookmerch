@@ -46,6 +46,12 @@ TRENDS_PATH = LEARNED_DIR / "trends.json"
 # (learned_styles) y "ejemplos generados por Gemini Teacher" (gemini_teacher).
 GEMINI_EXAMPLES_PATH = DATA_DIR / "gemini_examples.json"
 
+# v48: Technical Brain — documentación técnica de producción (cerebro técnico).
+# Persistencia: uploads/technical_docs/index.json + fuentes en
+# uploads/technical_docs/<doc_id>/<source_filename> (mirror de StyleLearnerDB).
+TECH_DOCS_DIR  = DATA_DIR / "technical_docs"
+TECH_DOCS_INDEX = TECH_DOCS_DIR / "index.json"
+
 
 # ── MinIO helpers ─────────────────────────────────────────────────────────────
 def _minio_client():
@@ -118,6 +124,36 @@ def _load_gemini_examples() -> dict:
     return {}
 
 
+def _load_technical_docs() -> dict:
+    """
+    v48: carga technical_docs/index.json — los documentos técnicos de
+    producción (estampado, color, prendas, tipografía) del cerebro técnico.
+    """
+    if TECH_DOCS_INDEX.exists():
+        try:
+            return json.loads(TECH_DOCS_INDEX.read_text(encoding="utf-8"))
+        except Exception as e:
+            log.warning(f"Error leyendo technical_docs/index.json: {e}")
+    return {}
+
+
+def _collect_technical_doc_sources(tech_docs: dict) -> list[tuple[str, str, bytes]]:
+    """Devuelve (doc_id, filename, data) para cada fuente existente bajo
+    technical_docs/<doc_id>/."""
+    sources: list[tuple[str, str, bytes]] = []
+    for doc_id in tech_docs:
+        src_name = tech_docs[doc_id].get("source_filename") or ""
+        if not src_name:
+            continue
+        p = TECH_DOCS_DIR / doc_id / Path(src_name).name
+        if p.exists():
+            try:
+                sources.append((doc_id, p.name, p.read_bytes()))
+            except Exception as e:
+                log.warning(f"No se pudo leer fuente de doc {doc_id}: {e}")
+    return sources
+
+
 # ── BACKUP ────────────────────────────────────────────────────────────────────
 def create_backup(label: str = "manual") -> dict:
     """
@@ -132,6 +168,8 @@ def create_backup(label: str = "manual") -> dict:
     index  = _load_index()
     trends = _load_trends()
     gemini_examples = _load_gemini_examples()  # v58.2
+    tech_docs       = _load_technical_docs()    # v48: cerebro técnico
+    tech_sources    = _collect_technical_doc_sources(tech_docs)
 
     minio_ok = False
     minio_objects: list[tuple[str, bytes]] = []
@@ -160,7 +198,7 @@ def create_backup(label: str = "manual") -> dict:
 
         manifest = {
             "bookmerch_knowledge_backup": True,
-            "version": "2.1",  # v58.2: bump por inclusión de Gemini Teacher
+            "version": "2.2",  # v48: bump por inclusión de Technical Brain
             "label": label,
             "created_at": datetime.datetime.now().isoformat(),
             "styles_count": len(index),
@@ -169,9 +207,12 @@ def create_backup(label: str = "manual") -> dict:
             "minio_included": minio_ok,
             "gemini_teacher_examples_count": gemini_total,   # v58.2
             "gemini_teacher_categories": list(gemini_examples.keys()) if gemini_examples else [],
+            "technical_docs_count": len(tech_docs),            # v48
+            "technical_docs_sources_count": len(tech_sources), # v48
             "sections": {
                 "learned_styles": "estilos de referencia subidos manualmente por el usuario",
                 "gemini_teacher": "ejemplos de alta calidad generados por Gemini al evaluar Ollama",
+                "technical_docs": "documentación técnica de producción (cerebro técnico)",
                 "minio": "imágenes de referencia asociadas a estilos aprendidos",
             },
         }
@@ -222,11 +263,23 @@ def create_backup(label: str = "manual") -> dict:
             zf.writestr(f"minio/{obj_name}", data)
             file_count += 1
 
+        # ── v48: Technical Brain (cerebro técnico) ──────────────────────
+        # index.json + archivos fuente (PDF/TXT/MD originales).
+        if tech_docs:
+            zf.writestr(
+                "technical_docs/index.json",
+                json.dumps(tech_docs, indent=2, ensure_ascii=False)
+            )
+            file_count += 1
+        for doc_id, src_name, data in tech_sources:
+            zf.writestr(f"technical_docs/sources/{doc_id}/{src_name}", data)
+            file_count += 1
+
     size_bytes = out_path.stat().st_size
     log.info(
         f"Backup creado: {out_path.name} ({size_bytes // 1024} KB) — "
         f"{len(index)} estilos, {gemini_total} ejemplos Gemini Teacher, "
-        f"{len(minio_objects)} imágenes"
+        f"{len(tech_docs)} docs técnicos, {len(minio_objects)} imágenes"
     )
 
     # Rotar backups con mismo prefijo
@@ -240,6 +293,7 @@ def create_backup(label: str = "manual") -> dict:
         "minio_objects": len(minio_objects),
         "minio_included": minio_ok,
         "gemini_teacher_examples": gemini_total,   # v58.2
+        "technical_docs": len(tech_docs),          # v48
         "created_at": manifest["created_at"],
         "label": label,
     }
@@ -275,6 +329,9 @@ def list_backups() -> list[dict]:
                     info["minio_included"] = m.get("minio_included", False)
                     info["created_at"]    = m.get("created_at", "")
                     info["label"]         = m.get("label", "unknown")
+                # v48: conteo de docs técnicos — directo del zip (compat.) y del manifest
+                info["technical_docs_count"] = m.get("technical_docs_count", 0) if (
+                    "BM_MANIFEST.json" in zf.namelist()) else 0
         except Exception:
             pass
         result.append(info)
@@ -409,6 +466,40 @@ def restore_backup(filename: str, mode: str = "merge") -> dict:
         elif any(n.startswith("gemini_teacher/") for n in names):
             warnings.append("Backup tiene carpeta gemini_teacher/ pero falta examples_full.json")
 
+        # ── v48: technical_docs (cerebro técnico) ─────────────────────────
+        restored_tech_docs = 0
+        restored_tech_sources = 0
+        if "technical_docs/index.json" in names:
+            try:
+                backup_tech = json.loads(zf.read("technical_docs/index.json"))
+                existing_tech = _load_technical_docs()
+                if mode == "overwrite":
+                    merged_tech = dict(backup_tech)
+                else:
+                    merged_tech = {**dict(existing_tech), **dict(backup_tech)}
+                TECH_DOCS_DIR.mkdir(parents=True, exist_ok=True)
+                TECH_DOCS_INDEX.write_text(
+                    json.dumps(merged_tech, indent=2, ensure_ascii=False),
+                    encoding="utf-8",
+                )
+                restored_tech_docs = len(backup_tech)
+            except Exception as e:
+                warnings.append(f"Error restaurando technical_docs: {e}")
+                log.warning(f"Restore de technical_docs falló: {e}")
+
+        for zip_path in [n for n in names if n.startswith("technical_docs/sources/")]:
+            try:
+                rel = zip_path[len("technical_docs/sources/"):]
+                doc_id, _, src_name = rel.partition("/")
+                if not doc_id or not src_name:
+                    continue
+                target = TECH_DOCS_DIR / doc_id / Path(src_name).name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(zf.read(zip_path))
+                restored_tech_sources += 1
+            except Exception as e:
+                warnings.append(f"Error restaurando fuente {zip_path}: {e}")
+
         # ── MinIO images ──────────────────────────────────────────────────
         minio_files = [n for n in names if n.startswith("minio/")]
         if minio_files:
@@ -450,6 +541,8 @@ def restore_backup(filename: str, mode: str = "merge") -> dict:
         "restored_images": restored_images,
         "restored_trends": restored_trends,
         "restored_gemini_examples": restored_gemini_examples,  # v58.2
+        "restored_technical_docs": restored_tech_docs,      # v48
+        "restored_technical_sources": restored_tech_sources, # v48
         "warnings": warnings,
         "manifest": manifest,
     }
@@ -478,6 +571,9 @@ def get_status() -> dict:
     gemini_examples = _load_gemini_examples()
     gemini_total = sum(len(v) for v in gemini_examples.values()) if gemini_examples else 0
 
+    # v48: estado del cerebro técnico
+    tech_docs = _load_technical_docs()
+
     minio_status = {"available": False, "object_count": 0}
     try:
         client = _minio_client()
@@ -493,6 +589,7 @@ def get_status() -> dict:
         "custom_trends": len(custom_trends),
         "gemini_teacher_examples": gemini_total,            # v58.2
         "gemini_teacher_categories": len(gemini_examples),   # v58.2
+        "technical_docs": len(tech_docs),                   # v48
         "minio": minio_status,
         "backups_count": len(backups),
         "latest_backup": backups[0] if backups else None,
@@ -509,8 +606,9 @@ def auto_sync():
     try:
         index  = _load_index()
         trends = _load_trends()
+        tech_docs = _load_technical_docs()  # v48
 
-        if index or trends:
+        if index or trends or tech_docs:
             create_backup(label="auto")
         else:
             log.info("Sin datos locales — backup omitido.")

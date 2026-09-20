@@ -3,9 +3,12 @@
 import os
 import uuid
 import redis.asyncio as _redis_async
-from fastapi import APIRouter, HTTPException, Depends
+from fastapi import APIRouter, HTTPException, Depends, Query
+from fastapi.responses import Response
+from typing import Literal
 from pydantic import BaseModel
 from container import get_container, WebContainer as Container
+from api.routers.mockup import get_mockup
 
 # ── Clave Redis para sesión de generación activa ───────────────────────────
 # FIX-SESSION: previene que un nuevo job inicie mientras uno anterior sigue
@@ -215,6 +218,33 @@ async def list_designs(book_id: str | None = None, c: Container = Depends(get_co
 
 
 
+@router.get("/{design_id}/mockup", response_class=Response)
+async def design_mockup(
+    design_id: str,
+    color: str = Query(default="1A1A1A", description="Hex color prenda MADWAYS sin #"),
+    garment: Literal["tshirt", "hoodie", "longsleeve", "totebag", "cap", "poster"] = Query(default="tshirt"),
+    position: Literal["back_center", "chest_left", "full_back", "center"] = Query(default="back_center"),
+    size: int = Query(default=1200, ge=600, le=3000),
+    text_line1: str = Query(default="", description="Título / frase principal"),
+    text_line2: str = Query(default="", description="Autor / subtítulo"),
+    text_line3: str = Query(default="MADWAYS", description="Marca (siempre MADWAYS)"),
+    text_position: str = Query(default="back_bottom", description="back_bottom|front_bottom|back_top"),
+    c: Container = Depends(get_container),
+) -> Response:
+    """Compone el diseño sobre una prenda MADWAYS y devuelve PNG listo.
+
+    B3 (2026-09-19): un solo router en /api/designs — el endpoint vivía en
+    un router separado (`api/routers/mockup.py`). La implementación quedó
+    como función reutilizable en ese módulo.
+    """
+    return await get_mockup(
+        design_id=design_id, c=c, color=color, garment=garment,
+        position=position, size=size,
+        text_line1=text_line1, text_line2=text_line2,
+        text_line3=text_line3, text_position=text_position,
+    )
+
+
 @router.get("/catalog/{filename}")
 async def download_catalog(filename: str):
     from pathlib import Path
@@ -411,14 +441,14 @@ async def get_design_image(design_id: str, c: Container = Depends(get_container)
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e))
     if not design.image_url:
-        raise HTTPException(status_code=404, detail="Image not ready")
+        raise HTTPException(status_code=404, detail="Imagen no disponible aún (sigue procesándose)")
     # FIX v38-ALTO: sanitizar image_url para evitar path traversal desde la BD
     outputs_resolved = Path(settings.outputs_dir).resolve()
     path = (outputs_resolved / design.image_url).resolve()
     if not str(path).startswith(str(outputs_resolved)):
         raise HTTPException(status_code=400, detail="Ruta de imagen inválida")
     if not path.exists():
-        raise HTTPException(status_code=404, detail="Image file not found")
+        raise HTTPException(status_code=404, detail="No se encontró el archivo de imagen")
     return FileResponse(str(path), media_type="image/png")
 
 
@@ -432,14 +462,14 @@ async def get_design_image_back(design_id: str, c: Container = Depends(get_conta
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e))
     if not getattr(design, "image_url_back", None):
-        raise HTTPException(status_code=404, detail="Back image not ready")
+        raise HTTPException(status_code=404, detail="Imagen trasera no disponible aún")
     # FIX v38-ALTO: sanitizar image_url_back para evitar path traversal desde la BD
     outputs_resolved = Path(settings.outputs_dir).resolve()
     path = (outputs_resolved / design.image_url_back).resolve()
     if not str(path).startswith(str(outputs_resolved)):
         raise HTTPException(status_code=400, detail="Ruta de imagen inválida")
     if not path.exists():
-        raise HTTPException(status_code=404, detail="Back image file not found")
+        raise HTTPException(status_code=404, detail="No se encontró el archivo de la imagen trasera")
     return FileResponse(str(path), media_type="image/png")
 
 

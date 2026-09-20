@@ -291,6 +291,12 @@ def _job_to_dict(j: GpuJob) -> dict:
         "blueprint": j.blueprint,  # FIX BUG-NEW-1: incluir blueprint en serialización Redis
         "garment_color": j.garment_color,  # BUG-NUEVO-A FIX: faltaba — el worker siempre recibía None
         "trend_key": j.trend_key,              # FIX: tendencia de moda seleccionada
+        # FIX EJ-7: faltaban v58.1/v58.2 del GpuJob — el worker recibía
+        # force_regenerate=False y source_idea_index=None → el job VARIATIONS
+        # se descartaba silenciosamente tras enqueue ("idea_index inválido (None)").
+        "force_regenerate": j.force_regenerate,
+        "source_idea_index": j.source_idea_index,
+        "n_variations": j.n_variations,
     }
 
 
@@ -304,6 +310,9 @@ def _dict_to_job(d: dict) -> GpuJob:
         blueprint=d.get("blueprint"),
         garment_color=d.get("garment_color"),  # BUG-NUEVO-A FIX: deserializar garment_color (ahora también serializado en _job_to_dict)
         trend_key=d.get("trend_key"),               # FIX: deserializar tendencia
+        force_regenerate=d.get("force_regenerate", False),  # FIX EJ-7
+        source_idea_index=d.get("source_idea_index"),       # FIX EJ-7 (v58.2)
+        n_variations=d.get("n_variations", 3),             # FIX EJ-7 (v58.2)
     )
 
 
@@ -577,6 +586,13 @@ class RedisDesignRepository(DesignRepository):
 class RedisGpuJobRepository(GpuJobRepository):
     QUEUE_KEY  = "gpu:queue"
     JOB_PREFIX = "bookmerch:job:"
+    # FIX EJ-5 (task 3, stuck jobs): dequeue() marca "processing" con TTL.
+    # Antes quedaba SIN expirar — si el worker moría a mitad de job, el key
+    # "processing" quedaba huérfano para siempre y job_recovery (que sí lee
+    # esos keys) solo podía reencolarlo en el siguiente restart. El TTL es
+    # mayor que el peor caso de un job vivo (refine + deadline ComfyUI 20min):
+    # si un job lleva >1h como "processing", está muerto y el key expira solo.
+    _PROCESSING_TTL = 3600   # 1h — mayor que el deadline real de un job (~22 min)
 
     def __init__(self, redis_url: str):
         L = _get_logger()
@@ -609,7 +625,9 @@ class RedisGpuJobRepository(GpuJobRepository):
         job = _dict_to_job(json.loads(raw))
         # FIX v38-CRIT-2: marcar el job como "processing" en Redis para que
         # el orphan recovery al reinicio pueda detectarlo y reencolarlo.
-        await self.update_job_status(job_id, "processing")
+        # FIX EJ-5: con TTL (ver _PROCESSING_TTL) para que un job huérfano
+        # nunca quede forever sin expirar.
+        await self.update_job_status(job_id, "processing", ttl_seconds=self._PROCESSING_TTL)
         L.info(f"Job desencolado: id={job.id}  type={job.type.value}  design={job.design_id}")
         return job
 

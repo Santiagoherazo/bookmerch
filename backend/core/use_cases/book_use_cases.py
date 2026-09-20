@@ -43,14 +43,14 @@ class GetBookUseCase:
         """Sync — usado por el worker."""
         book = self._books.find_by_id(book_id)
         if not book:
-            raise ValueError(f"Book {book_id} not found")
+            raise ValueError(f"Libro no encontrado ({book_id})")
         return book
 
     async def execute_async(self, book_id: str) -> Book:
         """Async — usado por los endpoints FastAPI."""
         book = await self._books.find_by_id_async(book_id)
         if not book:
-            raise ValueError(f"Book {book_id} not found")
+            raise ValueError(f"Libro no encontrado ({book_id})")
         return book
 
 
@@ -68,7 +68,7 @@ class TriggerAnalysisUseCase:
         (job_repo es async-only desde v59.4). Ver execute_async."""
         book = self._books.find_by_id(book_id)
         if not book:
-            raise ValueError(f"Book {book_id} not found")
+            raise ValueError(f"Libro no encontrado ({book_id})")
         in_progress = (BookStatus.QUEUED, BookStatus.EXTRACTING,
                        BookStatus.ANALYZING, BookStatus.GENERATING_IDEAS)
         if book.status in in_progress:
@@ -93,7 +93,7 @@ class TriggerAnalysisUseCase:
         """
         book = await self._books.find_by_id_async(book_id)
         if not book:
-            raise ValueError(f"Book {book_id} not found")
+            raise ValueError(f"Libro no encontrado ({book_id})")
         in_progress = (BookStatus.QUEUED, BookStatus.EXTRACTING,
                        BookStatus.ANALYZING, BookStatus.GENERATING_IDEAS)
         if book.status in in_progress:

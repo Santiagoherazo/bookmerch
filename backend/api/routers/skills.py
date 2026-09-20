@@ -490,7 +490,7 @@ def genre_route(req: GenreRouteRequest):
             } if bp.data_block else None,
         }
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"GenreRouter error: {e}")
+        raise HTTPException(status_code=500, detail=f"Error del enrutador de género: {e}")
 
 
 @router.get("/genre/blocks")
@@ -516,27 +516,6 @@ def list_genre_blocks():
         ]
     }
 
-
-
-# ── Gemini Teacher stats endpoint (v58) ──────────────────────────────────────
-from fastapi import APIRouter as _AR
-_gemini_router = _AR()
-
-@_gemini_router.get("/gemini/teacher/stats")
-async def gemini_teacher_stats():
-    """
-    Retorna estadísticas del Gemini Teacher:
-    cuántos ejemplos hay guardados, por categoría.
-    """
-    try:
-        from infrastructure.gemini import get_teacher, is_enabled
-        teacher = get_teacher()
-        return {
-            "enabled": is_enabled(),
-            "stats":   teacher._db.stats(),
-        }
-    except Exception as e:
-        return {"enabled": False, "error": str(e)}
 
 
 # ══════════════════════════════════════════════════════════════════════════════
