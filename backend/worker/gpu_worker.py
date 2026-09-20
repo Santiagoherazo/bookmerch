@@ -174,8 +174,14 @@ def _prune_analyze_ideas(ideas: list, min_prompt_words: int = 60) -> list:
         aceptadas.append(idea)
 
     if not aceptadas:
-        L.warn("Prune-EJ7: ninguna idea pasó el filtro — devolviendo el lote original sin filtrar")
-        return ideas
+        # Ninguna idea pasó la barra (p. ej. modelo local degradado): no devolver
+        # el lote al completo con basura de 20 palabras; conservar hasta 4 con el
+        # prompt más largo como última red para que la UI no quede vacía.
+        mejores = sorted(ideas,
+                         key=lambda i: len((getattr(i, "prompt_en", "") or "").split()),
+                         reverse=True)[:4]
+        L.warn(f"Prune-EJ7: ninguna pasó la barra — conservando {len(mejores)} de prompt más largo")
+        return mejores
     if len(aceptadas) < 4:
         L.warn(f"Prune-EJ7: solo {len(aceptadas)} ideas válidas de {len(ideas)} — "
                f"devolviendo las válidas (sin relajar dedup)")
@@ -696,6 +702,14 @@ async def handle_analyze(job, c) -> None:
             # persistir — dedup de nombres y elemento_central solapado, barra de
             # prompt >= 60 palabras, y descarte con aviso en log. Cubre a los
             # libros ya cacheados y a los recién generados.
+            # FIX EJ-7.1: repasar metadatos ANTES de persistir (el llm_analyze
+            # pudo volver a escribir titulo/autor="Desconocido" tras el primer
+            # fallback de la línea 269).
+            try:
+                if analysis is not None:
+                    _metadata_fallback(analysis, getattr(book, "filename", ""))
+            except Exception as _mf:
+                L.warn(f"Metadata fallback post-llm falló (no crítico): {_mf}")
             ideas = _prune_analyze_ideas(ideas) if ideas else ideas
             c.book_repo.update_analysis(book_id, analysis, ideas)
             L.ok(f"Analisis guardado en DB — book_id={book_id}  ideas={len(ideas)}")
