@@ -1,11 +1,111 @@
 # CHANGELOG — BookMerch
 
-> Consolidado a partir del historial en `docs/historial/`. Formato
+> Consolidado a partir del historial en `docs/cambios/historial/`. Formato
 > [Keep a Changelog](https://keepachangelog.com/) simplificado.
 > Los documentos originales detallados permanecen archivados en
-> `docs/historial/`.
+> `docs/cambios/historial/`.
 
-## [v62] — Auditoría de producción (actual)
+## [v48.0.0] — Cerebro de ideas: creative brain + technical brain
+
+### Nuevo: Cerebro técnico (`infrastructure/technical_brain/`)
+- **`backend/infrastructure/technical_brain/__init__.py`** (nuevo): ingiere
+  documentación de producción (PDF/TXT/MD de estampado, color, prendas,
+  tipografía) y la convierte en reglas accionables.
+  - `TechnicalDocsDB` — persistencia en `uploads/technical_docs/index.json` +
+    fuentes en `uploads/technical_docs/<doc_id>/` (patrón StyleLearnerDB,
+    read-modify-write para los 2 workers); dedup por `content_hash`.
+  - `analyze_technical_doc` — Ollama `/api/chat` (temp 0.2, `num_ctx` 8192,
+    timeout 180s) → JSON estructurado (categorías + reglas + prohibiciones).
+  - Matching **determinista por tokens** (`match_docs_to_idea` /
+    `match_docs_to_analysis`) — sin LLM en runtime; la prenda pesa doble.
+  - `build_technical_section` → bloque "DIRECTIVA TÉCNICA — VIABILIDAD DE
+    PRODUCCIÓN" en 7.3: `render del bloque`.
+- **API** `backend/api/routers/technical_docs.py` (nuevo, registrado en
+  `main.py`): `POST /upload`, `GET /`, `GET /{id}`, `GET /{id}/source`,
+  `DELETE /{id}`, `POST /match`.
+- **Inyección en el pipeline** (ambos espejos de Ollama + `OrchestratorLlmAdapter`):
+  - `generate_ideas(... technical_section=None)` → `_technical_guide` después de
+    `{research_section}`.
+  - `refine_prompt(... technical_section=None)` → `technical_section_block`
+    después de `{blueprint_section}`.
+  - `gpu_worker.py`: `handle_analyze`, `handle_more_ideas` y `handle_generate`
+    resuelven la directiva con `get_technical_section_for_analysis/idea`
+    (nunca lanzan: excepción → sin directiva).
+- **Backup/restore** `knowledge_sync.py` v2.2: incluye `technical_docs/index.json`
+  + fuentes (`technical_docs/sources/<id>/`); estado expone `technical_docs`.
+- **Docs**: `docs/arquitectura/cerebro_ideas.md` (diseño del brain) enlazado en
+  `docs/index.md`.
+- **Frontend Vue**: sección "Cerebro técnico" en `SkillsView.vue` (subida,
+  estado, fuente, borrado) + endpoints en `services/api.js` + `loadTechDocs` en
+  el store. Verificado con `npm run build` (38 módulos).
+- Fallos tolerados: análisis LLM no-JSON → `status='failed'`; PDF escaneado →
+  `status='extraction_error'` + HTTP 400; worker siempre degrada a sin-directiva.
+
+## [Sesión 2026-09-19] — Frontend Vue + estabilidad + documentación
+
+### Frontend Vue (`frontend_vue/` — desplegado en `:3000`)
+- **Containerizado**: `Dockerfile` multi-stage (Node 20 → nginx) y `nginx.conf`
+  (SPA + `/api`/`/outputs` → gateway:9000). El servicio `frontend` del compose
+  ahora construye `./frontend_vue`; **el frontend Flutter fue retirado**
+  (`frontend_flutter/` eliminado).
+- **API real**: eliminadas rutas inexistentes (`/api/gallery`,
+  `/api/designs/catalog` como lista, `/api/skills/genre/jobs`); `matchStyles`
+  ahora es `POST /api/skills/styles/match`; las ideas se leen de
+  `GET /api/books/{id}/status`. Alias heredados apuntan a `/api/designs`.
+- **Store Pinia** reescrita con los métodos que pedían las vistas
+  (`openGallery`, `loadJobs`, `loadGenreBlocks`, `loadTrends`, `loadSkills`,
+  `loadPending`, `generateArt`) y normalización de las respuestas reales del
+  backend (books, designs, skills dict→array, trends score→%, bloques A–E).
+- **CSS**: se definieron `.elevated-button`, `.design-tile`,
+  `.group-card-space`, `.btn-sm` (antes faltaban y rompían el layout).
+- **Vistas** adaptadas a los datos reales: Home usa `ideas_count`/`status`;
+  Gallery pinta swatch de `paleta[0]`; Studio muestra `fuente_narrativa`/
+  `tipo` y la paleta real (no `pantone_name`, que no existe en ideas);
+  History colorea `done`/`awaiting_approval`.
+- **Verificado**: `npm run build` (38 módulos) + coincidencia de shapes
+  contra el gateway `:9000` en ejecución.
+
+### Backend
+- **`infrastructure/skills/__init__.py` — `_save_index` read-modify-write**:
+  con `--workers 2` cada worker tenía su copia de `_style_db` en memoria y al
+  guardar sobreescribía los estilos del otro. Ahora mergea desde disco antes
+  de escribir. (Requiere `docker compose restart backend` tras editar.)
+- **`worker/gpu_worker.py` — swatches**: `pantone_name`/`visual_weight`
+  reemplazados por `pantone_code`/`weight_pct` (los nombres reales de
+  `ColorSwatch`).
+- **Dedup de ideas** en `infrastructure/ollama/__init__.py` y
+  `orchestrator/infrastructure/ollama/__init__.py` (evita ideas duplicadas de
+  lote1/lote2).
+- **Redis sin persistencia** (`--save ""`): el flag `setup:ready` se pierde al
+  reiniciar el daemon; se república con
+  `docker compose up -d --force-recreate --no-deps model-downloader`.
+- **B2 — `_gemini_router` muerto eliminado** de `api/routers/skills.py`: la
+  `gemini_teacher_stats` duplicada (en un router nunca montado) se eliminó;
+  queda una sola ruta `/api/skills/gemini/teacher/stats`.
+- **B3 — un solo router en `/api/designs`**: `GET /api/designs/{design_id}/mockup`
+  se movió al router de `designs.py` (antes vivía en `mockup_router` aparte).
+  `api/routers/mockup.py` quedó como librería de helpers
+  (`get_mockup`, `compose_madways_mockup`, `TextConfig`) y ya no se monta en
+  `main.py` ni se exporta desde `api/routers/__init__.py`.
+- **Verificado**: restart limpio, 46 tests de `LayerCompositor` en verde,
+  E2E completo (idea "La llave no abra", hoodie/lineart) → `done` con los 6
+  artefactos vía URLs reales (`image`, `image_back`, `print_svg`, `palette`,
+  `composed`, `print_asset`) y `/mockup` 200 PNG.
+- **Regresión completa** registrada en
+  `docs/pruebas/2026-09-19-regresion-completa.md`: 27/27 GET 200,
+  catálogo PDF, validaciones 422, ciclo DELETE, SSE, GPU liberada.
+
+### Documentación
+- **Sitio VitePress** (`docs/`, v1.6.4): portada, guía (empezar/despliegue/
+  operación), arquitectura, referencia de API, frontend, inventario y
+  cambios (bugs B1–B9 + historial v36–v62). Los markdown planos
+  (`ARQUITECTURA.md`, `API.md`, `DEPLOYMENT.md`, `FRONTEND.md`, `ESTRUCTURA.md`,
+  `CREATIVIDAD.md`, `historial/*`) fueron migrados al sitio y eliminados.
+- Obsoletos eliminados: `backend/INFORME_TECNICO.txt` (contenido migrado a
+  `docs/cambios/conocidos.md`), `SESION_2026-09-18.md`,
+  `scripts/continuar_subida_estilos.sh`.
+
+## [v62] — Auditoría de producción
 
 ### Seguridad y despliegue
 - **MinIO → `quay.io`**: el registro oficial evita el rate-limit anónimo de

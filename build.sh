@@ -11,15 +11,15 @@ echo "🔧 Configurando Docker BuildKit..."
 export DOCKER_BUILDKIT=1
 export COMPOSE_DOCKER_CLI_BUILD=1
 
-# Aumentar timeout de BuildKit (default 2min — insuficiente para descargar Flutter SDK ~700 MB)
+# Aumentar timeout de BuildKit (default 2min — insuficiente para modelos grandes en npm ci de imágenes base)
 export BUILDKIT_STEP_LOG_MAX_SIZE=10000000
 
 echo "🧹 Limpiando cache de build anterior (evita estados corruptos)..."
 docker builder prune -f --filter "until=24h" 2>/dev/null || true
 
 echo "📦 Construyendo imágenes..."
-echo "   El frontend tarda ~5-10 min la primera vez (descarga Flutter SDK)"
-echo "   Las siguientes veces usa cache — ~30 segundos"
+echo "   El frontend Vue tarda <1 min la primera vez (npm ci)"
+echo "   Las siguientes veces usa cache — segundos"
 echo ""
 
 # --no-cache solo en frontend si hay problemas; normalmente usar cache

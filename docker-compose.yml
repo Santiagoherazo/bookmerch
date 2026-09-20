@@ -304,6 +304,9 @@ services:
       COMFYUI_URL:         http://comfyui:18188
       FLUX_MODEL:          ${FLUX_MODEL:-flux1-schnell-Q4_K_S.gguf}
       ORCHESTRATOR_URL:    http://orchestrator:8500
+      GEMINI_API_KEY:      ${GEMINI_API_KEY}  # EJ-3: self-teacher Gemini (NO commitear)
+      GEMINI_EVAL_MODEL:   ${GEMINI_EVAL_MODEL:-gemini-3.5-flash-lite}  # EJ-3: 2.0 retirado por Google
+      GEMINI_TEACH_MODEL:  ${GEMINI_TEACH_MODEL:-gemini-3.6-flash}      # EJ-3: 2.0 retirado por Google
       PRINT_SIZE:          ${PRINT_SIZE:-1024}
       FLUX_STEPS:          ${FLUX_STEPS:-4}
       REDIS_URL:           redis://redis:6379
@@ -388,6 +391,9 @@ services:
       MINIO_BUCKET:        ${MINIO_BUCKET:-bookmerch}
       POSTGRES_URL:          ${POSTGRES_URL:-postgresql://bookmerch:bookmerch@postgres:5432/bookmerch}
       ALLOWED_ORIGINS:     http://localhost:3000,http://localhost:9000,http://localhost:80,http://localhost
+      GEMINI_API_KEY:      ${GEMINI_API_KEY}  # EJ-3: self-teacher Gemini (NO commitear)
+      GEMINI_EVAL_MODEL:   ${GEMINI_EVAL_MODEL:-gemini-3.5-flash-lite}  # EJ-3: 2.0 retirado por Google
+      GEMINI_TEACH_MODEL:  ${GEMINI_TEACH_MODEL:-gemini-3.6-flash}      # EJ-3: 2.0 retirado por Google
       GARMENT_TEMPLATES_DIR: /app/assets/garments  # v48 MADWAYS
       OUTPUTS_DIR:           /app/outputs  # BUG-NUEVO-E FIX: sincronizar con gpu-worker (settings.outputs_dir)
       BM_BACKUP_DIR:         /app/uploads/knowledge_backups
@@ -435,6 +441,9 @@ services:
       GATEWAY_TIMEOUT_CATALOG:   ${GATEWAY_TIMEOUT_CATALOG:-60}
       GATEWAY_MAX_RETRIES:       "2"
       RATE_LIMIT_RPM:            "60"
+      # EJ-7 seguridad: clave API que el gateway exige en requests mutantes.
+      # Mismo valor que VITE_API_KEY del frontend (se inyecta en build time).
+      GATEWAY_API_KEY:           ${GATEWAY_API_KEY}
       # FIX v38-ALTO-3: sincronizar ALLOWED_ORIGINS con el backend.
       # El gateway es el proxy que el browser ve, sus cabeceras CORS son las
       # que aplican. Antes solo tenía localhost:3000 mientras el backend
@@ -459,11 +468,13 @@ services:
   # ── 8. Frontend ───────────────────────────────────────────────────────────
   frontend:
     build:
-      context: ./frontend_flutter
+      context: ./frontend_vue
       dockerfile: Dockerfile
-      # network: host permite que el build acceda a internet directamente
-      # bajo WSL2 evita el doble NAT que causa timeouts al descargar el SDK de Flutter
-      network: host
+      args:
+        # EJ-7 seguridad: el bundle se construye DENTRO del contenedor (sin host
+        # env), así que VITE_API_KEY viaja como build-arg. Mismo valor que
+        # GATEWAY_API_KEY — el frontend lo adjunta como X-Api-Key en toda llamada.
+        VITE_API_KEY: ${VITE_API_KEY}
     container_name: bookmerch-frontend
     restart: unless-stopped
     ports:

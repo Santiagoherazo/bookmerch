@@ -18,3 +18,10 @@ __pycache__/
 # ── Sistema ────────────────────────────────────────────────────────────────
 .DS_Store
 Thumbs.db
+
+# ── Node ───────────────────────────────────────────────────────────────────
+node_modules/
+frontend_vue/dist/
+docs/.vitepress/dist/
+docs/.vitepress/cache/
+build.log
