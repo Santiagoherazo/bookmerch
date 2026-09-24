@@ -17,7 +17,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
 
-from api.routers import books_router, designs_router, jobs_router
+from api.routers import books_router, designs_router, jobs_router, v2_router
 from api.routers.logs import router as logs_router
 from api.routers.skills import router as skills_router
 from api.routers.gpu_monitor import router as gpu_monitor_router
@@ -127,6 +127,7 @@ app.include_router(gpu_monitor_router)
 app.include_router(garments_router)
 app.include_router(knowledge_router)
 app.include_router(technical_docs_router)
+app.include_router(v2_router)  # FASE 1: criterio offline /api/v2 (gate V2_IDEA_SCORE)
 
 # ── Static files ──────────────────────────────────────────────────────────
 # FIX BUG-13: StaticFiles se monta en el evento startup (después de que el

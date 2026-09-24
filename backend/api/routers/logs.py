@@ -21,7 +21,13 @@ import os, asyncio, time
 # FIX-AUDITORÍA: logs del sistema pueden incluir tracebacks con paths,
 # datos internos e incluso fragmentos de contenido de libros/diseños de
 # cualquier usuario — antes este router no tenía ninguna autenticación.
-router = APIRouter(prefix="/api/logs", tags=["logs"])
+# B1: el gateway deja públicos los GET (solo exige X-Api-Key a mutantes), así
+# que la dependency admin va aquí, a nivel de router, en el backend.
+from api.dependencies import admin_required
+router = APIRouter(
+    prefix="/api/logs", tags=["logs"],
+    dependencies=[Depends(admin_required)],
+)
 
 LOG_DIR = Path(os.getenv("LOG_DIR", "/logs"))
 

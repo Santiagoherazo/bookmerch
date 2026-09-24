@@ -42,6 +42,14 @@ logger = logging.getLogger("gemini_teacher")
 # ── Configuración ─────────────────────────────────────────────────────────────
 
 GEMINI_API_KEY      = os.getenv("GEMINI_API_KEY", "")
+# Kill-switch temporal (endpoint caído / DNS sin resolver): GEMINI_TEACHER=off
+# apaga el teacher aunque GEMINI_API_KEY esté presente.
+_GEMINI_TEACHER_SEVERED = os.getenv("GEMINI_TEACHER", "").strip().lower() in ("0", "off", "false", "no", "none")
+# F4 brain/diseño: pedagogía angular + loser→winner + ruteo 429→local. OFF por
+# defecto (el teacher sigue fail-open sin ella); se activa solo con reporte A/B.
+_V2_TEACHER_ANGULAR = os.getenv("V2_TEACHER_ANGULAR", "off").strip().lower() in ("1", "on", "true", "yes")
+# F4 brain/diseño: única-fuente del corpus (structural — volumen compartido).
+_V2_UNICA_FUENTE   = os.getenv("V2_UNICA_FUENTE", "on").strip().lower() in ("1", "on", "true", "yes")
 GEMINI_BASE_URL     = "https://generativelanguage.googleapis.com/v1beta/models"
 GEMINI_EVAL_MODEL   = os.getenv("GEMINI_EVAL_MODEL",   "gemini-2.0-flash-lite")  # barato, para scoring
 GEMINI_TEACH_MODEL  = os.getenv("GEMINI_TEACH_MODEL",  "gemini-2.0-flash")       # más capaz, para ejemplos
@@ -52,6 +60,103 @@ MAX_EXAMPLES_PER_TYPE = int(os.getenv("GEMINI_MAX_EXAMPLES", "8"))       # ejemp
 TEACH_COOLDOWN_SECS   = int(os.getenv("GEMINI_TEACH_COOLDOWN", "300"))   # no enseñar más de 1x cada 5min
 
 _last_teach_time: dict[str, float] = {}  # rate limit por categoría
+
+# F4: %fail-open silencioso = 0 — todo fallo del teacher se loguea a ERROR y
+# queda contado/medible vía /api/skills/gemini/teacher/stats (f4.teach_fail_open).
+_FAIL_OPEN_COUNTERS: dict[str, int] = {}
+_FAIL_OPEN_LAST: dict[str, str] = {}
+
+
+def _fail_open(kind: str, detail: str) -> None:
+    """Registra un fail-open del teacher: ERROR + contador + último detalle."""
+    _FAIL_OPEN_COUNTERS[kind] = _FAIL_OPEN_COUNTERS.get(kind, 0) + 1
+    _FAIL_OPEN_LAST[kind] = str(detail)
+    logger.error(f"TEACH FAIL-OPEN [{kind}]: {detail}")
+
+
+def fail_open_stats() -> dict:
+    return {
+        "total": sum(_FAIL_OPEN_COUNTERS.values()),
+        "counts": dict(_FAIL_OPEN_COUNTERS),
+        "last": dict(_FAIL_OPEN_LAST),
+    }
+
+
+def commit_winner_example(design) -> Optional[str]:
+    """F4 E6: captura un ejemplo WINNER desde una aprobación humana.
+
+    Solo escribe con V2_TEACHER_ANGULAR=on (la docencia de F4 no se activa en
+    prod sin el reporte A/B). Con el flag OFF devuelve None sin tocar el corpus.
+    """
+    if not _V2_TEACHER_ANGULAR:
+        logger.debug("commit_winner_example: V2_TEACHER_ANGULAR=off — ejemplo winner NO se escribe")
+        return None
+    idea = getattr(design, "idea", None)
+    if design is None or idea is None:
+        return None
+    ideal = json.dumps(
+        {
+            "nombre":          getattr(idea, "nombre", ""),
+            "angulo":          getattr(idea, "angulo", "") or "",
+            "angulo_detail":   getattr(idea, "angulo_detail", "") or "",
+            "elemento_central": getattr(idea, "elemento_central", "") or "",
+            "tipo":            getattr(idea, "tipo", "") or "",
+            "prompt_en":       getattr(idea, "prompt_en", "") or "",
+        },
+        ensure_ascii=False,
+    )
+    ex = GeminiExample(
+        id             = hashlib.md5(f"winner:{design.id}".encode()).hexdigest()[:12],
+        category       = "generate_ideas",
+        input_context  = f"aprobación humana book={str(design.book_id)[:8]} idea={design.idea_index}",
+        ollama_output  = "",
+        ideal_output   = ideal[:2000],
+        score_before   = 0.0,
+        score_after    = 10.0,
+        genero         = getattr(idea, "genero", "") or "",
+        tipo           = "winner_human",
+        tags           = ["winner"],
+        origin         = "human_winner",
+    )
+    try:
+        from core.use_cases.proposer_v2 import canonical_angulo
+        ex.winner_angulo = canonical_angulo((getattr(idea, "angulo", "") or ""))
+    except Exception:
+        ex.winner_angulo = (getattr(idea, "angulo", "") or "")
+    get_teacher()._db.add(ex)
+    logger.info(f"commit_winner_example: ejemplo winner guardado — design={design.id}")
+    return ex.id
+
+
+def commit_loser_example(design, reason: str = "rechazado por el humano") -> Optional[str]:
+    """F4 E6: anti-ejemplo de una idea que el humano descartó (delete).
+
+    Se guarda aislado (categoría *_anti) para no contaminar el pool de
+    few-shots ganadores; sirve de trazabilidad para el A/B de F5.
+    """
+    if not _V2_TEACHER_ANGULAR:
+        logger.debug("commit_loser_example: V2_TEACHER_ANGULAR=off — anti-ejemplo NO se escribe")
+        return None
+    idea = getattr(design, "idea", None)
+    if design is None or idea is None:
+        return None
+    ex = GeminiExample(
+        id             = hashlib.md5(f"loser:{design.id}".encode()).hexdigest()[:12],
+        category       = "generate_ideas_anti",
+        input_context  = f"rechazo humano book={str(design.book_id)[:8]} idea={design.idea_index}",
+        ollama_output  = (getattr(idea, "prompt_en", "") or "")[:500],
+        ideal_output   = "",
+        score_before   = 0.0,
+        score_after    = 0.0,
+        genero         = getattr(idea, "genero", "") or "",
+        tipo           = "loser_human",
+        tags           = ["loser"],
+        loser_failure  = reason[:200],
+        origin         = "human_loser",
+    )
+    get_teacher()._db.add(ex)
+    logger.info(f"commit_loser_example: anti-ejemplo guardado — design={design.id} ({reason[:60]})")
+    return ex.id
 
 # v58.4: mapa de normalización de géneros a "macro-categorías" amplias.
 # El objetivo NO es agrupar libros distintos entre sí (cada libro sigue
@@ -206,7 +311,10 @@ def detect_content_intensity(genero: str, mood: str, temas: list[str] = None,
 
 
 def is_enabled() -> bool:
-    return bool(GEMINI_API_KEY)
+    # Kill-switch: GEMINI_TEACHER=off deshabilita el teacher aunque exista
+    # API key. El endpoint puede estar caído (DNS sin resolver → la llamada
+    # cuelga la cola del worker durante minutos). Fail-open/off temporal.
+    return bool(GEMINI_API_KEY) and not _GEMINI_TEACHER_SEVERED
 
 
 # v58.5: safety settings configurables. MADWAYS procesa libros de cualquier
@@ -457,41 +565,55 @@ async def _gemini_teach_json(
     Si aun así falla → None (fail-open: el caller loguea warning y sigue como
     antes, sin romper el pipeline ni el contrato JSON).
     """
-    for attempt in range(1, attempts + 1):
-        result = await _gemini_chat(prompt, model=model, timeout_extra=timeout_extra)
-        if result.blocked:
-            logger.warning(
-                f"_gemini_teach_json: bloqueado por safety en intento {attempt} — saltando (fail-open)"
-            )
-            return None
-        if not result.ok:
-            logger.warning(f"_gemini_teach_json: error Gemini en intento {attempt}: {result.error}")
+    async def _run_attempts():
+        for attempt in range(1, attempts + 1):
+            result = await _gemini_chat(prompt, model=model, timeout_extra=timeout_extra)
+            if result.blocked:
+                logger.warning(
+                    f"_gemini_teach_json: bloqueado por safety en intento {attempt} — saltando (fail-open)"
+                )
+                return None
+            if not result.ok:
+                logger.warning(f"_gemini_teach_json: error Gemini en intento {attempt}: {result.error}")
+                if attempt < attempts:
+                    await asyncio.sleep(1.5 * attempt)
+                continue
+
+            parsed = _extract_json(result.text)
+            if parsed is None:
+                logger.warning(
+                    f"_gemini_teach_json: JSON no parsea (intento {attempt}) — "
+                    f"respuesta={result.text[:120]!r}..."
+                )
+            elif validator is not None:
+                ok, reason = validator(parsed)
+                if not ok:
+                    logger.warning(
+                        f"_gemini_teach_json: JSON inválido por validator (intento {attempt}): "
+                        f"{reason} — respuesta={result.text[:120]!r}..."
+                    )
+                    parsed = None
+
+            if parsed is not None:
+                return parsed
             if attempt < attempts:
                 await asyncio.sleep(1.5 * attempt)
-            continue
-
-        parsed = _extract_json(result.text)
-        if parsed is None:
-            logger.warning(
-                f"_gemini_teach_json: JSON no parsea (intento {attempt}) — "
-                f"respuesta={result.text[:120]!r}..."
-            )
-        elif validator is not None:
-            ok, reason = validator(parsed)
-            if not ok:
-                logger.warning(
-                    f"_gemini_teach_json: JSON inválido por validator (intento {attempt}): "
-                    f"{reason} — respuesta={result.text[:120]!r}..."
-                )
-                parsed = None
-
-        if parsed is not None:
-            return parsed
-        if attempt < attempts:
-            await asyncio.sleep(1.5 * attempt)
 
     logger.warning(f"_gemini_teach_json: agotados {attempts} intentos — fallando abierto (sin ejemplo)")
+    _fail_open("teach_json", f"agotados {attempts} intentos sin JSON válido")
     return None
+
+    # Presupuesto duro por si la red cuelga (p.ej. DNS sin timeout): nunca
+    # bloquear la cola del worker más allá de esto — siempre fail-open.
+    budget = attempts * (GEMINI_TIMEOUT_SECS + timeout_extra + 12)
+    try:
+        return await asyncio.wait_for(_run_attempts(), timeout=budget)
+    except asyncio.TimeoutError:
+        logger.warning(
+            f"_gemini_teach_json: presupuesto de {budget:.0f}s agotado (red colgada) — fail-open"
+        )
+        _fail_open("teach_json_timeout", f"presupuesto de {budget:.0f}s agotado (red colgada)")
+        return None
 
 # ── Estructuras de datos ──────────────────────────────────────────────────────
 
@@ -509,6 +631,10 @@ class GeminiExample:
     tipo:          str = ""
     tags:          list[str] = field(default_factory=list)
     created_at:    float = field(default_factory=time.time)
+    # F4 brain/diseño: pedagogía angular + trazabilidad de origen.
+    winner_angulo: str = ""       # ángulo canónico del ejemplo ganador (ANGULOS_BRAIN_V2)
+    loser_failure: str = ""       # por qué falló lo que este ejemplo reemplaza (anti-ejemplo)
+    origin:        str = "gemini" # gemini | self_teacher | human_winner | human_loser
 
     def to_few_shot_block(self) -> str:
         """Formatea el ejemplo para inyectarlo como few-shot en el prompt."""
@@ -522,6 +648,45 @@ class GeminiExample:
 
 
 # ── Base de ejemplos persistente ──────────────────────────────────────────────
+
+def _entry_to_few_shot_ref(entry: dict) -> Optional[dict]:
+    """Extrae {nombre, elemento, prompt} de una entrada del corpus (FASE 1).
+
+    La entrada guardada tiene `ideal_output` como STRING JSON (a veces un dict,
+    a veces una lista de ideas) y `ollama_output` como fallback de nombre.
+    Solo lectura: no modifica la entrada.
+    """
+    ideal = entry.get("ideal_output", "")
+    if isinstance(ideal, str):
+        try:
+            ideal = json.loads(ideal)
+        except Exception:
+            ideal = None
+    if isinstance(ideal, list) and ideal:
+        ideal = ideal[0]
+    if not isinstance(ideal, dict):
+        ideal = {}
+
+    nombre = (ideal.get("nombre") or "").strip()
+    elemento = (ideal.get("elemento_central") or "").strip()
+    prompt = (ideal.get("prompt_en") or "").strip()
+
+    if not nombre:
+        raw = entry.get("ollama_output", "")
+        if isinstance(raw, str) and raw.strip().startswith("["):
+            try:
+                raw_list = json.loads(raw)
+                if isinstance(raw_list, list) and raw_list and isinstance(raw_list[0], dict):
+                    nombre = (raw_list[0].get("nombre") or "").strip()
+            except Exception:
+                raw = ""
+        elif not raw.strip().startswith("ebook") and not isinstance(raw, list):
+            nombre = (raw or "").strip()
+
+    if not (nombre or elemento or prompt):
+        return None
+    return {"nombre": nombre, "elemento": elemento, "prompt": prompt}
+
 
 class GeminiExamplesDB:
     """
@@ -633,6 +798,35 @@ class GeminiExamplesDB:
             "by_category": {k: len(v) for k, v in self._examples.items()},
         }
 
+    def generate_idea_corpus(self, genero: str = "") -> list[dict]:
+        """Referencias de parroting (FASE 1) — SOLO lectura del MISMO corpus.
+
+        Devuelve list[{nombre, elemento, prompt}] de las entradas de ejemplos
+        `generate_ideas:*` del runtime (gemini_examples.json). Prefiere la
+        categoría con el género exacto normalizado (ej. `generate_ideas:novela`
+        si el libro es novela); si esa categoría no tiene ejemplos, usa todo el
+        corpus `generate_ideas`. No duplica fuentes: es la misma DB que consume
+        `teacher.get_few_shots(...)` en runtime.
+        """
+        refs: list[dict] = []
+
+        def _collect(entries) -> list[dict]:
+            out = []
+            for entry in entries:
+                ref = _entry_to_few_shot_ref(entry)
+                if ref:
+                    out.append(ref)
+            return out
+
+        genero_norm = _normalize_genero(genero)
+        if genero_norm:
+            refs = _collect(self._examples.get(f"generate_ideas:{genero_norm}", []))
+        if not refs:
+            for key, entries in self._examples.items():
+                if key.startswith("generate_ideas:"):
+                    refs += _collect(entries)
+        return refs
+
 
 # ── Cliente Gemini ────────────────────────────────────────────────────────────
 # (la implementación real de _gemini_chat vive arriba, con manejo de safety filters)
@@ -680,11 +874,16 @@ class GeminiTeacher:
         genero: str,
         mood: str,
         titulo: str,
+        local_chat_fn=None,
     ) -> None:
         """
         Evalúa las ideas generadas por Ollama.
         Si el score es bajo, Gemini genera la versión ideal y la guarda.
         Se llama como background task — no bloquea el pipeline.
+
+        F4 (V2_TEACHER_ANGULAR): la versión ideal debe declarar su `angulo`
+        canónico (rúbrica SOLO-ESTE-LIBRO) y, si Gemini falla (429/timeout),
+        se rutea a `local_chat_fn` (self-teacher local) con origen marcado.
         """
         if not is_enabled():
             return
@@ -783,15 +982,89 @@ Responde SOLO con array JSON de 3 objetos:
   "negative_prompt": "background scene, man in suit silhouette, sunburst rays, propaganda poster, obey style, stock vector, generic symbol floating, corporate graphic, watermark, gradient background"
 }}]"""
 
+        # F4 (V2_TEACHER_ANGULAR): la versión ideal DEBE declarar su ángulo
+        # canónico y pasar el test "SOLO ESTE LIBRO" — saver qué giro creativo
+        # usa para poder evaluarlo después y perseguir winners.
+        _angulo_rubric = ""
+        if _V2_TEACHER_ANGULAR:
+            try:
+                from core.use_cases.proposer_v2 import ANGULOS_BRAIN_V2 as _A_LIST
+                _angulos_str = "\n".join(f"  - {_a}" for _a in _A_LIST)
+            except Exception:
+                _angulos_str = (
+                    "  - OBJETO_COTIDIANO→EMBLEMA\n  - ANACRONISMO\n"
+                    "  - METAFORA_MATERIAL\n  - CONTRASTE_ESCALA\n"
+                    "  - SUBVERSION_CLICHE\n  - FIGURA_OCULTA\n"
+                    "  - BIFURCACION_TEMPORAL\n  - MICRO_EXTRAÑO"
+                )
+            _angulo_rubric = f"""
+
+RÚBRICA DE ÁNGULO (obligatoria, F4):
+- Cada idea declara su ángulo creativo en el campo "angulo": UNA de:
+{_angulos_str}
+- Y "tension": 1 línea del choque de sentidos que provoca el gráfico.
+- TEST 'SOLO ESTE LIBRO' en cada idea: si el concepto sobrevive a cambiar de
+  género/libro, descártala — el pun-go nace de elementos que SOLO coexisten
+  en este libro (personaje×objeto, escenario×frase, objeto×momento)."""
+            teach_prompt = teach_prompt[:-3] + f""",
+  "angulo": "etiqueta canónica de la rúbrica",
+  "tension": "choque de sentidos en 1 línea"
+}}{_angulo_rubric}"""
+
+        _teacher_origin = "gemini"
         ideal_parsed = await _gemini_teach_json(
             teach_prompt,
             model=GEMINI_TEACH_MODEL,
             validator=lambda d: (isinstance(d, list) and len(d) > 0, "respuesta no es lista"),
         )
+
+        # F4: si Gemini cae (429/timeout/fail-open) y hay chat local disponible,
+        # se rutea al self-teacher local (misma rúbrica) — nunca silencioso, y
+        # el origen queda marcado para auditar la calibración.
+        if ideal_parsed is None and local_chat_fn is not None and _V2_TEACHER_ANGULAR:
+            try:
+                local_raw = await asyncio.wait_for(
+                    local_chat_fn(teach_prompt, max_tokens=2600, num_ctx=4096),
+                    timeout=150.0,
+                )
+                local_parsed = _extract_json(local_raw) if isinstance(local_raw, str) else None
+                if isinstance(local_parsed, list) and local_parsed:
+                    ideal_parsed = local_parsed
+                    _teacher_origin = "self_teacher"
+                    logger.warning(
+                        "GeminiTeacher: ruteo 429/fail → self-teacher local (ideas) devolvió JSON válido"
+                    )
+                else:
+                    _fail_open("ideas_local_fallback", "fallback local no devolvió JSON válido")
+            except asyncio.TimeoutError:
+                _fail_open("ideas_local_fallback_timeout", "fallback local agotó su presupuesto (150s)")
+            except Exception as e:
+                _fail_open("ideas_local_fallback", f"error en fallback local: {e}")
+
         if ideal_parsed is None:
+            _fail_open(
+                "ideas_teach",
+                f"no se obtuvo versión ideal (gemini+local) — libros='{titulo[:40]}'",
+            )
             logger.warning("GeminiTeacher: no se obtuvo versión ideal válida tras reintentos — saltando (fail-open)")
             return
         ideal_raw_clean = json.dumps(ideal_parsed, ensure_ascii=False)
+
+        # F4: extraer el ángulo canónico de la versión ideal para el ejemplo.
+        winner_angulo = ""
+        if _V2_TEACHER_ANGULAR:
+            try:
+                from core.use_cases.proposer_v2 import canonical_angulo
+                _angulos_vistos = [
+                    canonical_angulo((i.get("angulo") or "")).strip()
+                    for i in ideal_parsed
+                    if isinstance(i, dict)
+                ]
+                winner_angulo = next((a for a in _angulos_vistos if a), "")
+            except Exception:
+                winner_angulo = ""
+            if not winner_angulo:
+                _fail_open("ideas_angulo_vacio", "la versión ideal no declaró un ángulo canónico")
 
         # Validación rápida del ejemplo generado
         val_prompt = f"""Evalúa estas 3 ideas de merch literario MADWAYS del 1 al 10.
@@ -819,12 +1092,15 @@ Responde SOLO con JSON: {{"score": 8.5}}"""
             genero         = genero,
             tipo           = "ideas_completo",
             tags           = [genero, mood],
+            winner_angulo  = winner_angulo,
+            origin         = _teacher_origin,
         )
         self._db.add(example)
         logger.info(
             f"GeminiTeacher: ejemplo guardado — "
             f"score Ollama={score:.1f} → score Gemini={score_after:.1f} "
-            f"(mejora={score_after-score:+.1f})"
+            f"(mejora={score_after-score:+.1f}) origen={_teacher_origin} "
+            f"angulo={winner_angulo or '(sin flag F4)'}"
         )
 
     async def evaluate_and_teach_refine(
@@ -1801,6 +2077,10 @@ async def run_finetune(
                 f"{OLLAMA_URL}/api/create",
                 json={
                     "name":      FINETUNE_MODEL_NAME,
+                    # F5: Ollama 0.34 rechaza el modelfile con solo `FROM ...`
+                    # (error "neither 'from' or 'files' was specified") — exige
+                    # el campo `from` explícito junto al modelfile.
+                    "from":      OLLAMA_MODEL,
                     "modelfile": modelfile_content,
                     "stream":    False,
                 },

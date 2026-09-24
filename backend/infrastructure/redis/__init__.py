@@ -20,7 +20,7 @@ from core.domain.entities import (
 )
 from core.ports import (
     BookRepository, DesignRepository, GpuJobRepository,
-    GpuStatePort, SetupStatePort, LlmConfigPort,
+    GpuStatePort, SetupStatePort, LlmConfigPort, PipelineLockPort,
 )
 
 
@@ -152,6 +152,8 @@ def _book_to_dict(book: Book) -> dict:
         "status": book.status.value, "progress": book.progress,
         "error": book.error,
         "client_brief": book.client_brief,
+        "content_hash": book.content_hash,
+        "created_at":   book.created_at,
         "analysis": _analysis_to_dict(book.analysis) if book.analysis else None,
         "ideas": [_idea_to_dict(i) for i in book.ideas],
     }
@@ -164,6 +166,8 @@ def _dict_to_book(d: dict) -> Book:
         progress=d.get("progress", 0),
         error=d.get("error"),
         client_brief=d.get("client_brief"),
+        content_hash=d.get("content_hash"),
+        created_at=d.get("created_at"),
         analysis=_dict_to_analysis(d["analysis"]) if d.get("analysis") else None,
         ideas=[_dict_to_idea(i) for i in d.get("ideas", [])],
     )
@@ -210,6 +214,9 @@ def _idea_to_dict(i: DesignIdea) -> dict:
         "prompt_en": i.prompt_en, "negative_prompt": i.negative_prompt,
         "fuente_narrativa": getattr(i, "fuente_narrativa", ""),
         "composicion":      getattr(i, "composicion",      ""),
+        # FASE 0: salida ampliada opcional (angulo/tension) — default vacío.
+        "angulo":           getattr(i, "angulo", ""),
+        "tension":          getattr(i, "tension", ""),
     }
 
 
@@ -223,6 +230,9 @@ def _dict_to_idea(d: dict) -> DesignIdea:
         negative_prompt=d.get("negative_prompt", ""),
         fuente_narrativa=d.get("fuente_narrativa", ""),
         composicion=d.get("composicion", ""),
+        # FASE 0: campos opcionales — no rompen ideas cached/desplegadas.
+        angulo=d.get("angulo", ""),
+        tension=d.get("tension", ""),
     )
 
 
@@ -297,6 +307,7 @@ def _job_to_dict(j: GpuJob) -> dict:
         "force_regenerate": j.force_regenerate,
         "source_idea_index": j.source_idea_index,
         "n_variations": j.n_variations,
+        "brief": j.brief,
     }
 
 
@@ -313,6 +324,7 @@ def _dict_to_job(d: dict) -> GpuJob:
         force_regenerate=d.get("force_regenerate", False),  # FIX EJ-7
         source_idea_index=d.get("source_idea_index"),       # FIX EJ-7 (v58.2)
         n_variations=d.get("n_variations", 3),             # FIX EJ-7 (v58.2)
+        brief=d.get("brief"),
     )
 
 
@@ -766,7 +778,8 @@ class RedisSetupStatePort(SetupStatePort):
 
 
 class RedisLlmConfigPort(LlmConfigPort):
-    _MODE_KEY = "llm:mode"
+    _MODE_KEY  = "llm:mode"
+    _MODEL_KEY = "llm:model"
 
     def __init__(self, redis_url: str, default_config: OllamaConfig,
                  remote_url: str = "", remote_token: str = ""):
@@ -789,15 +802,99 @@ class RedisLlmConfigPort(LlmConfigPort):
         await self._r.set(self._MODE_KEY, mode.value)
         L.info(f"LLM modo cambiado → {mode.value}")
 
+    async def set_model(self, model: str) -> None:
+        """Persiste el modelo activo en Redis — sobrevive reinicios del backend.
+        F5: reemplaza la mutación de os.environ (que nunca era leída por el
+        runtime, porque OllamaConfig se construye desde settings cacheados)."""
+        L = _get_logger()
+        await self._r.set(self._MODEL_KEY, model)
+        L.info(f"LLM modelo activado en runtime → {model}")
+
+    async def clear_model(self) -> None:
+        """Revertir al modelo default del .env (elimina el override)."""
+        L = _get_logger()
+        await self._r.delete(self._MODEL_KEY)
+        L.info(f"LLM modelo revertido a default → {self._default.model}")
+
     async def get_config(self) -> OllamaConfig:
-        mode = await self.get_mode()
+        mode  = await self.get_mode()
+        raw   = await self._r.get(self._MODEL_KEY)
+        # F5: si hay modelo activado en runtime, se usa para el paso de ideas
+        # (proposer_model) y el chat general (model). Sin override → defaults.
+        model     = raw or self._default.model
+        proposer  = raw or self._default.proposer_model
         if mode == LlmMode.REMOTE and self._remote_url:
             return OllamaConfig(
                 url=self._remote_url, token=self._remote_token,
-                model=self._default.model, mode=mode,
+                model=model, mode=mode, proposer_model=proposer,
             )
         return OllamaConfig(
             url=self._default.url, token=self._default.token,
-            model=self._default.model, mode=mode,
+            model=model, mode=mode, proposer_model=proposer,
         )
+
+
+class RedisPipelineLock(PipelineLockPort):
+    """v73.3 — Lock global de pipeline sobre una clave Redis única.
+
+    Semántica:
+      - acquire(): SET NX EX (atómico) — solo un job gana la carrera.
+      - release(): Lua compare-and-del — NO libera si el poseedor cambió
+        (nunca pisa un lock ajeno).
+      - refresh(): Lua compare-and-expire — el worker extiende el TTL mientras
+        procesa el job, sin riesgo de extender un lock de otro job.
+      - force_set(): recovery/rebind de jobs reencolados con job_id nuevo.
+      - force_clear(): arranque, si el lock quedó huérfano sin job que lo avale.
+    """
+
+    _KEY = "bookmerch:pipeline:busy"
+
+    # Lua: liberar solo si el valor actual == owner.
+    _RELEASE_LUA = (
+        "if redis.call('get', KEYS[1]) == ARGV[1] "
+        "then return redis.call('del', KEYS[1]) else return 0 end"
+    )
+    # Lua: extender TTL solo si el valor actual == owner.
+    _REFRESH_LUA = (
+        "if redis.call('get', KEYS[1]) == ARGV[1] "
+        "then return redis.call('expire', KEYS[1], ARGV[2]) else return 0 end"
+    )
+
+    def __init__(self, redis_url: str):
+        L = _get_logger()
+        self._r = _make_async_redis(redis_url)  # async — no bloquea el event loop
+        L.ok("RedisPipelineLock listo (async) — lock global de pipeline")
+
+    async def acquire(self, owner: str, ttl: int = 5400) -> bool:
+        ok = bool(await self._r.set(self._KEY, owner, nx=True, ex=ttl))
+        if ok:
+            _get_logger().ok(f"Pipeline lock ADQUIRIDO por job={owner} (ttl={ttl}s)")
+        else:
+            _get_logger().warn(
+                f"Pipeline lock OCUPADO — actual={await self.owner()} — job {owner} rechazado"
+            )
+        return ok
+
+    async def is_busy(self) -> bool:
+        return bool(await self._r.exists(self._KEY))
+
+    async def owner(self) -> Optional[str]:
+        return await self._r.get(self._KEY)
+
+    async def release(self, owner: str) -> bool:
+        released = bool(await self._r.eval(self._RELEASE_LUA, 1, self._KEY, owner))
+        if released:
+            _get_logger().ok(f"Pipeline lock LIBERADO (job={owner})")
+        return released
+
+    async def refresh(self, owner: str, ttl: int = 5400) -> bool:
+        return bool(await self._r.eval(self._REFRESH_LUA, 1, self._KEY, owner, ttl))
+
+    async def force_set(self, owner: str, ttl: int = 5400) -> None:
+        await self._r.set(self._KEY, owner, ex=ttl)
+        _get_logger().warn(f"Pipeline lock REBINDEADO → job={owner} (ttl={ttl}s)")
+
+    async def force_clear(self) -> None:
+        _get_logger().warn("Pipeline lock LIMPIADO (force_clear)")
+        await self._r.delete(self._KEY)
 

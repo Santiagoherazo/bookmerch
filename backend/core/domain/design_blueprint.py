@@ -238,6 +238,22 @@ PRINT_ZONES: dict[str, PrintZone] = {
             "los elementos narrativos más importantes deben estar entre el cuello y el ombligo."
         ),
     ),
+    # FASE 3: banda baja sobre el dobladillo del frente. Landmark desde la base
+    # del cuello hacia abajo (NUNCA desde el dobladillo — varía con la talla).
+    "hem_bottom": PrintZone(
+        zone_id="hem_bottom",
+        label="Bajo (hem, frente)",
+        width_cm=32.0, height_cm=10.0,
+        ref_from_neck_cm=42.0,
+        visual_weight=0.4,
+        recommended_for="Frase de borde, código de edición, línea de colección",
+        composition_notes=(
+            "Banda horizontal próxima al dobladillo inferior del frente. "
+            "Referencia desde la base del cuello (42 cm) con margen de costura 2 cm "
+            "sobre el hem. Texto o motivo en una sola línea de gran tamaño; "
+            "equivale al pie de página de un libro."
+        ),
+    ),
 }
 
 

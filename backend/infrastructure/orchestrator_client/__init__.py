@@ -28,7 +28,11 @@ from core.ports import LlmPort, ImageGeneratorPort
 # analyze_book puede tardar varios minutos con libros largos; generate()
 # también, sobre todo si hay cola en el orquestador. GENERATE_DEADLINE_SECS
 # ya usa 1200s como techo en el resto del proyecto — mantenemos el mismo.
-_RPC_TIMEOUT_S = 1200.0
+# v72: 1200s causaba falsos errores — el peor caso real medido fue UN
+# generate_ideas de 1334s (Kamasutra 2026-09-22): el cliente cortaba con
+# ReadTimeout aunque el orquestador seguía trabajando → libro marcado error
+# falsamente. 1800s cubre el peor caso medido con margen.
+_RPC_TIMEOUT_S = 1800.0
 
 # FIX EJ-5 (error DNS 6d474157): el worker habla con el orquestador vía DNS
 # de Docker (127.0.0.11). Cuando ComfyUI/orchestrator se reinician ("restart"
@@ -127,12 +131,14 @@ class OrchestratorLlmAdapter(LlmPort):
 
     async def generate_ideas(self, analysis: BookAnalysis, client_brief: str | None = None,
                               blueprint=None, narrative_seeds_section: str | None = None,
-                              technical_section: str | None = None) -> list[DesignIdea]:
+                              technical_section: str | None = None,
+                              brief: dict | None = None) -> list[DesignIdea]:
         return await _rpc(
             self._url, "llm", "generate_ideas",
             kwargs={"analysis": analysis, "client_brief": client_brief,
                     "blueprint": blueprint, "narrative_seeds_section": narrative_seeds_section,
-                    "technical_section": technical_section},
+                    "technical_section": technical_section,
+                    "brief": brief},  # FASE 0: brief estructurado viaja por RPC
             label="generate_ideas",
         )
 

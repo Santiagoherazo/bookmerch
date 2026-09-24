@@ -37,8 +37,9 @@ from typing import Optional
 
 from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession, async_sessionmaker
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
-from sqlalchemy import String, Integer, Text, Float, select, update, ForeignKey
+from sqlalchemy import String, Integer, Text, Float, select, update, func, ForeignKey, desc
 from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from core.domain.entities import (
     Book, BookStatus, BookAnalysis, DesignIdea,
@@ -136,6 +137,9 @@ class DesignRow(Base):
     composed_url:          Mapped[Optional[str]]  = mapped_column(Text,  nullable=True)
     print_asset_url:       Mapped[Optional[str]]  = mapped_column(Text,  nullable=True)
     compositor_meta:       Mapped[Optional[dict]] = mapped_column(JSONB, nullable=True)
+    # F3: reverso independiente
+    front_art_url:         Mapped[Optional[str]]  = mapped_column(Text,  nullable=True)
+    complement_plan:       Mapped[Optional[dict]] = mapped_column(JSONB, nullable=True)
 
 
 class AnalysisCacheRow(Base):
@@ -146,6 +150,18 @@ class AnalysisCacheRow(Base):
     ideas:        Mapped[list]  = mapped_column(JSONB)
     web_research: Mapped[Optional[dict]] = mapped_column(JSONB, nullable=True)  # FIX-RESEARCH
     created_at:   Mapped[float] = mapped_column(Float, default=time.time)
+
+
+class IdeaFeedbackRow(Base):
+    """Feedback humano sobre ideas (FASE 1). Última acción por (book, idea)."""
+
+    __tablename__ = "idea_feedback"
+
+    book_id:    Mapped[str] = mapped_column(
+        String(64), ForeignKey("books.id", ondelete="CASCADE"), primary_key=True)
+    idea_index: Mapped[int] = mapped_column(Integer, primary_key=True)
+    action:     Mapped[str] = mapped_column(String(16), default="like")
+    created_at: Mapped[float] = mapped_column(Float, default=time.time)
 
 
 # ── Engine factory — FastAPI ──────────────────────────────────────────────
@@ -293,6 +309,9 @@ def _idea_to_dict(i: DesignIdea) -> dict:
         "prompt_en": i.prompt_en, "negative_prompt": i.negative_prompt,
         "fuente_narrativa": getattr(i, "fuente_narrativa", ""),
         "composicion":      getattr(i, "composicion",      ""),
+        # FASE 0: salida ampliada opcional — no rompe ideas cached previas.
+        "angulo":           getattr(i, "angulo", ""),
+        "tension":          getattr(i, "tension", ""),
     }
 
 
@@ -306,6 +325,9 @@ def _dict_to_idea(d: dict) -> DesignIdea:
         negative_prompt=d.get("negative_prompt", ""),
         fuente_narrativa=d.get("fuente_narrativa", ""),
         composicion=d.get("composicion", ""),
+        # FASE 0: campos opcionales con default — retrosave sin quiebre.
+        angulo=d.get("angulo", ""),
+        tension=d.get("tension", ""),
     )
 
 
@@ -316,6 +338,8 @@ def _row_to_book(row: BookRow) -> Book:
         progress=row.progress,
         error=row.error,
         client_brief=row.client_brief,
+        content_hash=row.content_hash,
+        created_at=float(row.created_at) if row.created_at is not None else None,
         analysis=_dict_to_analysis(row.analysis) if row.analysis else None,
         ideas=[_dict_to_idea(i) for i in (row.ideas or [])],
     )
@@ -347,6 +371,8 @@ def _row_to_design(row: DesignRow) -> Design:
         composed_url=row.composed_url,
         print_asset_url=row.print_asset_url,
         compositor_meta=row.compositor_meta,
+        front_art_url=row.front_art_url,
+        complement_plan=row.complement_plan,
     )
 
 
@@ -368,6 +394,12 @@ class PostgresBookRepository(BookRepository):
 
     def find_by_id(self, book_id: str) -> Optional[Book]:
         return _run_sync_worker(self.find_by_id_async(book_id))
+
+    def find_by_hash(self, content_hash: str) -> Optional[Book]:
+        return _run_sync_worker(self.find_by_hash_async(content_hash))
+
+    def find_all(self, limit: int = 200) -> list[Book]:
+        return _run_sync_worker(self.find_all_async(limit))
 
     def update_status(self, book_id: str, status, progress: int = None) -> None:
         _run_sync_worker(self.update_status_async(book_id, status, progress))
@@ -393,6 +425,7 @@ class PostgresBookRepository(BookRepository):
                 existing.progress     = book.progress
                 existing.error        = book.error
                 existing.client_brief = book.client_brief
+                existing.content_hash = book.content_hash
                 existing.analysis     = _analysis_to_dict(book.analysis) if book.analysis else None
                 existing.ideas        = [_idea_to_dict(i) for i in book.ideas]
             else:
@@ -400,6 +433,7 @@ class PostgresBookRepository(BookRepository):
                     id=book.id, filename=book.filename, path=book.path,
                     status=book.status.value, progress=book.progress,
                     error=book.error, client_brief=book.client_brief,
+                    content_hash=book.content_hash,
                     analysis=_analysis_to_dict(book.analysis) if book.analysis else None,
                     ideas=[_idea_to_dict(i) for i in book.ideas],
                 ))
@@ -425,6 +459,7 @@ class PostgresBookRepository(BookRepository):
         vals = {"status": status.value if hasattr(status, "value") else status}
         if progress is not None:
             vals["progress"] = progress
+        vals["error"] = None  # F2.1: el error stale solo vive mientras status==ERROR; transición → limpiar
         async with get_session() as s:
             await s.execute(update(BookRow).where(BookRow.id == book_id).values(**vals))
             await s.commit()
@@ -437,6 +472,7 @@ class PostgresBookRepository(BookRepository):
                     ideas=[_idea_to_dict(i) for i in ideas],
                     status=BookStatus.DONE.value,
                     progress=100,
+                    error=None,  # F2.1: éxito limpia el error stale del run previo
                 )
             )
             await s.commit()
@@ -486,11 +522,20 @@ class PostgresBookRepository(BookRepository):
             await s.commit()
 
     async def find_by_hash_async(self, content_hash: str) -> Optional[Book]:
+        # v72.1: pueden existir varias filas con el mismo hash (duplicados
+        # históricos). Preferir un libro ya analizado (done) y, en igualdad
+        # de condiciones, el más reciente — nunca fallar con MultipleResults.
         async with get_session() as s:
-            result = await s.execute(
-                select(BookRow).where(BookRow.content_hash == content_hash)
-            )
-            row = result.scalar_one_or_none()
+            rows = (await s.scalars(
+                select(BookRow)
+                .where(BookRow.content_hash == content_hash)
+                .order_by(
+                    desc(BookRow.status == "done"),  # done primero (desc ⇒ true arriba)
+                    BookRow.created_at.desc(),
+                )
+                .limit(1)
+            )).all()
+            row = rows[0] if rows else None
             return _row_to_book(row) if row else None
 
 
@@ -554,11 +599,24 @@ class PostgresDesignRepository(DesignRepository):
     def update_error(self, design_id: str, error: str) -> None:
         _run_sync_worker(self.update_error_async(design_id, error))
 
+    def update_result_complement(self, design_id: str, plan: dict, front_art_url: str) -> None:
+        _run_sync_worker(self.update_result_complement_async(design_id, plan, front_art_url))
+
     def update_progress(self, design_id: str, progress: int) -> None:
         _run_sync_worker(self.update_progress_async(design_id, progress))
 
     def update_result_back(self, design_id: str, image_url_back: str) -> None:
         _run_sync_worker(self.update_result_back_async(design_id, image_url_back))
+
+    async def update_result_complement_async(self, design_id: str, plan: dict, front_art_url: str) -> None:
+        async with get_session() as s:
+            await s.execute(
+                update(DesignRow).where(DesignRow.id == design_id).values(
+                    complement_plan = plan,
+                    front_art_url   = front_art_url,
+                )
+            )
+            await s.commit()
 
     def find_all(self, book_id: str | None = None, limit: int = 200) -> list:
         return _run_sync_worker(self.find_all_async(book_id=book_id, limit=limit))
@@ -601,6 +659,8 @@ class PostgresDesignRepository(DesignRepository):
                 composed_url=getattr(design, 'composed_url', None),
                 print_asset_url=getattr(design, 'print_asset_url', None),
                 compositor_meta=getattr(design, 'compositor_meta', None),
+                front_art_url=getattr(design, 'front_art_url', None),
+                complement_plan=getattr(design, 'complement_plan', None),
             )
             if existing:
                 for k, v in data.items():
@@ -831,5 +891,59 @@ class AnalysisCacheRepository:
 
     def compute_hash(self, content: bytes) -> str:
         return hashlib.sha256(content).hexdigest()
+
+
+# ── Feedback humano de ideas (FASE 1) ──────────────────────────────────────
+
+class PostgresIdeaFeedbackRepository:
+    """Persiste el feedback like/dislike del usuario por (book_id, idea_index).
+
+    Upsert: la última acción gana (`ON CONFLICT (book_id, idea_index)` actualiza
+    el campo `action` y el timestamp). Solo lectura del resto del sistema.
+    """
+
+    # ── wrappers sync (worker, si algún día lo necesita) ──────────────────
+
+    def upsert(self, book_id: str, idea_index: int, action: str) -> dict:
+        return _run_sync_worker(self.upsert_async(book_id, idea_index, action))
+
+    def counts(self, book_id: str) -> dict:
+        return _run_sync_worker(self.counts_async(book_id))
+
+    # ── métodos async (FastAPI) ────────────────────────────────────────────
+
+    async def upsert_async(self, book_id: str, idea_index: int, action: str) -> dict:
+        async with get_session() as s:
+            stmt = pg_insert(IdeaFeedbackRow).values(
+                book_id=book_id, idea_index=idea_index, action=action,
+                created_at=time.time(),
+            )
+            stmt = stmt.on_conflict_do_update(
+                index_elements=[IdeaFeedbackRow.book_id, IdeaFeedbackRow.idea_index],
+                set_={
+                    "action": stmt.excluded.action,
+                    "created_at": stmt.excluded.created_at,
+                },
+            )
+            await s.execute(stmt)
+            await s.commit()
+            return await self._counts_in(s, book_id)
+
+    async def counts_async(self, book_id: str) -> dict:
+        async with get_session() as s:
+            return await self._counts_in(s, book_id)
+
+    @staticmethod
+    async def _counts_in(s: AsyncSession, book_id: str) -> dict:
+        rows = (await s.execute(
+            select(IdeaFeedbackRow.action, func.count())
+            .where(IdeaFeedbackRow.book_id == book_id)
+            .group_by(IdeaFeedbackRow.action)
+        )).all()
+        counts = {"like": 0, "dislike": 0}
+        for action, n in rows:
+            if action in counts:
+                counts[action] = n
+        return counts
 
 

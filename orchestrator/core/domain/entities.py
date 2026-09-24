@@ -120,6 +120,12 @@ class DesignIdea:
     negative_prompt:  str
     fuente_narrativa: str = ""  # personaje/escenario/frase que originó la idea
     composicion:      str = ""  # distribución espacial del diseño (v48 MADWAYS)
+    # FASE 0 brain/diseño: giro creativo explícito de la idea. Opcionales con
+    # default vacío → el contrato desplegado no cambia (campos no emitidos hoy
+    # por el LLM). La rotación/forzado vive en F2; acá solo viajan y se persisten.
+    angulo:           str = ""  # una de las 8 etiquetas de brain-v2
+    tension:          str = ""  # qué resitúa lo representado (disonancia, sin sentido)
+    angulo_detail:    str = ""  # F2 proposer v2: 1 línea que argumenta cómo se aplica el ángulo
 
 
 @dataclass
@@ -216,3 +222,4 @@ class OllamaConfig:
     token: str
     model: str
     mode:  LlmMode
+    proposer_model: str = ""  # FASE 2: modelo del paso proposer (OLLAMA_PROPOSER_MODEL); vacío = usar model

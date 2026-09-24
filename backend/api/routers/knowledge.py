@@ -18,7 +18,12 @@ log = logging.getLogger(__name__)
 # usuarios) y antes no tenía NINGUNA autenticación — cualquiera en la red
 # podía descargar o restaurar el estado completo del sistema. `dependencies`
 # a nivel de router lo aplica a todos los endpoints de una sola vez.
-router = APIRouter(prefix="/api/knowledge", tags=["knowledge"])
+# B1: ahora la dependency es REAL (antes solo estaba el comentario).
+from api.dependencies import admin_required
+router = APIRouter(
+    prefix="/api/knowledge", tags=["knowledge"],
+    dependencies=[Depends(admin_required)],
+)
 
 
 def _sync():

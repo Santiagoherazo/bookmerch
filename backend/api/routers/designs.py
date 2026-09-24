@@ -8,7 +8,14 @@ from fastapi.responses import Response
 from typing import Literal
 from pydantic import BaseModel
 from container import get_container, WebContainer as Container
-from api.routers.mockup import get_mockup
+from api.routers.mockup import (
+    F3_POSITIONS,
+    F3_POSITION_ZONE,
+    _ALLOWED_POSITIONS,
+    get_mockup,
+)
+from core.domain.design_blueprint import PRINT_ZONES
+from core.use_cases.book_use_cases import PipelineBusyError
 
 # ── Clave Redis para sesión de generación activa ───────────────────────────
 # FIX-SESSION: previene que un nuevo job inicie mientras uno anterior sigue
@@ -128,6 +135,9 @@ def _design_response(design) -> dict:
         "composed_url":      f"/api/designs/file/{design.composed_url}"    if getattr(design, "composed_url",    None) else None,
         "print_asset_url":   f"/api/designs/file/{design.print_asset_url}" if getattr(design, "print_asset_url", None) else None,
         "compositor_meta":   getattr(design, "compositor_meta", None),
+        # F3: reverso independiente — arte de frente derivado + plan de complementos
+        "front_art_url":     f"/api/designs/file/{design.front_art_url}" if getattr(design, "front_art_url", None) else None,
+        "complement_plan":   getattr(design, "complement_plan", None),
     }
 
 
@@ -186,6 +196,21 @@ async def generate_design(req: GenerateRequest, c: Container = Depends(get_conta
             trend_key        = req.trend_key,
             design_id        = design_id,
         )
+    except PipelineBusyError:
+        # v73.3: el lock global de pipeline ya está tomado por otra operación
+        # (análisis/generación) → 409. Liberamos el lock de sesión que tomamos
+        # arriba — no hay diseño, no hay job, no dejamos sesión huérfana.
+        await _clear_active_generation(design_id)
+        ocupante = await c.pipeline_lock.owner()
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code":      "PIPELINE_BUSY",
+                "active_id": ocupante,
+                "message":   f"Ya hay un análisis/generación en curso (job={ocupante}). "
+                              "Espera a que termine antes de iniciar otra operación.",
+            },
+        )
     except ValueError as e:
         # Falló la creación → liberar el lock recién adquirido (guardado por
         # valor, así no pisamos un lock ajeno). Sin esto quedaría "activo"
@@ -223,8 +248,10 @@ async def design_mockup(
     design_id: str,
     color: str = Query(default="1A1A1A", description="Hex color prenda MADWAYS sin #"),
     garment: Literal["tshirt", "hoodie", "longsleeve", "totebag", "cap", "poster"] = Query(default="tshirt"),
-    position: Literal["back_center", "chest_left", "full_back", "center"] = Query(default="back_center"),
+    position: Literal["center_chest", "left_chest", "full_back", "back_upper", "sleeve_left", "hem_bottom", "back_center", "chest_left", "center"] = Query(default="back_center"),
+    mirror: bool = Query(default=False, description="F3: espejo left-right (flip_x) del artwork — recomendado en back/sleeve"),
     size: int = Query(default=1200, ge=600, le=3000),
+    side: Literal["back", "front"] = Query(default="back", description="F3 B1: cara a componer; front usa el front_art del ComplementPlan cuando existe"),
     text_line1: str = Query(default="", description="Título / frase principal"),
     text_line2: str = Query(default="", description="Autor / subtítulo"),
     text_line3: str = Query(default="MADWAYS", description="Marca (siempre MADWAYS)"),
@@ -239,10 +266,40 @@ async def design_mockup(
     """
     return await get_mockup(
         design_id=design_id, c=c, color=color, garment=garment,
-        position=position, size=size,
+        position=position, size=size, mirror=mirror, side=side,
         text_line1=text_line1, text_line2=text_line2,
         text_line3=text_line3, text_position=text_position,
     )
+
+
+@router.get("/positions")
+async def design_positions():
+    """Tech pack F3: propiedades DTG de cada posición de estampado.
+
+    Fuente de verdad: PRINT_ZONES (dims en cm + landmark — referencia desde la
+    base del cuello, NUNCA desde el dobladillo, que varía con la talla).
+    Read-only; listo para que la UI oculte posiciones no elegibles por prenda.
+    """
+    catalog = []
+    for pos in F3_POSITIONS:
+        zone = PRINT_ZONES.get(F3_POSITION_ZONE[pos])
+        if zone is None:
+            continue
+        catalog.append({
+            "position":            pos,
+            "zone_id":             zone.zone_id,
+            "label":               zone.label,
+            "width_cm":            zone.width_cm,
+            "height_cm":           zone.height_cm,
+            "ref_from_neck_cm":    zone.ref_from_neck_cm,
+            "visual_weight":       zone.visual_weight,
+            "recommended_for":     zone.recommended_for,
+            "mirror_recommended":  pos in ("sleeve_left", "full_back", "back_upper"),
+            "allowed_garments": sorted(
+                g for g, allowed in _ALLOWED_POSITIONS.items() if pos in allowed
+            ),
+        })
+    return {"positions": catalog}
 
 
 @router.get("/catalog/{filename}")
@@ -356,6 +413,14 @@ async def approve_design(design_id: str, c: Container = Depends(get_container)):
     print_asset_path.write_bytes(print_ready_bytes)
 
     await c.design_repo.approve_async(design_id, print_asset_url=print_asset_fname)
+
+    # F4 E6: aprobación humana = ejemplo WINNER (flag V2_TEACHER_ANGULAR, off por default).
+    try:
+        from infrastructure.gemini import commit_winner_example
+        commit_winner_example(design)
+    except Exception as _we:
+        import logging as _l
+        _l.getLogger("designs").warning(f"commit_winner_example no crítico: {_we}")
 
     return {
         "design_id": design_id,
@@ -679,6 +744,14 @@ async def delete_design(design_id: str, c: Container = Depends(get_container)):
         deleted = await c.design_repo.delete_async(design_id)
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Error eliminando de BD: {e}")
+
+    # F4 E6: descarte humano = anti-ejemplo (loser), flag V2_TEACHER_ANGULAR.
+    try:
+        from infrastructure.gemini import commit_loser_example
+        commit_loser_example(design)
+    except Exception as _le:
+        import logging as _l2
+        _l2.getLogger("designs").warning(f"commit_loser_example no crítico: {_le}")
 
     # Eliminar directorio de archivos generados
     design_dir = Path(settings.outputs_dir) / design_id

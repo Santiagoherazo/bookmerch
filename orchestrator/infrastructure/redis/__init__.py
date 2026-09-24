@@ -766,9 +766,11 @@ class RedisLlmConfigPort(LlmConfigPort):
             return OllamaConfig(
                 url=self._remote_url, token=self._remote_token,
                 model=self._default.model, mode=mode,
+                proposer_model=self._default.proposer_model,
             )
         return OllamaConfig(
             url=self._default.url, token=self._default.token,
             model=self._default.model, mode=mode,
+            proposer_model=self._default.proposer_model,
         )
 

@@ -120,6 +120,12 @@ class DesignIdea:
     negative_prompt:  str
     fuente_narrativa: str = ""  # personaje/escenario/frase que originó la idea
     composicion:      str = ""  # distribución espacial del diseño (v48 MADWAYS)
+    # FASE 0 brain/diseño: giro creativo explícito de la idea. Opcionales con
+    # default vacío → el contrato desplegado no cambia (campos no emitidos hoy
+    # por el LLM). La rotación/forzado vive en F2; acá solo viajan y se persisten.
+    angulo:           str = ""  # una de las 8 etiquetas de brain-v2 (ver ANGLES en api/routers/books.py)
+    tension:          str = ""  # qué resitúa lo representado (disonancia, sin sentido)
+    angulo_detail:    str = ""  # F2 proposer v2: 1 línea que argumenta cómo se aplica el ángulo
 
 
 @dataclass
@@ -133,6 +139,10 @@ class Book:
     ideas:    list[DesignIdea]       = field(default_factory=list)
     error:    Optional[str]          = None
     client_brief: Optional[str]      = None   # expectativas del cliente
+    # v72: content_hash — SHA-256 del PDF/TXT, para dedup de subidas y caché de análisis.
+    content_hash: Optional[str]      = None
+    # v72: created_at — epoch float, solo lectura (lo puebla Postgres al mapear filas).
+    created_at:   Optional[float]    = None
 
     def is_ready_for_design(self) -> bool:
         return self.status == BookStatus.DONE and len(self.ideas) > 0
@@ -172,6 +182,9 @@ class Design:
     composed_url:          Optional[str]   = None
     print_asset_url:       Optional[str]   = None
     compositor_meta:       Optional[dict]  = None
+    # F3: reverso independiente — arte de frente derivado + plan de complementos
+    front_art_url:         Optional[str]   = None
+    complement_plan:       Optional[dict]  = None
 
 
 @dataclass
@@ -192,6 +205,7 @@ class GpuJob:
     force_regenerate: bool = False        # v58.1: ignora caché y fuerza nuevo análisis/ideas
     source_idea_index: Optional[int] = None  # v58.2: índice de la idea base para variaciones
     n_variations:      int = 3               # v58.2: cuántas variaciones generar
+    brief:             Optional[dict] = None  # FASE 0: brief estructurado BriefSpec (si V2_BRIEF=on)
 
 
 @dataclass
@@ -216,3 +230,4 @@ class OllamaConfig:
     token: str
     model: str
     mode:  LlmMode
+    proposer_model: str = ""  # FASE 2: modelo del paso proposer (OLLAMA_PROPOSER_MODEL); vacío = usar model

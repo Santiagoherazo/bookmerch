@@ -282,6 +282,31 @@ class TestProductionFilters:
         result = compositor.compose(test_image_path, bp, target_size=256)
         assert len(result.filters_applied) == 4
 
+    @pytest.mark.parametrize("mode", [
+        "TEXT_OVER_ART", "ART_BLEEDS_TEXT", "FULL_BLEED",
+        "SPLIT_DIPTYCH", "EDITORIAL_STAMP",
+    ])
+    def test_halftone_noise_en_modos_no_centered(self, compositor, test_image_path, mode):
+        """B6: halftone/noise_gradient deben llegar al canvas en TODOS los modos,
+        no solo CENTERED_ICON."""
+        from core.domain.design_blueprint import CompositionMode
+        bp = make_blueprint(halftone=True, noise_gradient=True, chiaroscuro=True)
+        bp.composition_mode = CompositionMode[mode]
+        result = compositor.compose(test_image_path, bp, target_size=256)
+        assert "halftone" in result.filters_applied
+        assert "noise_gradient" in result.filters_applied
+
+    def test_print_asset_aplica_filtros_de_produccion(self, compositor, test_image_path):
+        """B6: el print asset debe reflejar halftone/noise_gradient (antes solo
+        chiaroscuro)."""
+        bp = make_blueprint(halftone=True, noise_gradient=True)
+        result = compositor.compose(test_image_path, bp, target_size=256)
+        img = Image.open(io.BytesIO(result.print_asset_png))
+        assert img.mode == "RGBA"
+        assert img.size == (256, 256)
+        assert "halftone" in result.filters_applied
+        assert "noise_gradient" in result.filters_applied
+
 
 # ── Tests del Data Block Editorial ─────────────────────────────────────────
 

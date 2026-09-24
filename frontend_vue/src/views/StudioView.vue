@@ -109,6 +109,45 @@
               {{ a.label }}
             </button>
           </div>
+          <div v-if="activeTab === 'Mockup'" class="flex flex-wrap items-center gap-3 border-b border-zinc-800 px-5 py-2">
+            <div class="flex flex-wrap gap-1">
+              <button @click="setSide('front')" title="Frente — usa el front_art del ComplementPlan (F3 B1)"
+                class="rounded-md px-2 py-0.5 text-[10px] uppercase tracking-widest transition"
+                :class="mockupOpts.side === 'front' ? 'bg-amber-400 text-black' : 'bg-zinc-900 text-zinc-400 hover:text-zinc-200'">
+                Frente
+              </button>
+              <button @click="setSide('back')" title="Reverso — arte completo del diseño"
+                class="rounded-md px-2 py-0.5 text-[10px] uppercase tracking-widest transition"
+                :class="mockupOpts.side === 'back' ? 'bg-amber-400 text-black' : 'bg-zinc-900 text-zinc-400 hover:text-zinc-200'">
+                Reverso
+              </button>
+            </div>
+            <div v-if="mockupOpts.side === 'back'" class="flex flex-wrap gap-1">
+              <button v-for="pos in allowedPositions" :key="pos.position"
+                @click="setPosition(pos.position)"
+                class="rounded-md px-2 py-0.5 text-[10px] uppercase tracking-widest transition"
+                :class="mockupOpts.position === pos.position
+                  ? 'bg-amber-400 text-black'
+                  : 'bg-zinc-900 text-zinc-400 hover:text-zinc-200'"
+                :title="`${pos.label} — ${pos.width_cm}×${pos.height_cm} cm @ ${pos.ref_from_neck_cm} cm desde cuello`">
+                {{ pos.label }}
+              </button>
+            </div>
+            <span v-if="store.design?.complement_plan?.front_design" class="max-w-[260px] truncate rounded-full border border-zinc-800 bg-zinc-900 px-2 py-0.5 text-[10px] text-zinc-400" title="Plan de complementos (F3): arte de frente derivado, independiente del reverso">
+              {{ store.design.complement_plan.front_design.strategy }} ·
+              {{ store.design.complement_plan.wordmark?.text ? `wordmark "${store.design.complement_plan.wordmark.text}"` : '' }}
+              {{ store.design.complement_plan.seal?.text ? `· sello "${store.design.complement_plan.seal.text}"` : '' }}
+            </span>
+            <span class="ml-auto text-[10px] text-zinc-500">{{ selectedZoneInfo }}</span>
+            <button @click="mockupOpts.mirror = !mockupOpts.mirror; mockupOpts.nonce++"
+              class="rounded-md px-2 py-1 text-[10px] uppercase tracking-widest transition"
+              :class="mockupOpts.mirror
+                ? 'bg-amber-400 text-black'
+                : 'bg-zinc-900 text-zinc-400 hover:text-zinc-200'"
+              :aria-pressed="mockupOpts.mirror" aria-label="Espejo del estampado (flip vertical)">
+              ↺ Espejo
+            </button>
+          </div>
           <div class="flex aspect-[3/4] max-h-[70vh] items-center justify-center bg-gradient-to-br from-zinc-800 via-zinc-900 to-black p-6">
             <img :src="activeAsset?.url" :alt="activeAsset?.label || 'Diseño'"
               class="max-h-full max-w-full rounded-lg border border-white/10 object-contain" loading="lazy" />
@@ -151,7 +190,7 @@
 </template>
 
 <script setup>
-import { computed, ref, onMounted, watch } from "vue"
+import { computed, ref, reactive, onMounted, watch } from "vue"
 import { useStudioStore, designPhaseLabel } from "../stores/studio"
 import { api } from "../services/api"
 
@@ -160,13 +199,65 @@ const phaseLabel = (s) => designPhaseLabel(s)
 const activeTab = ref('Frente')
 const designId = computed(() => store.design?.id)
 
+// ── F3: preview de mockup por posición + espejo ─────────────────────────────
+const mockupOpts = reactive({ position: 'center_chest', mirror: false, side: 'back', nonce: 0 })
+const positionsCatalog = ref([])
+
+onMounted(async () => {
+  try { positionsCatalog.value = (await api.designPositions()).positions || [] } catch { /* si no llega el catálogo, seguimos con defaults */ }
+})
+
+const garment = computed(() => store.design?.garment_type || store.design?.garment || 'tshirt')
+
+const allowedPositions = computed(() => {
+  if (!positionsCatalog.value.length) return [
+    { position: 'center_chest', label: 'Centro', width_cm: 30, height_cm: 30, ref_from_neck_cm: 8 },
+    { position: 'left_chest', label: 'Pecho izq', width_cm: 8, height_cm: 8, ref_from_neck_cm: 6 },
+    { position: 'full_back', label: 'Espalda', width_cm: 35, height_cm: 45, ref_from_neck_cm: 5 },
+  ]
+  return positionsCatalog.value.filter((p) => (p.allowed_garments || []).includes(garment.value))
+})
+
+const selectedZoneInfo = computed(() => {
+  const p = positionsCatalog.value.find((x) => x.position === mockupOpts.position)
+  if (!p) return ''
+  return `${p.width_cm}×${p.height_cm} cm @ ${p.ref_from_neck_cm} cm del cuello${mockupOpts.mirror ? ' · espejo' : ''}`
+})
+
+const setPosition = (pos) => {
+  mockupOpts.position = pos
+  mockupOpts.nonce++
+}
+
+const setSide = (side) => {
+  if (mockupOpts.side === side) return
+  mockupOpts.side = side
+  mockupOpts.nonce++
+}
+
+watch(garment, () => {
+  const first = allowedPositions.value[0]
+  if (first && !allowedPositions.value.some((p) => p.position === mockupOpts.position)) {
+    mockupOpts.position = first.position
+  }
+  mockupOpts.nonce++
+})
+
 const assets = computed(() => {
   const d = store.design
   if (!d) return []
   return [
-    { label: 'Frente', url: d.image_url },
+    { label: 'Frente', url: d.front_art_url || d.image_url },
     { label: 'Reverso', url: d.image_url_back },
-    { label: 'Mockup', url: d.id ? api.designMockupUrl(d.id, d.garment_type || 'tshirt') : '' },
+    { label: 'Mockup', url: d.id
+        ? api.designMockupUrl(d.id, garment.value, '1A1A1A', {
+            position: mockupOpts.position,
+            mirror: mockupOpts.mirror,
+            side: mockupOpts.side,
+            size: 1200,
+            nonce: mockupOpts.nonce,
+          })
+        : '' },
     { label: 'Compuesto', url: d.composed_url },
     { label: 'Print SVG', url: d.print_svg_url },
     { label: 'Asset impresión', url: d.print_asset_url },

@@ -6,6 +6,9 @@ from fastapi import APIRouter, Depends
 import httpx
 from config import settings
 from container import get_container, WebContainer as Container
+# B1: cierra la fuga real — la cola (GET) quedaba pública frente al gateway
+# (solo gata mutantes) y el comentario "exige admin" no existía como dependency.
+from api.dependencies import admin_required
 
 router = APIRouter(prefix="/api/gpu", tags=["gpu-monitor"])
 
@@ -150,7 +153,7 @@ async def record_idea_selected(idea_name: str, idea_type: str = ""):
 
 # ── v46: Cola global de jobs ──────────────────────────────────────────────
 
-@router.get("/queue")
+@router.get("/queue", dependencies=[Depends(admin_required)])
 async def get_queue_status(c: Container = Depends(get_container)):
     """
     Estado completo de la cola de jobs en tiempo real.
@@ -246,7 +249,7 @@ async def get_queue_status(c: Container = Depends(get_container)):
         }
 
 
-@router.delete("/queue/{job_id}")
+@router.delete("/queue/{job_id}", dependencies=[Depends(admin_required)])
 async def cancel_job(job_id: str):
     """Elimina un job pendiente de la cola (no puede cancelar el job activo).
     FIX-AUDITORÍA: antes cualquiera sin autenticarse podía cancelar el job

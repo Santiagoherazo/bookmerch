@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import io
 import os
+import hashlib
 from pathlib import Path
 from typing import Literal, Optional
 from dataclasses import dataclass
@@ -47,7 +48,79 @@ _ALLOWED_COLORS = {
 }
 
 GarmentLiteral = Literal["tshirt", "hoodie", "longsleeve", "totebag", "cap", "poster"]
-PositionLiteral = Literal["back_center", "chest_left", "full_back", "center"]
+
+# ── F3: posiciones de estampado (DTG real) ────────────────────────────────────
+# Las 6 posiciones primarias del plan F3. Se admiten además los 4 nombres
+# históricos (back_center/chest_left/full_back/center) como alias vía
+# `_normalize_position` — así el worker y el frontend viejo no se rompen.
+PositionLiteral = Literal[
+    "center_chest", "left_chest", "full_back", "back_upper", "sleeve_left", "hem_bottom",
+    "back_center", "chest_left", "center",
+]
+
+F3_POSITIONS = ("center_chest", "left_chest", "full_back", "back_upper", "sleeve_left", "hem_bottom")
+_LEGACY_POSITIONS = {"back_center": "center_chest", "chest_left": "left_chest", "center": "center_chest"}
+
+# Cada posición F3 mapea a una zona real de PRINT_ZONES (única fuente de verdad
+# en cm + landmark desde cuello — docs de diseño, tech pack).
+F3_POSITION_ZONE = {
+    "center_chest": "chest_center",
+    "left_chest":   "chest_left_pocket",
+    "full_back":    "full_back",
+    "back_upper":   "back_upper",
+    "sleeve_left":  "sleeve_left",
+    "hem_bottom":   "hem_bottom",
+}
+
+# Restricciones por prenda (F3: no todas las posiciones existen en todas las
+# prendas). Fuera de la lista → fallback al default del MISMO lado (frente/
+# espalda), nunca error.
+_ALLOWED_POSITIONS: dict[str, set[str]] = {
+    "tshirt":     set(F3_POSITIONS),
+    "hoodie":     set(F3_POSITIONS),
+    "longsleeve": set(F3_POSITIONS),
+    "totebag":    {"center_chest", "full_back", "hem_bottom"},
+    "cap":        {"center_chest", "full_back"},
+    "poster":     {"center_chest"},  # la posición se ignora: full-bleed
+}
+_SIDE_DEFAULT = {"back_center": "full_back", "front": "center_chest"}  # raíz para fallback de lado
+
+
+def _normalize_position(position: str) -> str:
+    """Alias históricos → nombres F3 (back_center→center_chest, ...)."""
+    p = (position or "").strip().lower()
+    return _LEGACY_POSITIONS.get(p, p)
+
+
+def _position_allowed(position: str, garment: str) -> bool:
+    """¿`position` está permitida para `garment`? Poster ignora la posición."""
+    if garment == "poster":
+        return position == "center_chest"
+    return position in _ALLOWED_POSITIONS.get(garment, {"center_chest"})
+
+
+def _resolve_position(position: str, garment: str) -> str:
+    """Normaliza y aplica restricción: disuelve a la posición permitida."""
+    norm = _normalize_position(position)
+    if _position_allowed(norm, garment):
+        return norm
+    if garment in ("totebag", "cap", "poster"):
+        if norm.startswith("back") or norm == "full_back":
+            return "full_back" if garment in ("totebag", "cap") else "center_chest"
+        if norm == "sleeve_left":  # no hay mangas
+            return "center_chest"
+    return _SIDE_DEFAULT["front"]
+
+
+def _art_source(image_url: Optional[str], front_art_url: Optional[str], side: str) -> Optional[str]:
+    """F3 B1: fuente de arte para la cara pedida.
+
+    `side=front` compone con el front_art del ComplementPlan cuando existe
+    (reverso independiente); en cualquier otro caso na de la imagen completa.
+    """
+    if side == "front" and front_art_url:
+        return front_art_url
+    return image_url
 
 
 async def get_mockup(
@@ -61,25 +134,66 @@ async def get_mockup(
     text_line2: str = "",
     text_line3: str = "MADWAYS",
     text_position: str = "back_bottom",
+    mirror: bool = False,
+    side: str = "back",
 ) -> Response:
     """
     Compone el diseño sobre una camiseta MADWAYS y devuelve PNG listo.
+
+    F3: `position` (6 posiciones) + `mirror` (espejo/flip_x). Con el flag
+    V2_POSITIONS OFF ambos se ignoran → comportamiento previo (back_center).
+    F3 B1: `side=front` compone con el front_art (ComplementPlan) cuando existe
+    → frente y reverso ya no comparten el mismo arte.
     """
+    # F3 gate: OFF = comportamiento pre-F3 (posición fija back_center, sin espejo).
+    if not settings.v2_positions:
+        position = "back_center"
+        mirror = False
+
     try:
         design = await c.get_design.execute_async(design_id)
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e))
 
-    if not design.image_url:
+    # F3 B1: fuente de arte segun cara (front_art independiente del reverso).
+    art_rel = _art_source(design.image_url, design.front_art_url, side)
+    if not art_rel:
         raise HTTPException(status_code=404, detail="Imagen no disponible aún (sigue procesándose)")
 
-    design_path = Path(settings.outputs_dir) / design.image_url
+    design_path = Path(settings.outputs_dir) / art_rel
     if not design_path.exists():
         raise HTTPException(status_code=404, detail="No se encontró el archivo de imagen")
 
     color_hex = color.upper().strip("#")
     if color_hex not in _ALLOWED_COLORS:
         color_hex = "1A1A1A"
+
+    # F3 cache (D): renders deterministas por (diseño, params, mtime del arte) —
+    # el preview on-select de la UI no re-comone el mismo PNG dos veces.
+    _cache_file = None
+    try:
+        _cache_root = Path(settings.outputs_dir) / "mockup_cache"
+        _key = hashlib.sha1(
+            (
+                f"{design_id}|{art_rel}|{design_path.stat().st_mtime_ns}|"
+                f"{color_hex}|{garment}|{position}|{mirror}|{size}|{side}|"
+                f"{text_line1}|{text_line2}|{text_line3}|{text_position}"
+            ).encode()
+        ).hexdigest()[:24]
+        _cache_file = _cache_root / f"{_key}.png"
+    except Exception:
+        _cache_file = None
+
+    if _cache_file is not None and _cache_file.exists():
+        return Response(
+            content=_cache_file.read_bytes(),
+            media_type="image/png",
+            headers={
+                "Content-Disposition": f'attachment; filename="madways_mockup_{design_id}.png"',
+                "Cache-Control": "max-age=3600",
+                "X-Mockup-Cache": "hit",
+            },
+        )
 
     text_cfg = TextConfig(
         line1=text_line1[:60],
@@ -95,7 +209,15 @@ async def get_mockup(
         position=position,
         canvas_size=size,
         text_cfg=text_cfg,
+        mirror=mirror,
     )
+
+    if _cache_file is not None:
+        try:
+            _cache_root.mkdir(parents=True, exist_ok=True)
+            _cache_file.write_bytes(png_bytes)
+        except Exception:
+            pass
 
     return Response(
         content=png_bytes,
@@ -103,6 +225,7 @@ async def get_mockup(
         headers={
             "Content-Disposition": f'attachment; filename="madways_mockup_{design_id}.png"',
             "Cache-Control": "max-age=3600",
+            "X-Mockup-Cache": "miss",
         },
     )
 
@@ -126,6 +249,7 @@ def compose_madways_mockup(
     position: str,
     canvas_size: int,
     text_cfg: Optional[TextConfig] = None,
+    mirror: bool = False,
 ) -> bytes:
     """
     Pipeline MADWAYS de composición real.
@@ -161,7 +285,7 @@ def compose_madways_mockup(
     artwork = _remove_white_background(artwork, threshold=240)
 
     # ── 5. Escalar y posicionar artwork ──────────────────────────────────────
-    artwork_placed, art_offset = _place_artwork(artwork, cs, position, garment)
+    artwork_placed, art_offset = _place_artwork(artwork, cs, position, garment, mirror=mirror)
 
     # ── 6. Blend mode según luminosidad de prenda ────────────────────────────
     r = int(color_hex[0:2], 16)
@@ -491,20 +615,39 @@ def _synthesize_premium_garment(color_hex: str, cs: int, garment: str) -> "Image
     return final
 
 
-def _place_artwork(artwork: "Image.Image", cs: int, position: str, garment: str) -> tuple:
-    """Escala y posiciona el artwork en el área correcta de la prenda."""
+def _place_artwork(
+    artwork: "Image.Image",
+    cs: int,
+    position: str,
+    garment: str,
+    mirror: bool = False,
+) -> tuple:
+    """Escala y posiciona el artwork en el área correcta de la prenda.
+
+    F3: posiciones ampliadas (6) + espejo (flip_x). La posición se normaliza
+    y se resuelve contra las restricciones por prenda; las zonas están
+    calibradas para phantom mannequin view (vista espalda/frente).
+    """
     from PIL import Image
 
+    position = _resolve_position(position, garment)
+
     placed = Image.new("RGBA", (cs, cs), (0, 0, 0, 0))
+
+    if mirror:
+        artwork = artwork.transpose(Image.FLIP_LEFT_RIGHT)
 
     # FIX v58: zonas de impresión ampliadas — el artwork ocupaba solo el 50% del torso.
     # Ahora ocupa el 70-80%, haciendo el diseño visualmente dominante.
     # Las zonas están calibradas para phantom mannequin view (vista espalda/frente):
-    #   - back_center: artwork centrado en toda la espalda, grande y dominante
-    #   - full_back:   artwork que sangra casi al borde de la prenda
-    #   - chest_left:  logo pecho izquierdo, pequeño y bien proporcionado
+    #   - center_chest: artwork centrado en el pecho, grande y dominante
+    #   - full_back:    artwork que sangra casi al borde de la prenda
+    #   - left_chest:   logo pecho izquierdo, pequeño y bien proporcionado
+    #   - back_upper:   banda horizontal entre hombros (secundario)
+    #   - sleeve_left:  banda vertical en la manga izquierda (insider)
+    #   - hem_bottom:   banda horizontal sobre el dobladillo inferior
     zones = {
-        "back_center": {
+        "center_chest": {
             "tshirt":    (0.15, 0.22, 0.85, 0.88),  # FIX: era (0.20,0.30,0.80,0.85) — muy pequeño
             "hoodie":    (0.13, 0.20, 0.87, 0.88),
             "longsleeve":(0.15, 0.22, 0.85, 0.88),
@@ -512,7 +655,7 @@ def _place_artwork(artwork: "Image.Image", cs: int, position: str, garment: str)
             "cap":       (0.20, 0.26, 0.80, 0.70),
             "poster":    (0.06, 0.08, 0.94, 0.90),
         },
-        "chest_left": {
+        "left_chest": {
             "tshirt":    (0.15, 0.28, 0.46, 0.52),
             "hoodie":    (0.15, 0.28, 0.46, 0.52),
             "longsleeve":(0.15, 0.28, 0.46, 0.52),
@@ -528,17 +671,33 @@ def _place_artwork(artwork: "Image.Image", cs: int, position: str, garment: str)
             "cap":       (0.14, 0.22, 0.86, 0.74),
             "poster":    (0.03, 0.03, 0.97, 0.97),
         },
-        "center": {
-            "tshirt":    (0.14, 0.24, 0.86, 0.86),
-            "hoodie":    (0.14, 0.22, 0.86, 0.88),
-            "longsleeve":(0.14, 0.24, 0.86, 0.86),
-            "totebag":   (0.18, 0.20, 0.82, 0.82),
-            "cap":       (0.20, 0.26, 0.80, 0.68),
-            "poster":    (0.08, 0.08, 0.92, 0.92),
+        "back_upper": {
+            "tshirt":    (0.24, 0.15, 0.76, 0.29),
+            "hoodie":    (0.24, 0.18, 0.76, 0.32),   # la capucha baja el ancla
+            "longsleeve":(0.24, 0.15, 0.76, 0.29),
+            "totebag":   (0.28, 0.20, 0.72, 0.34),
+            "cap":       (0.20, 0.26, 0.80, 0.70),
+            "poster":    (0.06, 0.08, 0.94, 0.90),
+        },
+        "sleeve_left": {
+            "tshirt":    (0.03, 0.16, 0.15, 0.44),
+            "hoodie":    (0.02, 0.16, 0.15, 0.42),
+            "longsleeve":(0.03, 0.15, 0.17, 0.62),   # manga larga baja más
+            "totebag":   (0.18, 0.20, 0.82, 0.85),
+            "cap":       (0.20, 0.26, 0.80, 0.70),
+            "poster":    (0.06, 0.08, 0.94, 0.90),
+        },
+        "hem_bottom": {
+            "tshirt":    (0.18, 0.78, 0.82, 0.90),
+            "hoodie":    (0.16, 0.78, 0.84, 0.92),
+            "longsleeve":(0.18, 0.78, 0.82, 0.90),
+            "totebag":   (0.24, 0.78, 0.76, 0.88),
+            "cap":       (0.20, 0.26, 0.80, 0.70),
+            "poster":    (0.06, 0.08, 0.94, 0.90),
         },
     }
 
-    zone = zones.get(position, zones["back_center"]).get(garment, (0.20, 0.30, 0.80, 0.85))
+    zone = zones.get(position, zones["center_chest"]).get(garment, (0.20, 0.30, 0.80, 0.85))
     left   = int(zone[0] * cs)
     top    = int(zone[1] * cs)
     right  = int(zone[2] * cs)

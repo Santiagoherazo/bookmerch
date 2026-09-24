@@ -515,6 +515,74 @@ class GeminiExamplesDB:
             "by_category": {k: len(v) for k, v in self._examples.items()},
         }
 
+    def generate_idea_corpus(self, genero: str = "") -> list[dict]:
+        """Referencias de parroting (FASE 1/2) — SOLO lectura del MISMO corpus.
+
+        Devuelve list[{nombre, elemento, prompt}] de las entradas de ejemplos
+        `generate_ideas:*` del runtime (gemini_examples.json). Prefiere la
+        categoría con el género exacto normalizado; si no tiene ejemplos, usa
+        todo el corpus `generate_ideas`. Es la misma DB que consume
+        `teacher.get_few_shots(...)`, así el proposer v2 descarta exactamente
+        contra lo que se le inyectó como few-shot. Espejo de la Capa A del backend.
+        """
+        refs: list[dict] = []
+
+        def _collect(entries) -> list[dict]:
+            out = []
+            for entry in entries:
+                ref = _entry_to_few_shot_ref(entry)
+                if ref:
+                    out.append(ref)
+            return out
+
+        genero_norm = _normalize_genero(genero)
+        if genero_norm:
+            refs = _collect(self._examples.get(f"generate_ideas:{genero_norm}", []))
+        if not refs:
+            for key, entries in self._examples.items():
+                if key.startswith("generate_ideas:"):
+                    refs += _collect(entries)
+        return refs
+
+
+def _entry_to_few_shot_ref(entry: dict) -> Optional[dict]:
+    """Extrae {nombre, elemento, prompt} de una entrada del corpus (FASE 1/2).
+
+    La entrada guardada tiene `ideal_output` como STRING JSON (a veces un dict,
+    a veces una lista de ideas) y `ollama_output` como fallback de nombre.
+    Solo lectura: no modifica la entrada. Espejo de backend/infrastructure/gemini.
+    """
+    ideal = entry.get("ideal_output", "")
+    if isinstance(ideal, str):
+        try:
+            ideal = json.loads(ideal)
+        except Exception:
+            ideal = None
+    if isinstance(ideal, list) and ideal:
+        ideal = ideal[0]
+    if not isinstance(ideal, dict):
+        ideal = {}
+
+    nombre = (ideal.get("nombre") or "").strip()
+    elemento = (ideal.get("elemento_central") or "").strip()
+    prompt = (ideal.get("prompt_en") or "").strip()
+
+    if not nombre:
+        raw = entry.get("ollama_output", "")
+        if isinstance(raw, str) and raw.strip().startswith("["):
+            try:
+                raw_list = json.loads(raw)
+                if isinstance(raw_list, list) and raw_list and isinstance(raw_list[0], dict):
+                    nombre = (raw_list[0].get("nombre") or "").strip()
+            except Exception:
+                raw = ""
+        elif not raw.strip().startswith("ebook") and not isinstance(raw, list):
+            nombre = (raw or "").strip()
+
+    if not (nombre or elemento or prompt):
+        return None
+    return {"nombre": nombre, "elemento": elemento, "prompt": prompt}
+
 
 # ── Cliente Gemini ────────────────────────────────────────────────────────────
 # (la implementación real de _gemini_chat vive arriba, con manejo de safety filters)

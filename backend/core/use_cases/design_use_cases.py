@@ -7,7 +7,8 @@ from __future__ import annotations
 import os as _os
 import uuid
 from core.domain.entities import Design, DesignStatus, GpuJob, JobType, GarmentType, DesignStyle
-from core.ports import DesignRepository, BookRepository, GpuJobRepository
+from core.ports import DesignRepository, BookRepository, GpuJobRepository, PipelineLockPort
+from core.use_cases.book_use_cases import PipelineBusyError
 
 _PRINT_SIZE = int(_os.getenv("PRINT_SIZE", "1024"))
 
@@ -18,10 +19,12 @@ class CreateDesignUseCase:
         design_repo:  DesignRepository,
         book_repo:    BookRepository,
         job_repo:     GpuJobRepository,
+        pipeline_lock: PipelineLockPort | None = None,  # v73.3: lock global de pipeline
     ):
-        self._designs = design_repo
-        self._books   = book_repo
-        self._jobs    = job_repo
+        self._designs  = design_repo
+        self._books    = book_repo
+        self._jobs     = job_repo
+        self._pipeline = pipeline_lock
 
     def _build_design_and_job(self, book, book_id, idea_index, garment, style,
                                custom_prompt, learned_style_id, garment_color=None,
@@ -132,8 +135,19 @@ class CreateDesignUseCase:
             book, book_id, idea_index, garment, style, custom_prompt, learned_style_id,
             garment_color, trend_key, design_id or None,
         )
-        await self._designs.save_async(design)
-        await self._jobs.enqueue(job)
+        # v73.3: lock global de pipeline — tomar ANTES de crear el diseño.
+        # Si hay otro pipeline en curso se rechaza con PipelineBusyError y el
+        # router libera el lock de sesión de generación recién adquirido (no
+        # dejamos un diseño huérfano en "queued" sin job que lo procese).
+        if self._pipeline is not None and not await self._pipeline.acquire(job.id):
+            raise PipelineBusyError()
+        try:
+            await self._designs.save_async(design)
+            await self._jobs.enqueue(job)
+        except Exception:
+            if self._pipeline is not None:
+                await self._pipeline.release(job.id)
+            raise
         return design
 
 

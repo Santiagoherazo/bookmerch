@@ -33,12 +33,14 @@ from infrastructure.redis import (
     RedisGpuStatePort,
     RedisSetupStatePort,
     RedisLlmConfigPort,
+    RedisPipelineLock,
 )
 
 # ── Infraestructura PostgreSQL (persistencia) ─────────────────────────────
 from infrastructure.postgres import (
     PostgresBookRepository,
     PostgresDesignRepository,
+    PostgresIdeaFeedbackRepository,
     AnalysisCacheRepository,
     init_engine_for_worker,
 )
@@ -68,6 +70,7 @@ def _make_llm_config(redis_url: str) -> RedisLlmConfigPort:
         token=settings.ollama_local_token,
         model=settings.ollama_model,
         mode=LlmMode(settings.llm_default_mode),
+        proposer_model=settings.ollama_proposer_model,
     )
     return RedisLlmConfigPort(
         redis_url=redis_url,
@@ -94,12 +97,14 @@ class WebContainer:
         self.book_repo   = PostgresBookRepository()
         self.design_repo = PostgresDesignRepository()
         self.cache_repo  = AnalysisCacheRepository()
+        self.feedback_repo = PostgresIdeaFeedbackRepository()  # FASE 1: like/dislike
 
         # Redis repos (cola + estado)
         self.job_repo      = RedisGpuJobRepository(redis_url)
         self.gpu_state     = RedisGpuStatePort(redis_url)
         self.setup_state   = RedisSetupStatePort(redis_url)
         self.llm_config    = _make_llm_config(redis_url)
+        self.pipeline_lock = RedisPipelineLock(redis_url)  # v73.3
 
         # Adaptadores
         self.llm = OllamaLlmAdapter(self.llm_config)
@@ -117,8 +122,10 @@ class WebContainer:
         # Casos de uso
         self.upload_book      = UploadBookUseCase(self.book_repo, self.storage)
         self.get_book         = GetBookUseCase(self.book_repo)
-        self.trigger_analysis = TriggerAnalysisUseCase(self.book_repo, self.job_repo, self.cache_repo)
-        self.create_design    = CreateDesignUseCase(self.design_repo, self.book_repo, self.job_repo)
+        self.trigger_analysis = TriggerAnalysisUseCase(self.book_repo, self.job_repo, self.cache_repo,
+                                                   pipeline_lock=self.pipeline_lock)
+        self.create_design    = CreateDesignUseCase(self.design_repo, self.book_repo, self.job_repo,
+                                                pipeline_lock=self.pipeline_lock)
         self.get_design       = GetDesignUseCase(self.design_repo)
         self.get_gpu_status   = GetGpuStatusUseCase(self.gpu_state, self.job_repo, self.llm, self.flux)
         self.clear_gpu_queue  = ClearGpuQueueUseCase(self.job_repo, self.gpu_state)
@@ -158,6 +165,7 @@ class WorkerContainer:
         self.gpu_state   = RedisGpuStatePort(redis_url)
         self.setup_state = RedisSetupStatePort(redis_url)
         self.llm_config  = _make_llm_config(redis_url)
+        self.pipeline_lock = RedisPipelineLock(redis_url)  # v73.3
 
         # Adaptadores con GPU — hablan con el orquestador, no con Ollama/
         # ComfyUI directo. El orquestador es el único proceso que gestiona

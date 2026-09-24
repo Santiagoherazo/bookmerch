@@ -82,6 +82,99 @@ def _dedupe_ideas(items: list[dict], n: int) -> list[dict]:
         accepted.append(it)
     return accepted
 
+
+# ── FASE 2 proposer v2 (brain-v2 §3.1c/§3.2) ────────────────────────────────
+# El ángulo deja de ser un campo opcional del LLM: cada slot del lote se rota
+# a una etiqueta canónica, la consigna de ángulo se inyecta en el prompt y un
+# best-of-K con diversidad valida/re-muestrea (fallback SIN_ANGULO, sin fallar).
+from core.use_cases.proposer_v2 import (
+    ANGULOS_BRAIN_V2,
+    BEST_OF_K_ATTEMPTS,
+    MAX_SLOT_RETRIES,
+    SIN_ANGULO,
+    canonical_angulo,
+    parse_candidate,
+    refine_slot,
+    rotacion_angulos,
+)
+
+_ANGLE_CONSIGNS = {
+    "OBJETO_COTIDIANO→EMBLEMA": "Eleva un objeto cotidiano del libro a ícono ceremonial (escala, luz, aislamiento). No es adorno: es el objeto como pieza de culto.",
+    "ANACRONISMO":             "Muestra el objeto en una época/técnica que no le corresponde (grabado sXVII, lámina médica, cartografía) — el anacronismo es el giro.",
+    "METAFORA_MATERIAL":       "El significado se expresa por la MATERIA del objeto (óxido, costura, tinta, desgaste), no por una escena.",
+    "CONTRASTE_ESCALA":        "Cambia la escala del objeto (micro o macro) contra algo de escala conocida — la escala es el punto.",
+    "SUBVERSION_CLICHE":       "Invierte el cliché del género: la llave que NO abre, el umbral que no se cruza, la pregunta sin respuesta.",
+    "FIGURA_OCULTA":           "Un rostro/figura emerge del patrón, la textura o el interior del objeto — se ve de lejos como patrón, de cerca como figura.",
+    "BIFURCACION_TEMPORAL":    "Cruza dos momentos del libro en una sola imagen (díptico antes/después, el mismo objeto en dos estados).",
+    "MICRO_EXTRAÑO":           "El detalle microscópico/extraño del objeto es el protagonista; recompensa mirar de cerca.",
+}
+
+SOLO_ESTE_LIBRO = (
+    "\n━━━ TEST 'SOLO ESTE LIBRO' (aplica a CADA idea, no lo saltes) ━━━\n"
+    "1) ¿El nombre depende de un objeto/frase/personaje ESPECÍFICO de este libro?\n"
+    "   Si cambiás de género y el nombre sigue funcionando → es genérico, descártala.\n"
+    "2) ¿El elemento_central cruza 2+ elementos que SOLO coexisten en este libro\n"
+    "   (personaje×objeto, escenario×frase, objeto×momento)? Una sola referencia no basta.\n"
+    "3) PROHIBIDO usar como contenido del diseño personas, historias, objetos o universos\n"
+    "   ajenos a este libro (artistas reales, otras obras, pop culture, memes).\n"
+    "   Todo lo que se dibuje sale EXCLUSIVAMENTE de la MATERIA PRIMA de abajo.\n"
+)
+
+
+def _materia_prima_resumen(d: dict) -> str:
+    """Lista compacta de nombres de materia prima (máx ~1200 chars, no duplica el JSON)."""
+    def _names(key: str, maxn: int) -> str:
+        vals = d.get(key) or []
+        out = []
+        for v in vals[:maxn]:
+            if isinstance(v, dict):
+                out.append(str(v.get("nombre") or v.get("name") or (list(v.values())[0] if v else "")))
+            else:
+                out.append(str(v))
+        return ", ".join(x for x in out if x) or "—"
+
+    return (
+        "\nMATERIA PRIMA DISPONIBLE DE ESTE LIBRO (ÚNICA fuente permitida):\n"
+        f"  • Personajes: {_names('personajes', 8)}\n"
+        f"  • Escenarios: {_names('escenarios', 6)}\n"
+        f"  • Situaciones: {_names('situaciones', 8)}\n"
+        f"  • Frases icónicas: {_names('frases_iconicas', 8)}\n"
+        f"  • Símbolos/objetos: {_names('simbolos', 8)}\n"
+        f"  • Citas: {_names('citas', 6)}\n"
+    )[:1200]
+
+
+def _angle_directives_section(angles: list[str]) -> str:
+    """Sección de consignas de ángulo (rotación por slot) para el prompt."""
+    if not angles:
+        return ""
+    codes = ", ".join(ANGULOS_BRAIN_V2)
+    lines = [
+        "\n━━━ ÁNGULO OBLIGATORIO (uno distinto por idea; decláralo en 'angulo') ━━━",
+        "CÓDIGOS VÁLIDOS — el campo 'angulo' SOLO acepta texto literal de uno de estos 8 códigos: "
+        f"«{codes}». NO traduzcas, NO parafrasees, NO inventes otro nombre: elige y escribe el código exacto.",
+    ]
+    for idx, a in enumerate(angles):
+        consigna = _ANGLE_CONSIGNS.get(a, "")
+        lines.append(f"[ÁNGULO #{idx+1}]: {a}" + (f" — {consigna}" if consigna else ""))
+    return "\n".join(lines) + "\n"
+
+
+def _build_parroting_corpus(genero: str) -> list[dict]:
+    """Corpus de parroting del ejecutor: la MISMA DB que inyecta few-shots.
+
+    El proposer v2 descarta copias exactamente contra lo que el modelo acaba
+    de ver como referencia — no contra una fuente distinta (única fuente: runtime DB).
+    """
+    try:
+        teacher = _get_teacher()
+        if teacher is not None and hasattr(teacher, "_db"):
+            return list(teacher._db.generate_idea_corpus(genero))
+    except Exception as e:
+        _get_logger().warn(f"Proposer v2: corpus de parroting no disponible (no crítico): {e}")
+    return []
+
+
 SYSTEM = (
     "Eres el motor creativo de MADWAYS — un estudio de diseño gráfico y merch literario con una filosofía clara: "
     "LIVE DIFFERENT. "
@@ -470,7 +563,8 @@ class OllamaLlmAdapter(LlmPort):
         return await self._config.get_config()
 
     async def _chat(self, prompt: str, max_tokens: int = 2000, num_ctx: int = 2048,
-                    temperature: float = 0.7, system: str | None = None) -> str:
+                    temperature: float = 0.7, system: str | None = None,
+                    model: str | None = None) -> str:
         # BUG-2 FIX: num_ctx es ahora un parámetro por llamada.
         # Default 2048 para prompts cortos (analyze_book, refine_prompt) — libera ~600 MB VRAM.
         # generate_ideas pasa 6144: el análisis expandido + prompt puede superar 2000 tokens
@@ -481,12 +575,13 @@ class OllamaLlmAdapter(LlmPort):
         # Si no se especifica, cae al SYSTEM genérico por compatibilidad con cualquier llamador viejo.
         L   = _get_logger()
         cfg = await self._get_cfg()
+        _model = model or cfg.proposer_model or cfg.model
         headers = {"Content-Type": "application/json"}
         if cfg.token:
             headers["Authorization"] = f"Bearer {cfg.token}"
 
         body = {
-            "model": cfg.model,
+            "model": _model,
             "messages": [
                 {"role": "system", "content": system if system is not None else SYSTEM},
                 {"role": "user",   "content": prompt},
@@ -510,7 +605,7 @@ class OllamaLlmAdapter(LlmPort):
             "keep_alive": -1,  # mantener en VRAM — el worker llama unload_ollama() explícitamente al terminar
         }
 
-        L.info(f"Chat → modo={cfg.mode.value}  url={cfg.url}  model={cfg.model}  max_tokens={max_tokens}  temperature={temperature}")
+        L.info(f"Chat → modo={cfg.mode.value}  url={cfg.url}  model={_model}  max_tokens={max_tokens}  temperature={temperature}")
         L.debug(f"Prompt ({len(prompt)} chars): {prompt[:300]}...")
 
         import time
@@ -753,7 +848,9 @@ class OllamaLlmAdapter(LlmPort):
             chunks_analizados=chunks_analizados, cobertura_pct=cobertura_pct,
         )
 
-    async def generate_ideas(self, analysis: BookAnalysis, client_brief: str | None = None, blueprint=None, narrative_seeds_section: str | None = None, technical_section: str | None = None) -> list[DesignIdea]:
+    async def generate_ideas(self, analysis: BookAnalysis, client_brief: str | None = None, blueprint=None, narrative_seeds_section: str | None = None, technical_section: str | None = None, brief: dict | None = None) -> list[DesignIdea]:
+        cfg = await self._get_cfg()
+        _proposer_model = cfg.proposer_model or None  # FASE 2: qwen2.5:7b para el paso de ideas
         L = _get_logger()
         L.phase("GENERATE_IDEAS — Ollama")
         # BUG-1 FIX: usar getattr para campos nuevos (genero/epoca) que no existen
@@ -826,6 +923,81 @@ class OllamaLlmAdapter(LlmPort):
             L.info(f"Brief activo ({len(_effective_brief)} chars): {_effective_brief[:150]}")
         else:
             L.info("Sin brief de cliente — generando con criterio creativo libre")
+
+        # ── FASE 0 brain/diseño: brief estructurado (BriefSpec) ─────────────
+        # Aplicación MÍNIMA y sin riesgo: n_ideas (capa), mood (override de
+        # sistemas), tecnicas+vetos (whitelist / prohibiciones). angulos/
+        # positions/paleta solo se persisten y loguean pendientes (F2/F3).
+        _brief_n_target = 15  # default idéntico al contrato previo
+        _brief_tono     = None
+        _brief_paleta   = None
+        _brief_tec      = None
+        _brief_vetos    = None
+        _brief_angulos  = None
+        _brief_positions = None
+        if brief:
+            if isinstance(brief, dict):
+                _brief_n_target = brief.get("n_ideas") or _brief_n_target
+                _brief_tono     = brief.get("mood") or None
+                _brief_paleta   = brief.get("paleta") or None
+                _brief_tec      = brief.get("tecnicas") or None
+                _brief_vetos    = brief.get("vetos") or None
+                _brief_angulos  = brief.get("angulos") or None
+                _brief_positions = brief.get("positions") or None
+            _pending = []
+            if _brief_angulos:
+                # FASE 2: los ángulos del brief (subset canónico) restringen la
+                # rotación; etiquetas inválidas se dropean con warn, no fallan.
+                _valid_brief_angles = [a for a in _brief_angulos if canonical_angulo(a) == a]
+                if len(_valid_brief_angles) != len(_brief_angulos):
+                    L.warn(f"Brief F2: ángulos inválidos dropeados: {set(_brief_angulos) - set(_valid_brief_angles)}")
+                _brief_angulos = _valid_brief_angles or None
+                if _brief_angulos:
+                    L.info(f"Brief F2: rotación de ángulos restringida a {_brief_angulos}")
+            if _brief_positions:
+                _pending.append("positions→F3")
+            if _brief_paleta:
+                # FASE 2: paleta forzada (máx 4 hex validados por BriefSpec en el router).
+                L.info(f"Brief F2: paleta forzada → {_brief_paleta}")
+            if _brief_tono:
+                L.info(f"Brief F0: mood override de tono → {_brief_tono!r}")
+            if _pending:
+                L.info(f"Brief: campos persistidos, integración pendiente: {', '.join(_pending)}")
+            L.info(f"Brief: n_ideas objetivo = {_brief_n_target}")
+
+        # Restricciones estructurales del brief (whitelist de técnicas + vetos).
+        _structured_constraints = ""
+        if _brief_tec or _brief_vetos:
+            _c: list[str] = []
+            if _brief_tec:
+                _c.append(
+                    "TÉCNICAS DE ILUSTRACIÓN (usá SOLO estas, nada fuera de la lista): "
+                    + ", ".join(_brief_tec)
+                )
+            if _brief_vetos:
+                _c.append(
+                    "PROHIBIDO (NO incluyas NINGUNO de estos objetos/frases en ninguna idea): "
+                    + ", ".join(_brief_vetos)
+                )
+            _structured_constraints = (
+                "RESTRICCIONES DE COLECCIÓN (prioridad absoluta, están por encima "
+                "de cualquier otra directiva estética):\n" + "\n".join(_c) + "\n\n"
+            )
+            L.info(f"Brief F0: restricciones de colección activas ({len(_structured_constraints)} chars)")
+
+        # FASE 2: paleta del brief inyectada como colores forzados (trivial: solo
+        # restringe la paleta; si no es una lista de hex, se desactiva y se loguea).
+        _paleta_constraint = ""
+        if _brief_paleta:
+            _valid_hex = [c for c in _brief_paleta if isinstance(c, str) and c.startswith("#") and len(c) in (4, 7)]
+            if len(_valid_hex) == len(_brief_paleta) and _valid_hex:
+                _paleta_constraint = (
+                    "PALETA OBLIGATORIA (usá EXCLUSIVAMENTE estos colores en 'paleta' "
+                    "y 'prompt_en', no agregues otros): " + ", ".join(_valid_hex) + "\n\n"
+                )
+                L.info(f"Brief F2: paleta forzada inyectada ({len(_paleta_constraint)} chars)")
+            else:
+                L.warn(f"Brief F2: paleta descartada (hex inválidos): {_brief_paleta}")
 
         # FIX-RESEARCH: preparar sección de web research si está disponible
         research_section = ""
@@ -1224,7 +1396,7 @@ class OllamaLlmAdapter(LlmPort):
             # FIX v34: estrategia por lotes — genera 8 ideas primero, luego 7 más si es necesario.
             # v45: prompts orientados a composición de merch real (tipografía + jerarquía + textura)
             # v46: selector automático de tipos comerciales inyectado en el prompt
-            def _build_idea_prompt(n: int, exclude_nombres: list[str] = []) -> str:
+            def _build_idea_prompt(n: int, exclude_nombres: list[str] = [], angle_directives: str = "") -> str:
                 exclude_note = (
                     f"\n\nEXCLUYE estas ideas ya generadas (no las repitas): {', '.join(exclude_nombres)}"
                     if exclude_nombres else ""
@@ -1282,6 +1454,9 @@ class OllamaLlmAdapter(LlmPort):
                         f"Adapta el registro visual al tono específico de este libro, ni forzadamente oscuro ni forzadamente luminoso.\n"
                     )
 
+                _solo_este_libro_text = SOLO_ESTE_LIBRO + "\n" + _materia_prima_resumen(analysis_dict) + "\n"
+                _angle_section = angle_directives or _angle_directives_section(rotacion_angulos(n, _brief_angulos or None))
+
                 return f"""Eres el director creativo de MADWAYS — una marca de merch literario con la filosofía LIVE DIFFERENT.
 {_tono_warning}
 MADWAYS no hace souvenirs de libros. Hace piezas de colección para lectores que piensan diferente.
@@ -1302,6 +1477,7 @@ MADWAYS no hace souvenirs de libros. Hace piezas de colección para lectores que
 ✗ Cualquier idea que funcionaría IGUAL para un libro de terror, uno de filosofía y uno de fantasía
   — si la idea no usa un detalle ESPECÍFICO de ESTE libro, descártala
 
+{_solo_este_libro_text}
 ━━━ LO QUE SÍ PRODUCE MADWAYS (adaptado al tono real del libro) ━━━
 Para cualquier libro:
 ✓ Un objeto del libro con tanto significado específico que solo el lector lo entiende
@@ -1341,7 +1517,8 @@ REGLA: cada idea DEBE referenciar la semilla o el fragmento del MATERIAL que la 
 si no puedes citar de dónde sale, la idea es genérica y no vale.
 
 {composition_directive}
-{_v57_section}{brief_section}{research_section}{_technical_guide}
+{_v57_section}{brief_section}{_structured_constraints}{_paleta_constraint}{research_section}{_technical_guide}
+{_angle_section}
 MATERIAL DEL LIBRO (úsalo como fuente de energía, no como guión):
 {json.dumps(analysis_dict, ensure_ascii=False, separators=(',', ':'))}{exclude_note}
 
@@ -1401,6 +1578,9 @@ RESPONDE SOLO con array JSON de exactamente {n} objetos (sin texto extra, sin ma
 [
   {{
     "nombre": "máx 4 palabras — suena a drop de colección, no a título de ensayo",
+    "angulo": "UNA de las 8 etiquetas de brain-v2 (de la lista de arriba) — la que rige ESTA idea",
+    "tension": "1 frase: por qué sorprende o completa esta idea",
+    "angulo_detail": "1 línea: cómo se aplica el ángulo al objeto o especificidad de ESTE libro",
     "tipo": "categoría creativa ESPECÍFICA al tono de ESTE libro (2-4 palabras). NO uses estas etiquetas genéricas: 'objeto cargado', 'artefacto disidente', 'lámina anatómica perturbadora' a menos que el libro realmente lo justifique. Inventa la etiqueta que mejor describe EL TIPO VISUAL de ESTA idea: 'botánica narrativa', 'mapa fragmentado', 'retrato entrañable', 'gráfico de tensión', etc.",
     "descripcion": "2 oraciones: QUÉ se ve exactamente (objeto, técnica, detalle) + POR QUÉ genera tensión",
     "elemento_central": "el gráfico principal — objeto o figura con técnica e ilustración concretas",
@@ -1415,43 +1595,50 @@ RESPONDE SOLO con array JSON de exactamente {n} objetos (sin texto extra, sin ma
             # v59: voz creativa según el tono REAL del libro (calculado en analyze_book
             # a partir de la lectura completa) — antes se usaba siempre la misma voz
             # oscura/filosófica sin importar el contenido del libro.
-            _creative_system = build_creative_system(getattr(analysis, "tono_dominante", "") or "neutral")
+            # FASE 0: brief.mood sobreescribe el tono objetivo del system prompt.
+            _creative_tono = _brief_tono or (getattr(analysis, "tono_dominante", "") or "neutral")
+            _creative_system = build_creative_system(_creative_tono)
 
-            # Lote 1: primeras 8 ideas
+            # Lote 1: primeras 8 ideas (o n_ideas si el brief pide menos)
             # num_ctx ampliado a 12288 cuando hay semillas narrativas — el prompt crece ~1500 tokens
             # v59: ventana ampliada — los topes de analysis_dict subieron (más
             # personajes/situaciones/frases gracias a la lectura multi-fragmento),
             # así que el prompt de entrada es más largo que antes.
             _ctx_window = 14336 if _seeds_block else 10240
+            if _proposer_model:  # FASE 2: 7B no entra con 14336 en la RTX 6GB — cápalo
+                _ctx_window = min(_ctx_window, 8192)
+            _lote1_n    = min(8, _brief_n_target)  # FASE 0: n_ideas cap del brief
             items_1 = await self._validator.call_with_validation(
-                prompt        = _build_idea_prompt(8),
+                prompt        = _build_idea_prompt(_lote1_n),
                 expected_type = list,
-                max_tokens    = 3200,
+                max_tokens    = max(4200, _lote1_n * 650),
                 max_retries   = 3,
-                retry_suffix  = "\n\nIMPORTANTE: Responde ÚNICAMENTE con el array JSON de 8 objetos, sin cortar.",
+                retry_suffix  = f"\n\nIMPORTANTE: Responde ÚNICAMENTE con el array JSON de {_lote1_n} objetos, sin cortar.",
                 num_ctx       = _ctx_window,
                 temperature   = 0.97,  # v45: temperatura alta para máxima creatividad — el validator reintenta si el JSON falla
                 system        = _creative_system,
+                model         = _proposer_model,
             )
             if not isinstance(items_1, list):
                 items_1 = []
             L.info(f"Lote 1: {len(items_1)} ideas obtenidas")
 
-            # Lote 2: las 7 restantes, excluyendo las ya generadas
+            # Lote 2: las restantes del objetivo, excluyendo las ya generadas
             nombres_1   = [i.get("nombre", "") for i in items_1 if isinstance(i, dict)]
-            needed      = 15 - len(items_1)
+            needed      = _brief_n_target - len(items_1)
             items_2: list = []
             if needed > 0:
                 try:
                     items_2 = await self._validator.call_with_validation(
                         prompt        = _build_idea_prompt(needed, exclude_nombres=nombres_1),
                         expected_type = list,
-                        max_tokens    = max(1600, needed * 320),
+                        max_tokens    = max(2800, needed * 600),
                         max_retries   = 2,
                         retry_suffix  = f"\n\nIMPORTANTE: Responde ÚNICAMENTE con el array JSON de {needed} objetos, sin cortar.",
                         num_ctx       = _ctx_window,
                         temperature   = 0.85,  # FIX BUG-NEW-10: alta temp para creatividad
                         system        = _creative_system,
+                        model         = _proposer_model,
                     )
                     if not isinstance(items_2, list):
                         items_2 = []
@@ -1465,31 +1652,92 @@ RESPONDE SOLO con array JSON de exactamente {n} objetos (sin texto extra, sin ma
             # dropeamos dups sin depender del modelo.
             _raw_count = len(items)
             L.debug(f"DEDUP-MARKER debug, raw={_raw_count}")
-            items = _dedupe_ideas(items, 15)
+            items = _dedupe_ideas(items, _brief_n_target)
             L.info(f"Total ideas crudas: {_raw_count} → {len(items)} tras dedup")
-        with L.step("parse_ideas"):
+        with L.step("proposer_v2"):
             if not isinstance(items, list):
                 L.warn(f"Ideas parse: respuesta no es lista — tipo={type(items).__name__}")
                 return []
-            ideas = [
-                DesignIdea(
-                    nombre           = i.get("nombre",           ""),
-                    tipo             = i.get("tipo",             ""),
-                    descripcion      = i.get("descripcion",      ""),
-                    elemento_central = i.get("elemento_central", ""),
-                    paleta           = i.get("paleta",           []),
-                    # FIX: el LLM a veces devuelve prompt_en como lista (ej: array de strings)
-                    # cuando malinterpreta los corchetes del template. Forzar a str siempre.
-                    prompt_en        = " ".join(i["prompt_en"]) if isinstance(i.get("prompt_en"), list)
-                                       else str(i.get("prompt_en") or ""),
-                    negative_prompt  = " ".join(i["negative_prompt"]) if isinstance(i.get("negative_prompt"), list)
-                                       else str(i.get("negative_prompt") or ""),
-                    fuente_narrativa = i.get("fuente_narrativa", ""),
-                    composicion      = i.get("composicion",      ""),
-                )
-                for i in items
-                if isinstance(i, dict)
-            ]
+
+            # FASE 2 proposer v2 (brain-v2 §3.2 + §3.1c): el ángulo es obligatorio
+            # y validado. Parseo → best-of-K por slot con diversidad → fallback
+            # SIN_ANGULO. La selección (heteroagencia) vive en core/use_cases/
+            # proposer_v2.py (puro, espejado backend ↔ orchestrator).
+            corpus = _build_parroting_corpus(_genero_val)
+            criticados = [parse_candidate(i) for i in items if isinstance(i, dict)]
+            rotated = rotacion_angulos(_brief_n_target, _brief_angulos or None)
+            L.info(
+                f"Proposer v2: {len(criticados)} ideas crudas parseadas — "
+                f"corpus parroting={len(corpus)}, slots={_brief_n_target}, "
+                f"rotación=`{rotated[0] if rotated else '—'}…`"
+            )
+
+            # Genera 1 idea extra para un slot, con el ángulo objetivo forzado en
+            # el prompt (consigna específica) y excluyendo lo ya aceptado.
+            async def _propose_extra(slot_index: int, target_angle: str, nombres_vistos: list[str]):
+                try:
+                    dirs = _angle_directives_section([target_angle]) if target_angle else ""
+                    raw = await self._validator.call_with_validation(
+                        prompt        = _build_idea_prompt(1, exclude_nombres=nombres_vistos, angle_directives=dirs),
+                        expected_type = list,
+                        max_tokens    = 1600,
+                        max_retries   = 1,
+                        retry_suffix  = "\n\nIMPORTANTE: Responde ÚNICAMENTE con el array JSON de 1 objeto.",
+                        num_ctx       = _ctx_window,
+                        temperature   = 0.97,
+                        system        = _creative_system,
+                        model         = _proposer_model,
+                    )
+                    if isinstance(raw, list) and raw and isinstance(raw[0], dict):
+                        return parse_candidate(raw[0])
+                    return None
+                except Exception as e_slot:
+                    L.warn(f"Proposer v2: generación extra del slot {slot_index} falló (no crítico): {e_slot}")
+                    return None
+
+            accepted: list[DesignIdea] = []
+            batch_angulos: list[str] = []
+            total_retries = 0
+
+            for slot in range(_brief_n_target):
+                base = criticados[slot] if slot < len(criticados) else None
+                target_angle = rotated[slot] if slot < len(rotated) else ""
+                nombres_vistos = [a.nombre for a in accepted if a.nombre]
+                candidatos: list[DesignIdea] = []
+                intentos = 1 if base is not None else 0
+                if base is not None:
+                    candidatos.append(base)
+
+                # Best-of-K: hasta BEST_OF_K_ATTEMPTS candidatos evaluados por
+                # slot; si no aparecen candidatos válidos, se re-muestrea hasta
+                # MAX_SLOT_RETRIES (8) reintentos. Nunca se aborta el job.
+                while intentos < MAX_SLOT_RETRIES and len(candidatos) < BEST_OF_K_ATTEMPTS:
+                    extra = await _propose_extra(slot, target_angle, nombres_vistos)
+                    intentos += 1
+                    if extra is not None:
+                        candidatos.append(extra)
+                        if extra.nombre and extra.nombre not in nombres_vistos:
+                            nombres_vistos.append(extra.nombre)
+
+                elegido = refine_slot(candidatos, corpus, batch_angulos, _brief_angulos or None)
+                if elegido is None:
+                    L.warn(f"Proposer v2: slot {slot} sin candidatos generados — se omite")
+                    continue
+                # Normaliza etiquetas no canónicas (o el fallback SIN_ANGULO).
+                elegido.angulo = canonical_angulo(elegido.angulo) or SIN_ANGULO
+                accepted.append(elegido)
+                if elegido.angulo != SIN_ANGULO:
+                    batch_angulos.append(elegido.angulo)
+                total_retries += max(0, intentos - 1)
+                L.debug(f"Proposer v2: slot {slot} → '{elegido.nombre}' ángulo={elegido.angulo} (intentos={intentos})")
+
+            ideas = accepted
+            sin_n = sum(1 for i in ideas if i.angulo == SIN_ANGULO)
+            L.info(
+                f"Proposer v2: lote final {len(ideas)} ideas — SIN_ANGULO={sin_n} "
+                f"({(100.0 * sin_n / len(ideas)) if ideas else 0.0:.0f}%), "
+                f"reintentos_extra={total_retries}, ángulos={[i.angulo for i in ideas]}"
+            )
             L.ok(f"{len(ideas)} ideas generadas — tipos: {list({i.tipo for i in ideas})}")
         return ideas
 

@@ -162,9 +162,7 @@ class LayerCompositor:
             filters_applied.append("distressed_cloth")
 
         # ── Print asset: copia del hero procesado, fondo transparente ──────
-        print_asset = hero_img.copy()
-        if filters and filters.chiaroscuro:
-            print_asset = self._apply_chiaroscuro(print_asset)
+        print_asset = self._apply_production_filters_to_hero(hero_img, blueprint, filters_applied)
 
         # ── DataBlock editorial ────────────────────────────────────────────
         data_block_img = None
@@ -364,17 +362,7 @@ class LayerCompositor:
             layers.append("background_asset")
 
         # Hero procesado con filtros
-        filters = blueprint.filters if blueprint else None
-        processed = hero.copy()
-        if filters and filters.chiaroscuro:
-            processed = self._apply_chiaroscuro(processed)
-            filters_applied.append("chiaroscuro")
-        if filters and filters.halftone_overlay:
-            processed = self._apply_halftone(processed, dot_size=4)
-            filters_applied.append("halftone")
-        if filters and filters.noise_gradient:
-            processed = self._apply_noise_gradient(processed)
-            filters_applied.append("noise_gradient")
+        processed = self._apply_production_filters_to_hero(hero, blueprint, filters_applied)
 
         canvas = Image.alpha_composite(canvas, processed)
         layers.append("hero_centered")
@@ -400,11 +388,7 @@ class LayerCompositor:
             layers.append("background_asset")
 
         # ── 2. Hero procesado — ocupa zona inferior/central ────────────────
-        filters = blueprint.filters if blueprint else None
-        processed = hero.copy()
-        if filters and filters.chiaroscuro:
-            processed = self._apply_chiaroscuro(processed)
-            filters_applied.append("chiaroscuro")
+        processed = self._apply_production_filters_to_hero(hero, blueprint, filters_applied)
 
         # Escalar el hero al 75% y posicionarlo en la mitad inferior
         hero_size = int(size * 0.75)
@@ -470,11 +454,7 @@ class LayerCompositor:
         layers.append("dripping_typography")
 
         # ── 3. Hero procesado ENCIMA del texto — rompe sus bordes ─────────
-        filters = blueprint.filters if blueprint else None
-        processed = hero.copy()
-        if filters and filters.chiaroscuro:
-            processed = self._apply_chiaroscuro(processed)
-            filters_applied.append("chiaroscuro")
+        processed = self._apply_production_filters_to_hero(hero, blueprint, filters_applied)
 
         # Hero más grande que el área del texto para que lo rompa
         hero_size = int(size * 0.82)
@@ -510,14 +490,9 @@ class LayerCompositor:
         canvas = Image.new("RGBA", (size, size), (0, 0, 0, 0))
 
         # ── 1. Hero procesado a tamaño completo ───────────────────────────
-        filters = blueprint.filters if blueprint else None
-        processed = hero.copy()
-
         # Para full bleed: el hero ocupa todo el canvas
         # Aplicar textura de fondo del bloque SOBRE el hero (no detrás)
-        if filters and filters.chiaroscuro:
-            processed = self._apply_chiaroscuro(processed)
-            filters_applied.append("chiaroscuro")
+        processed = self._apply_production_filters_to_hero(hero, blueprint, filters_applied)
 
         canvas = Image.alpha_composite(canvas, processed)
         layers.append("hero_full_bleed")
@@ -563,11 +538,7 @@ class LayerCompositor:
             layers.append("background_asset")
 
         # ── 2. Hero en mitad superior (60%) ───────────────────────────────
-        filters = blueprint.filters if blueprint else None
-        processed = hero.copy()
-        if filters and filters.chiaroscuro:
-            processed = self._apply_chiaroscuro(processed)
-            filters_applied.append("chiaroscuro")
+        processed = self._apply_production_filters_to_hero(hero, blueprint, filters_applied)
 
         top_h    = int(size * 0.60)
         top_hero = processed.resize((size, top_h), Image.LANCZOS)
@@ -652,11 +623,7 @@ class LayerCompositor:
             layers.append("background_asset")
 
         # ── 2. Hero reducido y discreto — zona superior ────────────────────
-        filters = blueprint.filters if blueprint else None
-        processed = hero.copy()
-        if filters and filters.chiaroscuro:
-            processed = self._apply_chiaroscuro(processed)
-            filters_applied.append("chiaroscuro")
+        processed = self._apply_production_filters_to_hero(hero, blueprint, filters_applied)
 
         # Arte al 55% del canvas, centrado en la mitad superior
         hero_size = int(size * 0.55)
@@ -1113,6 +1080,25 @@ class LayerCompositor:
     # ══════════════════════════════════════════════════════════════════════
     # FILTROS DE PRODUCCIÓN
     # ══════════════════════════════════════════════════════════════════════
+
+    def _apply_production_filters_to_hero(
+        self, hero: Image.Image, blueprint, filters_applied: list,
+    ) -> Image.Image:
+        """Aplica los filtros de producción que actúan sobre el hero.
+        B6: halftone/noise_gradient solo llegaban a CENTERED_ICON; el resto de
+        modos y el print asset los ignoraban silenciosamente."""
+        filters = getattr(blueprint, "filters", None) if blueprint else None
+        processed = hero.copy()
+        if filters and filters.chiaroscuro and "chiaroscuro" not in filters_applied:
+            processed = self._apply_chiaroscuro(processed)
+            filters_applied.append("chiaroscuro")
+        if filters and filters.halftone_overlay and "halftone" not in filters_applied:
+            processed = self._apply_halftone(processed, dot_size=4)
+            filters_applied.append("halftone")
+        if filters and filters.noise_gradient and "noise_gradient" not in filters_applied:
+            processed = self._apply_noise_gradient(processed)
+            filters_applied.append("noise_gradient")
+        return processed
 
     def _apply_chiaroscuro(self, img: Image.Image) -> Image.Image:
         alpha = img.split()[3] if img.mode == "RGBA" else None

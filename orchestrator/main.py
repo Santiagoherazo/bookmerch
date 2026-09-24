@@ -48,6 +48,7 @@ OLLAMA_REMOTE_URL   = os.getenv("OLLAMA_REMOTE_URL",  "")
 OLLAMA_REMOTE_TOKEN = os.getenv("OLLAMA_REMOTE_TOKEN", "")
 COMFYUI_URL  = os.getenv("COMFYUI_URL",      "http://comfyui:18188")
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL",     "llama3.1:8b")
+OLLAMA_PROPOSER_MODEL = os.getenv("OLLAMA_PROPOSER_MODEL", "")  # FASE 2: modelo del paso proposer
 FLUX_MODEL   = os.getenv("FLUX_MODEL",       "flux1-schnell-Q4_K_S.gguf")
 REDIS_URL    = os.getenv("REDIS_URL",        "redis://redis:6379")
 OUTPUTS_DIR  = os.getenv("OUTPUTS_DIR",      "/app/outputs")
@@ -66,6 +67,7 @@ llm_config = RedisLlmConfigPort(
     default_config=OllamaConfig(
         url=OLLAMA_URL, token=OLLAMA_LOCAL_TOKEN,
         model=OLLAMA_MODEL, mode=LlmMode(LLM_DEFAULT_MODE),
+        proposer_model=OLLAMA_PROPOSER_MODEL,
     ),
     remote_url=OLLAMA_REMOTE_URL,
     remote_token=OLLAMA_REMOTE_TOKEN,

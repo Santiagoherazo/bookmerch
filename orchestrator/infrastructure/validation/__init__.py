@@ -155,6 +155,7 @@ class LlmResponseValidator:
         num_ctx: int = 2048,  # BUG-2 FIX: propagado desde el caller hasta _chat()
         temperature: float = 0.7,  # FIX BUG-NEW-10: temperatura configurable por tarea
         system: str | None = None,  # v59: system prompt por tarea (neutral para análisis, por tono para creatividad)
+        model: str | None = None,  # FASE 2: modelo para el paso proposer (OLLAMA_PROPOSER_MODEL)
     ) -> Any:
         """
         Llama a _chat() y valida la respuesta JSON.
@@ -177,7 +178,7 @@ class LlmResponseValidator:
         for attempt in range(1, max_retries + 1):
             current_prompt = prompt if attempt == 1 else (prompt + retry_suffix)
             try:
-                raw = await self._chat(current_prompt, max_tokens, num_ctx, temperature, system=system)
+                raw = await self._chat(current_prompt, max_tokens, num_ctx, temperature, system=system, model=model)
                 last_raw = raw
             except Exception as e:
                 logger.warning(f"  _chat falló en intento {attempt}: {type(e).__name__}: {e}")

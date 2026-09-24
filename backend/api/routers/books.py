@@ -7,9 +7,12 @@ necesidad de run_until_complete ni wrappers de thread.
 """
 
 from fastapi import APIRouter, UploadFile, File, HTTPException, Depends, Body
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator
 from typing import Optional as Opt
 from container import get_container, WebContainer as Container
+from config import settings
+from api.schemas.brief import BriefSpec, resolve_analyze_brief
+from core.use_cases.book_use_cases import DuplicateBookError, PipelineBusyError
 import logging
 
 logger = logging.getLogger(__name__)
@@ -20,6 +23,10 @@ MAX_UPLOAD_BYTES  = 50 * 1024 * 1024   # 50 MB hard limit
 WARN_UPLOAD_BYTES = 10 * 1024 * 1024   # 10 MB — aviso en logs
 ALLOWED_EXTENSIONS = {".pdf", ".txt"}
 MAX_QUEUE_FOR_LARGE = 3
+
+# D-G0-1 (FASE 1): tope del client_brief — constante de módulo (Pydantic reserva
+# los atributos con guión bajo inicial en la clase para private attrs).
+MAX_CLIENT_BRIEF_CHARS = 1000
 
 
 def _book_response(book) -> dict:
@@ -67,6 +74,9 @@ def _book_response(book) -> dict:
                 "negative_prompt":  i.negative_prompt,
                 # FIX v38-BAJO: incluir fuente_narrativa ausente en serialización
                 "fuente_narrativa": getattr(i, "fuente_narrativa", ""),
+                # FASE 0: salida ampliada opcional (brain-v2) — default vacío.
+                "angulo":           getattr(i, "angulo", ""),
+                "tension":          getattr(i, "tension", ""),
             }
             for i in book.ideas
         ],
@@ -141,19 +151,54 @@ async def upload_book(
             pass
 
     # FIX v37: usar execute_async para no bloquear el event loop de uvicorn
-    book = await c.upload_book.execute_async(content, file.filename)
+    # v72: dedup por SHA-256 — si el mismo PDF/TXT ya está subido, no se crea
+    # otra fila ni se re-analiza; se devuelve el libro previo (el frontend
+    # puede forzar regeneración con force_regenerate=true en /analyze).
+    try:
+        book = await c.upload_book.execute_async(content, file.filename)
+        deduplicated = False
+    except DuplicateBookError as dup:
+        book         = dup.book
+        deduplicated = True
+        logger.info(
+            f"Subida duplicada detectada (hash) — reutilizando book_id={book.id} "
+            f"filename={book.filename!r} status={book.status.value}"
+        )
     logger.info(f"Libro subido: {file.filename} ({file_mb:.1f} MB) — book_id={book.id}")
     return {
         "book_id":   book.id,
         "filename":  book.filename,
         "status":    book.status.value,
         "file_mb":   round(file_mb, 1),
+        "deduplicated": deduplicated,
     }
 
 
 class AnalyzeRequest(BaseModel):
     client_brief: Opt[str] = None
     force_regenerate: bool = False  # v58.1: ignora caché y genera análisis/ideas nuevas
+    brief: Opt[BriefSpec] = None    # FASE 0: brief estructurado (gate V2_BRIEF)
+
+    # D-G0-1 (FASE 1): el brief del cliente es texto plano — se normaliza en la
+    # frontera. Strip; vacío → None; máx 1000 chars; sin caracteres de control
+    # (\u0000 y controles C0 → 422 claro en vez de basura en DB/prompts).
+    @field_validator("client_brief")
+    @classmethod
+    def _normalizar_client_brief(cls, v):
+        if v is None:
+            return None
+        s = v.strip()
+        if not isinstance(s, str):
+            return None
+        if not s:
+            return None
+        if len(s) > MAX_CLIENT_BRIEF_CHARS:
+            raise ValueError(
+                f"client_brief no puede superar {MAX_CLIENT_BRIEF_CHARS} caracteres"
+            )
+        if any(ord(c) < 32 or ord(c) == 127 for c in s):
+            raise ValueError("client_brief no puede contener caracteres de control")
+        return s
 
 
 @router.post("/{book_id}/analyze", status_code=202)
@@ -168,17 +213,43 @@ async def analyze_book(
     un análisis y generación de ideas completamente nuevos, incluso si
     este mismo PDF ya fue analizado antes. Útil cuando las ideas anteriores
     no convencieron y se quiere un enfoque visual distinto.
+
+    FASE 0: body.brief (BriefSpec) se aplica SOLO si settings.v2_brief=True
+    (env V2_BRIEF=on). En OFF se ignora por completo → contrato idéntico.
     """
     try:
         book = await c.get_book.execute_async(book_id)
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e))
+    # Gate del brief estructurado (V2_BRIEF off = comportamiento previo).
+    _effective_brief = resolve_analyze_brief(
+        body.brief.model_dump() if body.brief else None,
+        settings.v2_brief,
+    )
+    if body.brief and _effective_brief is None:
+        logger.warning(
+            f"analyze {book_id}: brief estructurado recibido pero V2_BRIEF está en OFF — ignorado"
+        )
     try:
         # FIX v37: usar execute_async
         await c.trigger_analysis.execute_async(
             book_id,
             client_brief     = body.client_brief,
             force_regenerate = body.force_regenerate,
+            brief            = _effective_brief,
+        )
+    except PipelineBusyError:
+        # v73.3: lock global de pipeline — ya hay un análisis/generación en
+        # curso, no encolamos otro. 409 con el job que está ocupando el pipeline.
+        ocupante = await c.pipeline_lock.owner()
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code":      "PIPELINE_BUSY",
+                "active_id": ocupante,
+                "message":   f"Ya hay un análisis/generación en curso (job={ocupante}). "
+                              "Espera a que termine antes de iniciar otra operación.",
+            },
         )
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e))
@@ -187,6 +258,8 @@ async def analyze_book(
         "book_id": book_id,
         "has_brief": bool(body.client_brief),
         "force_regenerate": body.force_regenerate,
+        # FASE 0: reportar si el brief estructurado fue encolado o descartado por el gate.
+        "brief_accepted": bool(_effective_brief),
     }
 
 
@@ -239,7 +312,23 @@ async def more_ideas(
         book_id      = book_id,
         client_brief = body.client_brief,
     )
-    await c.job_repo.enqueue(job)
+    # v73.3: lock global de pipeline — rechazar 409 si hay otra operación activa.
+    if not await c.pipeline_lock.acquire(job.id):
+        ocupante = await c.pipeline_lock.owner()
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code":      "PIPELINE_BUSY",
+                "active_id": ocupante,
+                "message":   f"Ya hay un análisis/generación en curso (job={ocupante}). "
+                              "Espera a que termine antes de iniciar otra operación.",
+            },
+        )
+    try:
+        await c.job_repo.enqueue(job)
+    except Exception:
+        await c.pipeline_lock.release(job.id)
+        raise
     return {"status": "queued", "book_id": book_id, "current_ideas": len(book.ideas)}
 
 
@@ -294,7 +383,23 @@ async def generate_idea_variations(
         source_idea_index  = idea_index,
         n_variations       = n_variations,
     )
-    await c.job_repo.enqueue(job)
+    # v73.3: lock global de pipeline — rechazar 409 si hay otra operación activa.
+    if not await c.pipeline_lock.acquire(job.id):
+        ocupante = await c.pipeline_lock.owner()
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code":      "PIPELINE_BUSY",
+                "active_id": ocupante,
+                "message":   f"Ya hay un análisis/generación en curso (job={ocupante}). "
+                              "Espera a que termine antes de iniciar otra operación.",
+            },
+        )
+    try:
+        await c.job_repo.enqueue(job)
+    except Exception:
+        await c.pipeline_lock.release(job.id)
+        raise
     return {
         "status":          "queued",
         "book_id":         book_id,

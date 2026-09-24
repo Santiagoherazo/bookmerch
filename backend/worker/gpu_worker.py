@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import json
 import os
 import sys
 import time
@@ -41,6 +42,8 @@ from core.use_cases.blueprint_integration import (
     get_blueprint_context_for_refine,
 )
 from core.use_cases.layer_compositor import LayerCompositor as _LayerCompositor
+# FASE 1: única fuente de los nombres de categoría débil (idea_score los define).
+from core.use_cases.idea_score import _LOCALES_DEBILES
 
 REDIS_URL = os.getenv("REDIS_URL", "redis://redis:6379")
 LOG_DIR   = os.getenv("LOG_DIR",   "/logs")
@@ -111,8 +114,7 @@ def _metadata_fallback(analysis, filename: str) -> None:
 # (nombre normalizado + solapamiento de elemento_central) más una barra de
 # prompt mínimo, descartando con aviso para no entregar a la UI ideas que el
 # modelo repitió o escribió en 25-50 palabras (le faltan composición/detalle).
-_LOCALES_DEBILES = {"botánica narrativa", "gráfico de tensión", "retrato entrañable",
-                    "estampa editorial", "minimalismo geométrico", "botánica secreta"}
+# _LOCALES_DEBILES se importa de core.use_cases.idea_score (única fuente).
 
 
 def _central_overlap(a: str, b: str) -> float:
@@ -199,6 +201,66 @@ OLLAMA_URL   = os.getenv("OLLAMA_LOCAL_URL", "http://ollama:11434")
 COMFYUI_URL  = os.getenv("COMFYUI_URL",      "http://comfyui:18188")
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL",     "llama3.1:8b")
 
+# v72 — robustez del análisis: reintento único con backoff y rescate de
+# libros atascados en analyzing (el job murió y su key Redis expiró).
+_ANALYZE_RETRYABLE = (
+    httpx.ReadTimeout,
+    httpx.ConnectError,
+    httpx.RemoteProtocolError,
+    httpx.TimeoutException,
+    asyncio.TimeoutError,
+)
+_ANALYZE_RETRY_BACKOFF_S = 45.0
+# jobs ANALYZE que ya se reintentaron una vez (1 solo retry por proceso)
+_analyze_retried: set[str] = set()
+
+# Estados "en proceso" que pueden quedar huérfanos (job perdido + key expirada)
+_STUCK_STATUSES = {s.value for s in (
+    BookStatus.QUEUED, BookStatus.EXTRACTING,
+    BookStatus.ANALYZING, BookStatus.GENERATING_IDEAS,
+)}
+# un libro recién creado no se toca (evita carreras en el primer arranque)
+_STUCK_MIN_AGE_S = 600.0
+
+# v73.3 — maestro de tareas de teacher en background. Las tareas de evaluación
+# (Gemini/SelfTeacher) se lanzan como asyncio.create_task SUELTOS: si se quedan
+# corriendo cuando arranca el siguiente job (p.ej. una generación Flux), cargan
+# Ollama por encima de ComfyUI → RAM duplicada y OOM. Acá se registran para
+# drenarlas (esperarlas) ANTES de procesar el siguiente job.
+_TEACHER_TASKS: set[asyncio.Task] = set()
+
+
+def _spawn_teacher(coro) -> asyncio.Task:
+    """Lanza una corutina de teacher en background y la registra para drenarla."""
+    task = asyncio.create_task(coro)
+    _TEACHER_TASKS.add(task)
+    task.add_done_callback(_TEACHER_TASKS.discard)
+    return task
+
+
+async def _drain_teacher_tasks() -> None:
+    """Espera (con tope) las tareas de teacher pendientes. Debe llamarse al
+    inicio del procesamiento de cada job, antes de tocar Ollama o ComfyUI."""
+    pending = list(_TEACHER_TASKS)
+    if not pending:
+        return
+    L.info(f"Drenando {len(pending)} tarea(s) de teacher en background del job anterior — esperando...")
+    for t in pending:
+        try:
+            await asyncio.wait_for(t, timeout=120)
+        except Exception as _te:
+            L.debug(f"  Teacher task finalizada con excepción (no crítico): {_te}")
+    _TEACHER_TASKS.clear()
+
+# v73.3 — tipos de job que participan del lock global de pipeline. El worker
+# debe refrescar el TTL mientras los procesa y liberar el lock SOLO al
+# terminar por completo (done/error). En el reintento transitorio de ANALYZE
+# el lock NO se libera: el job se reencola y sigue siendo el mismo pipeline.
+_PIPELINE_JOB_TYPES = frozenset({
+    JobType.ANALYZE, JobType.MORE_IDEAS,
+    JobType.VARIATIONS, JobType.GENERATE,
+})
+
 
 # ══════════════════════════════════════════════════════════════════════════
 #  HANDLER — ANALYZE
@@ -207,6 +269,13 @@ OLLAMA_MODEL = os.getenv("OLLAMA_MODEL",     "llama3.1:8b")
 async def handle_analyze(job, c) -> None:
     book_id  = job.book_id
     job_ctx  = f"job={job.id} book={book_id}"
+
+    # v73: liberar RAM del host si ComfyUI quedó residente de un generate previo
+    # antes de que Ollama cargue qwen (evita el congelamiento por swap).
+    try:
+        await _ensure_comfyui_freed_before_llm("pre-ANALYZE")
+    except Exception as _ram_guard_err:
+        L.warn(f"Guard RAM pre-ANALYZE falló (no crítico): {_ram_guard_err}")
 
     # v58.4: session_id explícito por análisis — deja trazabilidad clara de que
     # cada libro arranca una sesión creativa propia, sin relación con análisis
@@ -335,7 +404,7 @@ async def handle_analyze(job, c) -> None:
                         from infrastructure.gemini import get_teacher as _get_gt_analysis
                         _gt_analysis = _get_gt_analysis()
                         if _gt_analysis:
-                            asyncio.create_task(_gt_analysis.evaluate_and_teach_analysis(
+                            _spawn_teacher(_gt_analysis.evaluate_and_teach_analysis(
                                 analysis_dict = _analysis_dict_for_teacher,
                                 titulo        = getattr(analysis, "titulo", ""),
                                 genero        = getattr(analysis, "genero", ""),
@@ -345,7 +414,7 @@ async def handle_analyze(job, c) -> None:
                         from infrastructure.self_teacher import get_self_teacher as _get_st_analysis
                         _st_analysis = _get_st_analysis()
                         if _st_analysis:
-                            asyncio.create_task(_st_analysis.evaluate_and_teach_analysis_self(
+                            _spawn_teacher(_st_analysis.evaluate_and_teach_analysis_self(
                                 analysis_dict = _analysis_dict_for_teacher,
                                 titulo        = getattr(analysis, "titulo", ""),
                                 genero        = getattr(analysis, "genero", ""),
@@ -434,6 +503,22 @@ async def handle_analyze(job, c) -> None:
         with L.step("llm_generate_ideas"):
             c.book_repo.update_status(book_id, BookStatus.GENERATING_IDEAS, progress=65)
             client_brief = getattr(job, "client_brief", None) or getattr(book, "client_brief", None)
+            # ── FASE 0: brief estructurado (BriefSpec) viajando en el job ──
+            # Aplicación MÍNIMA que no rompe el contrato: n_ideas/mood/tecnicas/
+            # vetos se aplican dentro de generate_ideas. angulos/positions/paleta
+            # solo se persisten y loguean como pendientes de F2/F3 (sin fallar).
+            structured_brief = getattr(job, "brief", None)
+            if structured_brief:
+                _pd = []
+                for _k in ("angulos", "positions", "paleta"):
+                    if structured_brief.get(_k):
+                        _pd.append(f"{_k}→{'F3' if _k == 'positions' else 'F2'}")
+                _applied = [k for k in ("n_ideas", "mood", "tecnicas", "vetos")
+                            if structured_brief.get(k)]
+                L.info(
+                    f"Brief estructurado (F0) detectado en job — aplicando: {_applied or 'ninguno'}; "
+                    f"pendiente de Fase 2/3: {_pd or 'ninguno'}"
+                )
             if client_brief:
                 L.info(f"Brief del cliente detectado ({len(client_brief)} chars) — personalizando ideas...")
             else:
@@ -533,13 +618,26 @@ async def handle_analyze(job, c) -> None:
             except Exception as _te:
                 L.warn(f"Cerebro técnico (ideas) falló (no crítico): {_te}")
 
-            ideas = await c.llm.generate_ideas(
-                analysis,
-                client_brief           = client_brief,
-                blueprint              = _live_blueprint,
-                narrative_seeds_section= _combined_seeds or None,
-                technical_section      = _technical_section_ideas or None,
-            )
+            # v72: cache hit completo → reutilizar LAS IDEAS cacheadas y saltar
+            # el LLM. Antes el caché solo ahorraba el análisis, pero generate_ideas
+            # se re-ejecutaba siempre (~20 min). El frontend llama con
+            # force_regenerate=true por defecto (ideas frescas), así que este
+            # tramo SOLO aplica a flujos con force=false: subidas duplicadas,
+            # recovery de libros colgados, scripts. Reusa el resultado textual.
+            if cache_hit and ideas:
+                L.ok(
+                    f"Cache hit COMPLETO — reutilizando {len(ideas)} ideas del hash "
+                    f"(force_regenerate=false) — sin llamada LLM"
+                )
+            else:
+                ideas = await c.llm.generate_ideas(
+                    analysis,
+                    client_brief           = client_brief,
+                    blueprint              = _live_blueprint,
+                    narrative_seeds_section= _combined_seeds or None,
+                    technical_section      = _technical_section_ideas or None,
+                    brief                  = structured_brief,  # FASE 0: brief estructurado
+                )
 
             # v58.6 — CAPA A: detección de intensidad ANTES de decidir el
             # profesor a usar. Esto se ejecuta siempre (es local, sin red),
@@ -578,11 +676,12 @@ async def handle_analyze(job, c) -> None:
                         from infrastructure.gemini import get_teacher as _get_gt
                         _gt = _get_gt()
                         if _gt and _gt._db._path.parent.exists():
-                            asyncio.create_task(_gt.evaluate_and_teach_ideas(
+                            _spawn_teacher(_gt.evaluate_and_teach_ideas(
                                 ideas_json = _ideas_json,
                                 genero     = getattr(analysis, "genero", ""),
                                 mood       = getattr(analysis, "mood", ""),
                                 titulo     = getattr(analysis, "titulo", ""),
+                                local_chat_fn = c.llm._chat,  # F4: fallback local ante 429/timeout
                             ))
                             L.info("GeminiTeacher: tarea de evaluación lanzada en background")
                     else:
@@ -591,7 +690,7 @@ async def handle_analyze(job, c) -> None:
                         from infrastructure.self_teacher import get_self_teacher as _get_st
                         _st = _get_st()
                         if _st:
-                            asyncio.create_task(_st.evaluate_and_teach_ideas_self(
+                            _spawn_teacher(_st.evaluate_and_teach_ideas_self(
                                 ideas_json = _ideas_json,
                                 genero     = getattr(analysis, "genero", ""),
                                 mood       = getattr(analysis, "mood", ""),
@@ -623,7 +722,7 @@ async def handle_analyze(job, c) -> None:
                             from infrastructure.gemini import get_teacher as _get_gt
                             _gt = _get_gt()
                             if _gt and _gt._db._path.parent.exists():
-                                asyncio.create_task(_gt.evaluate_and_teach_composition(
+                                _spawn_teacher(_gt.evaluate_and_teach_composition(
                                     ideas_with_composicion = _comp_data,
                                     genero                 = getattr(analysis, "genero", ""),
                                     titulo                 = getattr(analysis, "titulo", ""),
@@ -633,7 +732,7 @@ async def handle_analyze(job, c) -> None:
                             from infrastructure.self_teacher import get_self_teacher as _get_st_comp
                             _st_comp = _get_st_comp()
                             if _st_comp:
-                                asyncio.create_task(_st_comp.evaluate_and_teach_composition_self(
+                                _spawn_teacher(_st_comp.evaluate_and_teach_composition_self(
                                     ideas_with_composicion = _comp_data,
                                     genero                 = getattr(analysis, "genero", ""),
                                     titulo                 = getattr(analysis, "titulo", ""),
@@ -653,7 +752,7 @@ async def handle_analyze(job, c) -> None:
                         if _gt_combo:
                             for _idea_sample in ideas[:2]:
                                 if getattr(_idea_sample, "fuente_narrativa", "") and getattr(_idea_sample, "elemento_central", ""):
-                                    asyncio.create_task(_gt_combo.evaluate_and_teach_combinations(
+                                    _spawn_teacher(_gt_combo.evaluate_and_teach_combinations(
                                         idea_nombre      = _idea_sample.nombre,
                                         fuente_narrativa = _idea_sample.fuente_narrativa,
                                         elemento_central = _idea_sample.elemento_central,
@@ -667,7 +766,7 @@ async def handle_analyze(job, c) -> None:
                         if _st_combo:
                             for _idea_sample in ideas[:2]:
                                 if getattr(_idea_sample, "fuente_narrativa", "") and getattr(_idea_sample, "elemento_central", ""):
-                                    asyncio.create_task(_st_combo.evaluate_and_teach_combinations_self(
+                                    _spawn_teacher(_st_combo.evaluate_and_teach_combinations_self(
                                         idea_nombre      = _idea_sample.nombre,
                                         fuente_narrativa = _idea_sample.fuente_narrativa,
                                         elemento_central = _idea_sample.elemento_central,
@@ -760,6 +859,11 @@ async def handle_more_ideas(job, c) -> None:
     """Genera un nuevo lote de 15 ideas adicionales sobre el mismo libro analizado."""
     book_id = job.book_id
     job_ctx = f"job={job.id} book={book_id}"
+
+    try:
+        await _ensure_comfyui_freed_before_llm("pre-MORE_IDEAS")
+    except Exception as _ram_guard_err:
+        L.warn(f"Guard RAM pre-MORE_IDEAS falló (no crítico): {_ram_guard_err}")
 
     L.phase(f"MORE_IDEAS — {job_ctx}")
 
@@ -890,6 +994,11 @@ async def handle_variations(job, c) -> None:
     n_variations = getattr(job, "n_variations", 3) or 3
     job_ctx     = f"job={job.id} book={book_id} idea_index={idea_index}"
 
+    try:
+        await _ensure_comfyui_freed_before_llm("pre-VARIATIONS")
+    except Exception as _ram_guard_err:
+        L.warn(f"Guard RAM pre-VARIATIONS falló (no crítico): {_ram_guard_err}")
+
     L.phase(f"VARIATIONS — {job_ctx}")
 
     with L.step("validate_book_and_idea"):
@@ -931,7 +1040,7 @@ async def handle_variations(job, c) -> None:
                          for v in new_variations],
                         ensure_ascii=False
                     )
-                    asyncio.create_task(_gt_var.evaluate_and_teach_ideas(
+                    _spawn_teacher(_gt_var.evaluate_and_teach_ideas(
                         ideas_json = _var_json,
                         genero     = getattr(book.analysis, "genero", ""),
                         mood       = getattr(book.analysis, "mood", ""),
@@ -1141,7 +1250,7 @@ async def handle_generate(job, c) -> None:
                                 from infrastructure.gemini import get_teacher as _get_gt2
                                 _gt2 = _get_gt2()
                                 if _gt2:
-                                    asyncio.create_task(_gt2.evaluate_and_teach_refine(
+                                    _spawn_teacher(_gt2.evaluate_and_teach_refine(
                                         prompt_ollama = refined.get("prompt", ""),
                                         idea_nombre   = design.idea.nombre,
                                         idea_tipo     = design.idea.tipo,
@@ -1153,7 +1262,7 @@ async def handle_generate(job, c) -> None:
                                 from infrastructure.self_teacher import get_self_teacher as _get_st2
                                 _st2 = _get_st2()
                                 if _st2:
-                                    asyncio.create_task(_st2.evaluate_and_teach_refine_self(
+                                    _spawn_teacher(_st2.evaluate_and_teach_refine_self(
                                         prompt_ollama = refined.get("prompt", ""),
                                         idea_nombre   = design.idea.nombre,
                                         idea_tipo     = design.idea.tipo,
@@ -1437,6 +1546,86 @@ async def handle_generate(job, c) -> None:
             except Exception as e_svg:
                 L.warn(f"PrintSVG falló (no crítico): {e_svg}")
 
+        # ── Paso 4-D.5: ComplementPlan — reverso independiente (F3 B1) ────
+        front_art_path = None
+        plan_for_meta = None
+        with L.step("complement_plan"):
+            try:
+                _did_short_c = design_id[:12]
+                flux_cp_path = _Path(fname) if _Path(fname).is_absolute() else _Path(
+                    _outputs_dir, fname
+                )
+                _garment_cp = design.garment.value if design.garment else "tshirt"
+                plan = None
+                if flux_cp_path.exists():
+                    plan = await c.llm.plan_complements(
+                        render_image    = flux_cp_path.read_bytes(),
+                        garment         = _garment_cp,
+                        style           = design.style.value,
+                        analysis        = analysis,
+                        idea            = design.idea,
+                        diptych_hint    = blueprint.narrative_diptych.to_prompt_directive()
+                                         if (blueprint and getattr(blueprint, "narrative_diptych", None)) else "",
+                        typography_hint = blueprint.typography.to_prompt_directive()
+                                         if (blueprint and getattr(blueprint, "typography", None)) else "",
+                    )
+                plan_for_meta = plan.to_dict() if plan else None
+
+                # Arte independiente del frente según el plan (CROP / GENERATE / fallback)
+                if plan and plan.front_design and plan.front_design.strategy.value != "none":
+                    from core.use_cases.front_art import crop_front_art
+
+                    if plan.front_design.strategy.value == "generate" and plan.front_design.generate_hint:
+                        try:
+                            _fname_front = await c.flux.generate(
+                                prompt     = plan.front_design.generate_hint,
+                                negative   = negative,
+                                width      = job.width,
+                                height     = job.height,
+                                design_dir = _design_dir,
+                            )
+                            _front_cand = _Path(_fname_front) if _Path(_fname_front).is_absolute() else _Path(
+                                _outputs_dir, _fname_front
+                            )
+                            if _front_cand.exists():
+                                front_art_path = _front_cand
+                        except Exception as _genf:
+                            L.warn(f"complement_plan: GENERATE falló ({_genf}) — degradando a CROP")
+
+                    if not front_art_path:
+                        _front_bytes = await asyncio.get_running_loop().run_in_executor(
+                            None,
+                            lambda: crop_front_art(
+                                flux_bytes = flux_cp_path.read_bytes(),
+                                crop_hint  = plan.front_design.crop_hint or "",
+                            ),
+                        )
+                        front_art_path = _design_dir / f"front_art_{_did_short_c}.png"
+                        front_art_path.write_bytes(_front_bytes)
+                        try:
+                            c.storage.save_bytes(
+                                f"{design_id}/front_art_{_did_short_c}.png",
+                                _front_bytes,
+                                content_type="image/png",
+                            )
+                        except Exception:
+                            pass
+
+                _update_cp = getattr(c.design_repo, "update_result_complement", None)
+                if _update_cp and callable(_update_cp):
+                    _update_cp(
+                        design_id,
+                        plan_for_meta or {},
+                        f"{design_id}/front_art_{_did_short_c}.png" if front_art_path else "",
+                    )
+                L.ok(
+                    f"ComplementPlan OK — front_strategy="
+                    f"{plan.front_design.strategy.value if plan and plan.front_design else 'none'} "
+                    f"front_art={'yes' if front_art_path else 'no'}"
+                )
+            except Exception as e_cp2:
+                L.warn(f"complement_plan falló (no crítico) — reverso usa arte completo: {e_cp2}")
+
         # ── Paso 4-E: compositor MADWAYS — mockup real sobre prenda ─────
         with L.step("madways_compositor"):
             try:
@@ -1480,7 +1669,7 @@ async def handle_generate(job, c) -> None:
                 composed_front = await loop.run_in_executor(
                     None,
                     lambda: compose_madways_mockup(
-                        design_path=flux_path,
+                        design_path=str(front_art_path) if front_art_path else flux_path,
                         color_hex=garment_color,
                         garment=garment_val,
                         position="back_center",
@@ -1631,6 +1820,80 @@ def _restart_comfyui_container() -> bool:
         return False
 
 
+def _comfyui_rss_bytes() -> int:
+    """RSS del contenedor ComfyUI leído por el socket de Docker (0 si no legible).
+
+    v73 — antes de cualquier paso LLM hay que saber si ComfyUI sigue residente
+    en RAM del host: con --lowvram retiene ~4.5-7.5 GB aunque esté ocioso, y si
+    un modelo de Ollama se carga encima el host entra en swap y se congela.
+    """
+    import socket as _sock
+    _sock_path = _Path("/var/run/docker.sock")
+    if not _sock_path.exists():
+        return 0
+    _req = (
+        "GET /containers/bookmerch-comfyui/stats?stream=false HTTP/1.1\r\n"
+        "Host: docker\r\n"
+        "Connection: close\r\n"
+        "\r\n"
+    )
+    try:
+        _s = _sock.socket(_sock.AF_UNIX, _sock.SOCK_STREAM)
+        _s.settimeout(20)
+        _s.connect(str(_sock_path))
+        _s.sendall(_req.encode("utf-8"))
+        _buf = b""
+        while True:
+            _chunk = _s.recv(65536)
+            if not _chunk:
+                break
+            _buf += _chunk
+        _s.close()
+        _head, _sep, _body = _buf.partition(b"\r\n\r\n")
+        if not _sep or int(_head.split(b" ", 2)[1]) != 200:
+            return 0
+        _j = json.loads(_body)
+        return int(_j.get("memory_stats", {}).get("usage", 0) or 0)
+    except Exception:
+        return 0
+
+
+# v73: ComfyUI se considera "residente" (pesado en RAM del host) por encima de 1.5 GiB.
+# Tras cargar Flux o tras arrancar pesa bastante más; en reposo puro pesa ~0.5 GiB.
+_COMFYUI_RSS_IDLE_LIMIT = 1536 * 1024 * 1024
+_COMFYUI_FREED_POLL_S   = 90
+
+
+async def _ensure_comfyui_freed_before_llm(ctx: str = "") -> None:
+    """v73 — ANTES de un paso LLM (Ollama): si ComfyUI está residente en RAM del
+    host, reiniciar el contenedor para liberarla. Es la protección contra el
+    congelamiento por swap cuando qwen/u otros modelos se cargan encima de un
+    ComfyUI ocioso pero residente. El orquestador no tiene docker.sock; este
+    guard del worker (que sí lo tiene) cierra ese hueco.
+    """
+    _rss = _comfyui_rss_bytes()
+    if _rss == 0:
+        L.debug(f"ComfyUI RSS no legible o contenedor caído ({ctx}) — sin restart")
+        return
+    if _rss < _COMFYUI_RSS_IDLE_LIMIT:
+        L.info(f"ComfyUI RSS={_rss / 1024 / 1024:.0f} MiB — ya liberado, sin restart ({ctx})")
+        return
+    L.warn(
+        f"ComfyUI residente ({_rss / 1024 / 1024:.0f} MiB RSS) — reiniciando "
+        f"antes del paso LLM ({ctx})"
+    )
+    if not _restart_comfyui_container():
+        L.warn("No se pudo reiniciar ComfyUI — prosiguiendo con precaución (riesgo RAM)")
+        return
+    _deadline = time.monotonic() + _COMFYUI_FREED_POLL_S
+    while time.monotonic() < _deadline:
+        await asyncio.sleep(5)
+        if _comfyui_rss_bytes() < _COMFYUI_RSS_IDLE_LIMIT:
+            L.ok(f"ComfyUI liberado tras restart ({ctx})")
+            return
+    L.warn(f"ComfyUI aún residente tras restart ({ctx}) — prosiguiendo")
+
+
 # ══════════════════════════════════════════════════════════════════════════
 #  ESPERAR SETUP DEL DOWNLOADER
 # ══════════════════════════════════════════════════════════════════════════
@@ -1729,6 +1992,85 @@ async def wait_for_setup(c) -> None:
 #  MAIN LOOP
 # ══════════════════════════════════════════════════════════════════════════
 
+async def _recover_stuck_books(c, r) -> int:
+    """Reencola libros cuyo job se perdió y quedaron en estado intermedio.
+
+    v72 — caso real (Kamasutra 2026-09-22): un job ANALYZE cuyo worker murió
+    deja el book en 'analyzing'; la key Redis del job ('bookmerch:job:*')
+    expira a los 3600s (_PROCESSING_TTL) y job_recovery (que solo mira Redis)
+    ya no lo encuentra al arrancar → libro atascado para siempre.
+
+    Fix: además de escanear Redis, consultar la DB por libros con estado
+    en curso (queued/extracting/analyzing/generating_ideas) que NO tengan
+    ningún job vivo en Redis y sean mayores a _STUCK_MIN_AGE_S → reencolar
+    un ANALYZE nuevo (la caché de content_hash hace el re-proceso rápido
+    si el libro ya se analizó). Devuelve cuántos recuperó.
+    """
+    import json as _json_recovery
+    import uuid as _uuid_recovery
+    from core.domain.entities import GpuJob, JobType as _JobType
+    from infrastructure.redis import _job_to_dict
+
+    recovered = 0
+    try:
+        # book_ids que tienen un job vivo (cualquier estado) en Redis
+        JOB_PREFIX = "bookmerch:job:"
+        active_bids: set[str] = set()
+        cursor = 0
+        while True:
+            cursor, keys = r.scan(cursor, match=f"{JOB_PREFIX}*", count=200)
+            for key in keys:
+                raw = r.get(key)
+                if not raw:
+                    continue
+                try:
+                    active_bids.add(_json_recovery.loads(raw).get("book_id"))
+                except Exception:
+                    continue
+            if cursor == 0:
+                break
+
+        now = time.time()
+        for b in c.book_repo.find_all():
+            if b.status.value not in _STUCK_STATUSES:
+                continue
+            if b.id in active_bids:
+                continue
+            # clamp: timestamps futuros (clock skew) → age=0 → nunca se tocan
+            age = max(0.0, (now - b.created_at) if b.created_at else 0.0)
+            if age < _STUCK_MIN_AGE_S:
+                continue
+            job = GpuJob(
+                id           = str(_uuid_recovery.uuid4()),
+                type         = _JobType.ANALYZE,
+                book_id      = b.id,
+            )
+            r.set(f"{JOB_PREFIX}{job.id}", _json_recovery.dumps(_job_to_dict(job)))
+            r.rpush("gpu:queue", job.id)
+            # v73.3: el lock global queda tomado por el NUEVO job id. Si era el
+            # mismo pipeline que estaba activo (crash del worker), lo rebindea;
+            # si el lock expiró, lo retoma — el análisis recuperado manda.
+            try:
+                await c.pipeline_lock.force_set(job.id)
+            except Exception as _pl:
+                L.warn(f"  No se pudo rebindear pipeline lock (no crítico): {_pl}")
+            try:
+                c.book_repo.update_status(b.id, BookStatus.QUEUED, 0)
+            except Exception as _db_err:
+                L.warn(f"  No se pudo resetear status de {b.id}: {_db_err}")
+            recovered += 1
+            L.warn(
+                f"  Libro atascado recuperado: {b.id} ({b.filename} — "
+                f"status={b.status.value} age≈{age/60:.0f}min) — reencolando ANALYZE"
+            )
+        if recovered:
+            L.warn(f"Stuck-books recovery: {recovered} libro(s) reencolado(s)")
+        return recovered
+    except Exception as e:
+        L.warn(f"Stuck-books recovery: falló el escaneo (no crítico): {e}")
+        return 0
+
+
 async def main():
     L.header("BookMerch GPU Worker")
     L.info(f"Log completo en: {L.log_file_path()}")
@@ -1815,6 +2157,12 @@ async def main():
                         _r_recovery.rpush(QUEUE_KEY, job_id)
                         queued_ids.add(job_id)
                         recovered += 1
+                        # v73.3: rebindear el lock global al job reencolado —
+                        # era el pipeline activo durante el crash del worker.
+                        try:
+                            await c.pipeline_lock.force_set(job_id)
+                        except Exception:
+                            pass
                         L.info(f"  Job huérfano reencolado: {job_id} (type={job_data.get('type')} prev_status={status})")
                 if cursor == 0:
                     break
@@ -1823,6 +2171,26 @@ async def main():
                 L.warn(f"Job recovery: {recovered} job(s) huérfano(s) reencolado(s)")
             else:
                 L.ok("Job recovery: no hay jobs huérfanos")
+
+            # v72: además de jobs huérfanos en Redis, rescatar libros cuyo job
+            # ya expiró (key del job perdida tras >3600s) y quedaron en
+            # queued/extracting/analyzing/generating_ideas sin job vivo.
+            recovered += await _recover_stuck_books(c, _r_recovery)
+
+            # v73.3: sanity del pipeline lock tras el recovery. Si quedó un
+            # lock cuya clave de job ya no existe y la cola está vacía, era
+            # basura de un crash → limpiarlo para no bloquear la app 90 min.
+            try:
+                if await c.pipeline_lock.is_busy():
+                    owner_id = await c.pipeline_lock.owner()
+                    owner_job = await c.job_repo.find_by_id_async(owner_id) if owner_id else None
+                    qlen = await c.job_repo.queue_length()
+                    if not owner_job and qlen == 0:
+                        await c.pipeline_lock.force_clear()
+                    elif owner_job:
+                        L.info(f"  Pipeline lock vigente para job={owner_id} (hay job que lo avala)")
+            except Exception as e:
+                L.warn(f"Pipeline lock sanity: no se pudo validar — {e}")
         except Exception as e:
             L.warn(f"Job recovery: no se pudo verificar (Redis no disponible): {e}")
 
@@ -1872,6 +2240,21 @@ async def main():
             idle_count = 0
             L.info(f"Job recibido — type={job.type.value} id={job.id}")
 
+            # v73.3: refresh del lock global de pipeline. El TTL del acquire (90
+            # min) cubre hasta el peor job, pero si el worker está procesando este
+            # job, el lock debe seguir válido mientras tanto. Compare-and-expire:
+            # solo extiende si el poseedor actual es este mismo job.
+            if job.type in _PIPELINE_JOB_TYPES:
+                try:
+                    await c.pipeline_lock.refresh(job.id)
+                except Exception as _rl:
+                    L.warn(f"  No se pudo refrescar el pipeline lock: {_rl}")
+
+            # v73.3: drenar tareas de teacher en background pendientes del job
+            # anterior ANTES de empezar el siguiente (evita cargas de Ollama
+            # encima de Flux y procesos en segundo plano que quedan activos).
+            await _drain_teacher_tasks()
+
             # v61-FIX (auditoría, crítico #1): antes esto solo contaba
             # jobs_done/jobs_failed en memoria del proceso — el estado en
             # Redis se quedaba en "processing" para siempre (sin TTL),
@@ -1886,6 +2269,30 @@ async def main():
                     await handle_analyze(job, c)
                     jobs_done += 1
                     await c.job_repo.update_job_status(job.id, "done", ttl_seconds=86400)
+                except _ANALYZE_RETRYABLE as e:
+                    # v72: reintento único con backoff para errores transitorios
+                    # de red/RPC (ReadTimeout 1200s vs jobs de 22 min). Un error
+                    # hard (RuntimeError de datos, etc.) NO entra acá → error real.
+                    if job.id not in _analyze_retried:
+                        _analyze_retried.add(job.id)
+                        try:
+                            c.book_repo.update_status(job.book_id, BookStatus.QUEUED, 0)
+                        except Exception as _rs:
+                            L.warn(f"  No se pudo resetear {job.book_id} a queued: {_rs}")
+                        raw = _r_hb.get(f"bookmerch:job:{job.id}")
+                        if raw:
+                            d = json.loads(raw)
+                            d["status"] = "queued"
+                            _r_hb.set(f"bookmerch:job:{job.id}", json.dumps(d))
+                            _r_hb.rpush("gpu:queue", job.id)
+                        L.warn(
+                            f"ANALYZE transitorio ({type(e).__name__}: {str(e)[:120]}) — "
+                            f"reintento único en {_ANALYZE_RETRY_BACKOFF_S:.0f}s (job={job.id})"
+                        )
+                        await asyncio.sleep(_ANALYZE_RETRY_BACKOFF_S)
+                        continue
+                    jobs_failed += 1
+                    await c.job_repo.update_job_error(job.id, str(e))
                 except Exception as e:
                     jobs_failed += 1
                     await c.job_repo.update_job_error(job.id, str(e))
@@ -1917,6 +2324,15 @@ async def main():
                 L.warn(f"Tipo de job desconocido: {job.type!r} — descartando")
                 await c.job_repo.update_job_error(job.id, f"tipo de job desconocido: {job.type!r}")
 
+            # v73.3: liberar el lock global de pipeline SOLO al terminar este
+            # job por completo. En el reintento transitorio de ANALYZE (continue
+            # arriba) no llegamos acá → el lock permanece (el job está vivo).
+            if job.type in _PIPELINE_JOB_TYPES:
+                try:
+                    await c.pipeline_lock.release(job.id)
+                except Exception as _rr:
+                    L.warn(f"  No se pudo liberar el pipeline lock: {_rr}")
+
             L.debug(f"Jobs completados: {jobs_done} | fallidos: {jobs_failed}")
 
         except KeyboardInterrupt:
@@ -1931,6 +2347,17 @@ async def main():
                 f"ERROR no capturado en loop principal: {type(e).__name__}: {e}",
                 exc=e,
             )
+            # v73.3: si un error escapó a mitad de un job de pipeline, intentar
+            # liberar su lock para no dejar el pipeline bloqueando 90 min.
+            try:
+                _jb = locals().get("job")
+                if _jb is not None and _jb.type in _PIPELINE_JOB_TYPES:
+                    try:
+                        await c.pipeline_lock.release(_jb.id)
+                    except Exception:
+                        pass
+            except Exception:
+                pass
             L.warn("Reintentando en 2s...")
             await asyncio.sleep(2)
 

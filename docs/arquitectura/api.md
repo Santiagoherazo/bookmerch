@@ -38,6 +38,50 @@ description: Referencia completa de endpoints del backend
 | POST | `/api/books/{book_id}/ideas/{idea_index}/variations` | Genera variaciones de una idea (`202`) |
 | GET | `/api/books` | Lista libros |
 
+### `POST /api/books/{book_id}/analyze` — AnalyzeRequest v2 (FASE 0)
+
+Body JSON (todos los campos opcionales; el payload mínimo `{}` sigue siendo válido):
+
+| Campo | Tipo | Default | Notas |
+|---|---|---|---|
+| `client_brief` | `string` | `null` | Brief libre del cliente (sin cambios) |
+| `force_regenerate` | `bool` | `false` | Ignora caché y regenera (v58.1) |
+| `brief` | `BriefSpec` | `null` | **FASE 0** — brief estructurado (ver abajo) |
+
+`BriefSpec` (`api/schemas/brief.py`): `n_ideas` (int, 4..12, override del default 15),
+`mood` (string, tono objetivo), `paleta` (2-4 hex), `tecnicas` (≤5, whitelist),
+`angulos` (subset de las 8 etiquetas cerradas de brain-v2), `vetos` (≤12, prohibiciones),
+`positions` (≤6, posiciones de prenda).
+
+- **Validación Pydantic estricta**: campos fuera de límite o `angulos` fuera de la
+  lista cerrada → `422` con `detail` claro.
+- **Gate `V2_BRIEF`** (`config.Settings.v2_brief`, env del compose, default `off`):
+  - `off` → `brief` se ignora por completo: pipeline idéntico al contrato previo
+    (regresión garantizada; la respuesta solo suma el campo aditivo `brief_accepted`).
+  - `on` → `brief` viaja en el `GpuJob` hasta `generate_ideas`. Aplicación mínima:
+    `n_ideas` (capa de conteo), `mood` (override del system prompt por `tono_dominante`),
+    `tecnicas` + `vetos` (secciones de restricción en el prompt). `angulos`/`positions`/
+    `paleta` se persisten y loguean como *pendiente de F2/F3* sin fallar.
+
+Respuesta `202`:
+
+```json
+{"status":"queued","book_id":"…","has_brief":false,"force_regenerate":false,"brief_accepted":true}
+```
+
+`brief_accepted` es FASE 0 (aditivo). Igual a `false` si no hay brief o si el gate está off.
+
+### `GET /api/books/{book_id}/status` — salida de ideas (FASE 0)
+
+Cada objeto de `ideas[]` incluye, además de los campos previos
+(`nombre`, `tipo`, `descripcion`, `elemento_central`, `paleta`, `prompt_en`,
+`negative_prompt`, `fuente_narrativa`, `composicion`), dos campos nuevos:
+`angulo` y `tension` (defaults `""`). Hoy el LLM no está forzado a emitirlos
+(eso es F2); si los emite, se persisten en DB, Redis y caché sin romper nada.
+
+Cruce con brain-v2 (`docs/cambios/sesiones/brain-v2.md`): `angulo`→F2
+(rotación/inyección por idea), `positions`→F3 (uso visual en la prenda).
+
 ---
 
 ## Diseños — `/api/designs`

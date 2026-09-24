@@ -78,37 +78,59 @@ class VramManager:
         except Exception:
             return 0
 
+    async def _ollama_loaded_models(self) -> list[str]:
+        """Nombres de los modelos REALMENTE cargados en /api/ps."""
+        try:
+            async with httpx.AsyncClient(timeout=5.0) as c:
+                data = (await c.get(f"{self._ollama_url}/api/ps")).json()
+            return [m.get("model") or m.get("name") for m in data.get("models", [])]
+        except Exception:
+            return []
+
     async def unload_ollama(self, ctx: str = "") -> None:
         label = f"unload_ollama{' — ' + ctx if ctx else ''}"
 
-        vram_already_free = await self._ollama_vram_mb()
-        if vram_already_free == 0:
-            L.debug(f"Ollama ya sin modelo en VRAM — skip unload ({label})")
+        # v73.2 FIX (CORE): descargar TODOS los modelos realmente cargados, no
+        # solo self._ollama_model. El análisis carga qwen2.5:7b mientras
+        # OLLAMA_MODEL dice llama3.2:3b → keep_alive=0 sobre un modelo que no
+        # está en RAM dejaba a qwen residente → Flux generaba encima → OOM.
+        loaded = await self._ollama_loaded_models()
+        if not loaded:
+            L.debug(f"Ollama ya sin modelo en RAM — skip unload ({label})")
             return
 
-        L.info(f"Descargando Ollama de VRAM... ({label})")
+        L.info(f"Descargando de RAM/VRAM: {loaded}  ({label})")
 
-        for attempt in range(3):
-            try:
-                async with httpx.AsyncClient(timeout=20.0) as c:
-                    await c.post(
-                        f"{self._ollama_url}/api/generate",
-                        json={"model": self._ollama_model, "keep_alive": 0, "prompt": "", "stream": False},
-                    )
-                L.debug(f"  keep_alive=0 enviado (intento {attempt + 1})")
-            except Exception as e:
-                L.warn(f"  unload_ollama intento {attempt + 1}: {type(e).__name__}: {e}")
+        for model in loaded:
+            for attempt in range(3):
+                try:
+                    async with httpx.AsyncClient(timeout=20.0) as c:
+                        await c.post(
+                            f"{self._ollama_url}/api/generate",
+                            json={"model": model, "keep_alive": 0, "prompt": "", "stream": False},
+                        )
+                    L.debug(f"  keep_alive=0 enviado para {model} (intento {attempt + 1})")
+                except Exception as e:
+                    L.warn(f"  unload {model} intento {attempt + 1}: {type(e).__name__}: {e}")
 
-            await asyncio.sleep(1)
-            vram_mb = await self._ollama_vram_mb()
-            if vram_mb == 0:
-                L.ok(f"Ollama descargado de VRAM (intento {attempt + 1})")
-                return
-            L.info(f"  Ollama aun usa {vram_mb} MB VRAM — reintentando...")
+                await asyncio.sleep(1)
+                remaining = await self._ollama_loaded_models()
+                if model not in remaining:
+                    L.ok(f"  {model} descargado (intento {attempt + 1})")
+                    break
+                L.info(f"  {model} aun cargado — reintentando...")
 
-        L.warn("Ollama no confirmo liberacion de VRAM tras 3 intentos — continuando")
+        L.debug(f" Ollama tras unload: {await self._ollama_loaded_models()}")
 
-    async def unload_flux(self, ctx: str = "") -> None:
+    async def unload_flux(self, ctx: str = "") -> bool:
+        """Descarga Flux/ComfyUI de VRAM. Devuelve True solo si se CONFIRMA
+        VRAM libre; False si el estado es desconocido o la GPU sigue ocupada.
+
+        v73 — un ComfyUI que no responde NO implica VRAM libre: puede estar
+        colgado PERO residente en VRAM/RAM. Asumir lo contrario era la causa de
+        que Ollama cargara a ciegas sobre la GPU ocupada y el host entrara en
+        swap (congelamiento). El estado desconocido se reporta como no-libre.
+        """
         label = f"unload_flux{' — ' + ctx if ctx else ''}"
         L.info(f"Descargando Flux de VRAM... ({label})")
 
@@ -126,21 +148,33 @@ class VramManager:
             await asyncio.sleep(1)
             v = await self._vram_status()
             if v["source"] == "unavailable":
-                L.warn("  ComfyUI no responde — asumiendo VRAM libre")
-                return
+                L.warn(
+                    "  ComfyUI NO responde y no se puede leer VRAM — estado "
+                    "DESCONOCIDO. NO se asume libre (v73): el contenedor puede "
+                    "seguir residente. Si el worker tiene docker.sock, reiniciará "
+                    "ComfyUI antes del paso LLM."
+                )
+                return False
             if v["free_mb"] > 4000:
                 L.ok(f"Flux descargado de VRAM (intento {attempt + 1}) — {v['free_mb']} MB libres")
-                return
+                return True
             L.info(f"  VRAM aun baja: {v['free_mb']} MB libres — reintentando descarga...")
 
         v = await self._vram_status()
-        L.warn(f"Flux puede seguir en VRAM — {v['free_mb']} MB libres — procediendo con precaucion")
+        L.warn(f"Flux puede seguir en VRAM — {v['free_mb']} MB libres — NO se confirma liberación")
+        return False
 
     async def ensure_ollama(self, ctx: str = "") -> None:
         """Libera Flux (si hace falta) y deja la GPU lista para Ollama."""
         L.info(f"Preparando GPU para Ollama {('— ' + ctx) if ctx else ''}...")
-        await self.unload_flux(ctx)
+        ok = await self.unload_flux(ctx)
         await self._log_vram("pre-Ollama")
+        if not ok:
+            L.warn(
+                "VRAM NO confirmada libre — Ollama podría cargar sobre GPU/RAM "
+                "ocupada. El worker (v73) ya reinició ComfyUI si estaba "
+                "residente; continuando de todos modos, pero con riesgo acotado."
+            )
         await self._gpu_state.set_owner(GpuOwner.OLLAMA)
 
     async def ensure_flux(self, ctx: str = "") -> None:

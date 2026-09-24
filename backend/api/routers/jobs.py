@@ -3,6 +3,7 @@
 from fastapi import APIRouter, HTTPException, Depends
 from pydantic import BaseModel
 from container import get_container, WebContainer as Container
+from api.dependencies import admin_required
 
 router = APIRouter(prefix="/api/jobs", tags=["system"])
 
@@ -26,7 +27,7 @@ async def vram_status(c: Container = Depends(get_container)):
     return await c.get_gpu_status.execute()
 
 
-@router.post("/vram/clear-queue")
+@router.post("/vram/clear-queue", dependencies=[Depends(admin_required)])
 async def clear_queue(c: Container = Depends(get_container)):
     """FIX-AUDITORÍA: vacía la cola de GPU completa (de todos los usuarios) —
     antes cualquiera sin autenticarse podía hacer esto. Ahora exige admin."""
@@ -95,7 +96,7 @@ async def llm_mode_get(c: Container = Depends(get_container)):
     return await c.get_llm_mode.execute()
 
 
-@router.post("/llm/mode")
+@router.post("/llm/mode", dependencies=[Depends(admin_required)])
 async def switch_llm_mode(req: SwitchModeRequest,
                            c: Container = Depends(get_container)):
     """FIX-AUDITORÍA: cambia el modo LLM (local/remoto) para TODA la app —
