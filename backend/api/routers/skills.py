@@ -7,8 +7,11 @@ from __future__ import annotations
 import os, uuid
 from pathlib import Path
 from typing import Optional, List
-from fastapi import APIRouter, HTTPException, UploadFile, File, Form, Response
+from fastapi import APIRouter, HTTPException, UploadFile, File, Form, Response, Depends
 from pydantic import BaseModel
+
+from container import get_container, WebContainer as Container
+from api.dependencies import admin_required
 
 from infrastructure.skills import (
     SKILLS, CURRENT_TRENDS, TrendsDB, StyleLearnerDB, CommercialPackSpec,
@@ -184,6 +187,7 @@ async def learn_from_images(
     front: Optional[UploadFile] = File(default=None),
     back:  Optional[UploadFile] = File(default=None),
     images: List[UploadFile] = File(default=[]),
+    c: Container = Depends(get_container),
 ):
     """
     Aprende el estilo de un diseño de ropa.
@@ -204,104 +208,132 @@ async def learn_from_images(
     # Pre-generar style_id para poder subir imágenes a MinIO con ese ID
     style_id = uuid.uuid4().hex[:8]
 
-    # Construir lista etiquetada: [(path, label, bytes, suffix)]
-    labeled_paths: list[tuple] = []
-    upload_queue: list[tuple] = []  # (bytes, side_key, suffix)
+    # v73.4 — gate global de pipeline en learn_from_images. Este endpoint visiona
+    # las fotos con llava (GPU/VRAM) FUERA de la cola del worker: si un job de
+    # pipeline (ANALYZE/GENERATE) está usando la GPU cuando llava intenta cargar,
+    # hay un race de VRAM no serializado → la visión a veces funciona, a veces no.
+    # Mismo lock (c.pipeline_lock v73.3) y mismo shape 409 que books.py/designs.py.
+    _lock_owner = f"learn:{style_id}"
+    if not await c.pipeline_lock.acquire(_lock_owner):
+        _ocupante = await c.pipeline_lock.owner()
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code":      "PIPELINE_BUSY",
+                "active_id": _ocupante,
+                "message":   f"Ya hay un análisis/generación en curso (job={_ocupante}). "
+                              "Espera a que termine antes de iniciar otra operación.",
+            },
+        )
 
-    if front is not None:
-        front_bytes, suffix = await _read_style_image(front, "front")
-        p = ref_dir / f"{style_id}_front{suffix}"
-        p.write_bytes(front_bytes)
-        labeled_paths.append((p, "frente"))
-        upload_queue.append((front_bytes, "frente", suffix))
+    try:
+        # Construir lista etiquetada: [(path, label, bytes, suffix)]
+        labeled_paths: list[tuple] = []
+        upload_queue: list[tuple] = []  # (bytes, side_key, suffix)
 
-    if back is not None:
-        back_bytes, suffix = await _read_style_image(back, "back")
-        p = ref_dir / f"{style_id}_back{suffix}"
-        p.write_bytes(back_bytes)
-        labeled_paths.append((p, "reverso"))
-        upload_queue.append((back_bytes, "reverso", suffix))
+        if front is not None:
+            front_bytes, suffix = await _read_style_image(front, "front")
+            p = ref_dir / f"{style_id}_front{suffix}"
+            p.write_bytes(front_bytes)
+            labeled_paths.append((p, "frente"))
+            upload_queue.append((front_bytes, "frente", suffix))
 
-    # Imágenes libres adicionales (compatibilidad hacia atrás)
-    for i, img in enumerate(images[:3]):
-        img_bytes, suffix = await _read_style_image(img, f"ref{i+1}")
-        side_key = f"ref{i+1}"
-        p = ref_dir / f"{style_id}_{side_key}{suffix}"
-        p.write_bytes(img_bytes)
-        labeled_paths.append((p, f"referencia {i+1}"))
-        upload_queue.append((img_bytes, side_key, suffix))
+        if back is not None:
+            back_bytes, suffix = await _read_style_image(back, "back")
+            p = ref_dir / f"{style_id}_back{suffix}"
+            p.write_bytes(back_bytes)
+            labeled_paths.append((p, "reverso"))
+            upload_queue.append((back_bytes, "reverso", suffix))
 
-    if not labeled_paths:
-        raise HTTPException(status_code=422,
-            detail="Sube al menos una imagen (frente, reverso o referencia)")
+        # Imágenes libres adicionales (compatibilidad hacia atrás)
+        for i, img in enumerate(images[:3]):
+            img_bytes, suffix = await _read_style_image(img, f"ref{i+1}")
+            side_key = f"ref{i+1}"
+            p = ref_dir / f"{style_id}_{side_key}{suffix}"
+            p.write_bytes(img_bytes)
+            labeled_paths.append((p, f"referencia {i+1}"))
+            upload_queue.append((img_bytes, side_key, suffix))
 
-    # ── Subir imágenes a MinIO ──────────────────────────────────────────
-    uploaded_sides: dict[str, str] = {}  # side_key → object_name
-    for img_bytes, side_key, suffix in upload_queue:
-        obj_name = upload_style_image(img_bytes, style_id, side_key, suffix)
-        if obj_name:
-            uploaded_sides[side_key] = obj_name
+        if not labeled_paths:
+            raise HTTPException(status_code=422,
+                detail="Sube al menos una imagen (frente, reverso o referencia)")
 
-    # ── Analizar con visión ────────────────────────────────────────────
-    style_data = await analyze_reference_images(
-        labeled_paths, OLLAMA_URL,
-        garment_type=garment_type,
-        has_front=front is not None,
-        has_back=back is not None,
-    )
+        # ── Subir imágenes a MinIO ────────────────────────────────────────
+        uploaded_sides: dict[str, str] = {}  # side_key → object_name
+        for img_bytes, side_key, suffix in upload_queue:
+            obj_name = upload_style_image(img_bytes, style_id, side_key, suffix)
+            if obj_name:
+                uploaded_sides[side_key] = obj_name
 
-    if "error" in style_data:
-        raise HTTPException(status_code=500, detail=style_data["error"])
+        # ── Analizar con visión ──────────────────────────────────────────
+        style_data = await analyze_reference_images(
+            labeled_paths, OLLAMA_URL,
+            garment_type=garment_type,
+            has_front=front is not None,
+            has_back=back is not None,
+        )
 
-    # Limpiar archivos temporales locales
-    for p, _ in labeled_paths:
-        try:
-            p.unlink(missing_ok=True)
-        except Exception:
-            pass
+        if "error" in style_data:
+            raise HTTPException(status_code=500, detail=style_data["error"])
 
-    # FIX BACKEND 3: Solo incluir un lado en sides_uploaded si la imagen
-    # realmente se subió a MinIO. Si MinIO falló (uploaded_sides vacío),
-    # no marcar el lado como disponible para evitar 404 en el preview.
-    sides_uploaded = []
-    if front is not None and ("frente" in uploaded_sides or not upload_queue):
-        sides_uploaded.append("frente")
-    elif front is not None and "frente" not in uploaded_sides:
-        # MinIO falló para frente — registrar igual para mostrar el badge
-        # pero la imagen no estará disponible (mostrará placeholder).
-        sides_uploaded.append("frente")
-    if back is not None and ("reverso" in uploaded_sides or not upload_queue):
-        sides_uploaded.append("reverso")
-    elif back is not None and "reverso" not in uploaded_sides:
-        sides_uploaded.append("reverso")
+        # Limpiar archivos temporales locales
+        for p, _ in labeled_paths:
+            try:
+                p.unlink(missing_ok=True)
+            except Exception:
+                pass
 
-    _style_db.save_style(
-        style_id=style_id,
-        # FIX BACKEND-5: Garantizar que name/description nunca sean string vacío
-        name=(name or style_data.get("name", "") or "Estilo personalizado").strip() or "Estilo personalizado",
-        description=style_data.get("description", "") or "",
-        prompt_modifier=style_data.get("prompt_modifier", ""),
-        negative_modifier=style_data.get("negative_modifier", ""),
-        reference_count=len(labeled_paths),
-        garment_type=garment_type,
-        sides=sides_uploaded,
-        key_colors=style_data.get("key_colors", []),
-        commercial_appeal=style_data.get("commercial_appeal", ""),
-        minio_objects=uploaded_sides,
-        # v47: composición espacial aprendida de la referencia
-        composition_layout  = style_data.get("composition_layout", ""),
-        text_treatment      = style_data.get("text_treatment", ""),
-        visual_hierarchy    = style_data.get("visual_hierarchy", ""),
-        spatial_proportions = style_data.get("spatial_proportions", ""),
-    )
+        # FIX BACKEND 3: Solo incluir un lado en sides_uploaded si la imagen
+        # realmente se subió a MinIO. Si MinIO falló (uploaded_sides vacío),
+        # no marcar el lado como disponible para evitar 404 en el preview.
+        sides_uploaded = []
+        if front is not None and ("frente" in uploaded_sides or not upload_queue):
+            sides_uploaded.append("frente")
+        elif front is not None and "frente" not in uploaded_sides:
+            # MinIO falló para frente — registrar igual para mostrar el badge
+            # pero la imagen no estará disponible (mostrará placeholder).
+            sides_uploaded.append("frente")
+        if back is not None and ("reverso" in uploaded_sides or not upload_queue):
+            sides_uploaded.append("reverso")
+        elif back is not None and "reverso" not in uploaded_sides:
+            sides_uploaded.append("reverso")
 
-    sides_text = " y ".join(sides_uploaded) if sides_uploaded else f"{len(labeled_paths)} referencia(s)"
-    return {
-        "style_id": style_id,
-        "learned": style_data,
-        "sides_uploaded": sides_uploaded,
-        "message": f"Estilo '{name}' aprendido ({garment_type} — {sides_text})",
-    }
+        _style_db.save_style(
+            style_id=style_id,
+            # FIX BACKEND-5: Garantizar que name/description nunca sean string vacío
+            name=(name or style_data.get("name", "") or "Estilo personalizado").strip() or "Estilo personalizado",
+            description=style_data.get("description", "") or "",
+            prompt_modifier=style_data.get("prompt_modifier", ""),
+            negative_modifier=style_data.get("negative_modifier", ""),
+            reference_count=len(labeled_paths),
+            garment_type=garment_type,
+            sides=sides_uploaded,
+            key_colors=style_data.get("key_colors", []),
+            commercial_appeal=style_data.get("commercial_appeal", ""),
+            minio_objects=uploaded_sides,
+            # v47: composición espacial aprendida de la referencia
+            composition_layout  = style_data.get("composition_layout", ""),
+            text_treatment      = style_data.get("text_treatment", ""),
+            visual_hierarchy    = style_data.get("visual_hierarchy", ""),
+            spatial_proportions = style_data.get("spatial_proportions", ""),
+        )
+
+        sides_text = " y ".join(sides_uploaded) if sides_uploaded else f"{len(labeled_paths)} referencia(s)"
+        return {
+            "style_id": style_id,
+            "learned": style_data,
+            "sides_uploaded": sides_uploaded,
+            "message": f"Estilo '{name}' aprendido ({garment_type} — {sides_text})",
+            # v73.4 — telemetría del análisis de visión: cuántas fotos entraron
+            # (descripción útil) vs fallaron (fallback genérico) y modelo usado.
+            "photos_attached": int(style_data.get("photos_attached") or 0),
+            "photos_failed":   int(style_data.get("photos_failed") or 0),
+            "vision_model":    style_data.get("vision_model") or os.getenv("OLLAMA_VISION_MODEL", "llava:7b"),
+        }
+    finally:
+        # v73.4 — liberar el lock global de pipeline al terminar (éxito/error).
+        # RedisPipelineLock.release es compare-and-del: nunca pisa un lock ajeno.
+        await c.pipeline_lock.release(_lock_owner)
 
 
 
@@ -361,6 +393,22 @@ async def get_style_image(style_id: str, side: str):
     style = _style_db.get_style(style_id)
     if not style:
         raise HTTPException(status_code=404, detail="Estilo no encontrado")
+
+
+# v73.6 — edición de un estilo aprendido (PUT, mismo 404/return que delete_style).
+# Body JSON con cualquier subconjunto de {name, description, prompt_modifier,
+# negative_modifier, garment_type}: solo se actualiza lo que venga. 200 = devuelve
+# el estilo actualizado (para que el frontend haga reloadLearned() SIN recargar).
+@router.put("/learned-styles/{style_id}")
+async def update_learned_style(style_id: str, payload: dict):
+    allowed = ("name", "description", "prompt_modifier", "negative_modifier", "garment_type")
+    fields = {k: v for k, v in payload.items() if k in allowed and isinstance(v, str) and v.strip()}
+    if not fields:
+        raise HTTPException(status_code=422, detail="No hay campos editables válidos en el body")
+    updated = _style_db.update_style(style_id, **fields)
+    if updated is None:
+        raise HTTPException(status_code=404, detail="Estilo no encontrado")
+    return {"style": updated, "style_id": style_id}
 
     minio_objects: dict = style.get("minio_objects", {})
 
@@ -574,6 +622,7 @@ async def gemini_teacher_stats():
                 "self_taught_percentage":  round(100 * self_taught_count / total, 1) if total else 0.0,
                 "por_dimension":           por_dimension,
             },
+            "f4": _f4_teacher_snapshot(),  # FASE 4: única-fuente + fail-open + angulo
             "finetune_ready":  ft_status.ready,
             "finetune_message": ft_status.message,
             "model_exists":    ft_status.model_exists,
@@ -581,6 +630,29 @@ async def gemini_teacher_stats():
         }
     except Exception as e:
         raise HTTPException(500, str(e))
+
+
+def _f4_teacher_snapshot() -> dict:
+    """F4: estado de la única-fuente del corpus, flags y fail-open del teacher."""
+    import hashlib as _hash
+    from config import settings as _settings
+    from infrastructure.gemini import fail_open_stats
+
+    corpus_md5 = None
+    corpus_path = _Path(getattr(_settings, "outputs_dir", "/app/outputs")).parent / "uploads" / "gemini_examples.json"
+    if not corpus_path.exists():
+        corpus_path = _Path("/app/uploads/gemini_examples.json")
+    try:
+        corpus_md5 = _hash.md5(corpus_path.read_text(encoding="utf-8").encode("utf-8")).hexdigest()
+    except Exception:
+        corpus_md5 = None
+    return {
+        "teacher_angular":    bool(getattr(_settings, "v2_teacher_angular", False)),
+        "unica_fuente":       bool(getattr(_settings, "v2_unica_fuente", False)),
+        "corpus_path":        str(corpus_path),
+        "corpus_md5":         corpus_md5,
+        "teach_fail_open":    fail_open_stats(),
+    }
 
 
 class IntensityCheckRequest(BaseModel):
@@ -770,19 +842,18 @@ async def run_finetune_endpoint(force: bool = False):
         raise HTTPException(500, str(e))
 
 
-@router.post("/gemini/finetune/activate")
-async def activate_finetuned_model():
+@router.post("/gemini/finetune/activate", dependencies=[Depends(admin_required)])
+async def activate_finetuned_model(c: Container = Depends(get_container)):
     """
-    Verifica que el modelo fine-tuneado existe en Ollama y activa su uso
-    actualizando la variable en runtime (sin reiniciar el servidor).
-    
-    Nota: para persistir el cambio entre reinicios, actualizar .env manualmente:
-      OLLAMA_MODEL=madways-llama3
+    Verifica que el modelo fine-tuneado existe en Ollama y lo activa en runtime.
+    F5: el cambio se persiste en Redis (llm:model), así que sobrevive reinicios
+    del backend. Antes mutaba os.environ — el runtime lo ignoraba porque
+    OllamaConfig se construye desde settings cachados en el arranque.
     """
     try:
         from infrastructure.gemini import check_finetune_ready, FINETUNE_MODEL_NAME
-        import infrastructure.ollama as _ollama_mod
-        teacher, db = _get_teacher_and_db()
+
+        db          = _get_teacher_and_db()[1]
         status      = await check_finetune_ready(db)
 
         if not status.model_exists:
@@ -791,18 +862,33 @@ async def activate_finetuned_model():
                 "Ejecuta primero POST /api/skills/gemini/finetune/run"
             )
 
-        # Actualizar variable de entorno en runtime
-        _os.environ["OLLAMA_MODEL"] = FINETUNE_MODEL_NAME
+        # Persistir el modelo activo en Redis — el proposer y el chat general
+        # lo leen vía RedisLlmConfigPort.get_config() en cada llamada.
+        await c.llm_config.set_model(FINETUNE_MODEL_NAME)
 
         return {
             "activated":  True,
             "model_name": FINETUNE_MODEL_NAME,
             "message": (
-                f"Modelo '{FINETUNE_MODEL_NAME}' activado en runtime. "
-                f"Para persistir entre reinicios, agregar OLLAMA_MODEL={FINETUNE_MODEL_NAME} en .env"
+                f"Modelo '{FINETUNE_MODEL_NAME}' activado y persistido en Redis. "
+                "Para revertir: POST /api/skills/gemini/finetune/deactivate"
             ),
         }
     except HTTPException:
         raise
+    except Exception as e:
+        raise HTTPException(500, str(e))
+
+
+@router.post("/gemini/finetune/deactivate", dependencies=[Depends(admin_required)])
+async def deactivate_finetuned_model(c: Container = Depends(get_container)):
+    """Revertir al modelo default del .env (elimina el override de Redis)."""
+    try:
+        await c.llm_config.clear_model()
+        return {
+            "activated":  False,
+            "model_name": "",
+            "message": "Modelo finetune desactivado — se usa el default del .env.",
+        }
     except Exception as e:
         raise HTTPException(500, str(e))

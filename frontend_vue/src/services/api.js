@@ -5,10 +5,15 @@ const BASE = '/api'
 // futuro-proof). El valor se inyecta en build time desde VITE_API_KEY — ver
 // Dockerfile/compose (build-arg). Vacío ⇒ no se manda el header (dev sin gate).
 const VITE_API_KEY = import.meta.env.VITE_API_KEY || ''
+// B1: clave administrativa (opcional). Vacía ⇒ no se manda (modo clave única).
+// Configurada ⇒ las acciones de administrador viajan con X-Admin-Key y el
+// backend entra en modo estricto (ADMIN_KEY en .env del backend).
+const VITE_ADMIN_KEY = import.meta.env.VITE_ADMIN_KEY || ''
 
 function apiFetch(input, init = {}) {
   const headers = new Headers(init.headers || {})
   if (VITE_API_KEY) headers.set('X-Api-Key', VITE_API_KEY)
+  if (VITE_ADMIN_KEY) headers.set('X-Admin-Key', VITE_ADMIN_KEY)
   return fetch(input, { ...init, headers })
 }
 
@@ -37,6 +42,7 @@ export const API = {
   approveDesign:    (id) => `${BASE}/designs/${encodeURIComponent(id)}/approve`,
   deleteDesign:     (id) => `${BASE}/designs/${encodeURIComponent(id)}`,
   mockup:           (id, qs) => `${BASE}/designs/${encodeURIComponent(id)}/mockup${qs || ''}`,
+  designPositions:  () => `${BASE}/designs/positions`,
   catalog:          () => `${BASE}/designs/catalog`,
   setupStatus:      () => `${BASE}/jobs/setup/status`,
   fluxStatus:       () => `${BASE}/jobs/flux/status`,
@@ -56,6 +62,11 @@ export const API = {
 
   // Knowledge
   knowledgeBackups: () => `${BASE}/knowledge/backups`,
+
+  // FASE 1 (v2): scoring de ideas y feedback (gateway proxya a backend).
+  ideaCriteria: (id) => `${BASE}/v2/ideas/criterio?book_id=${encodeURIComponent(id)}`,
+  ideaFeedback: () => `${BASE}/v2/ideas/feedback`,
+  ideaCounts:   (id) => `${BASE}/v2/ideas/counts?book_id=${encodeURIComponent(id)}`,
 }
 
 async function req(url, opts = {}) {
@@ -112,8 +123,15 @@ export const api = {
         const text = await r.text().catch(() => '')
         let msg = text.slice(0, 200)
         try {
-          const detail = JSON.parse(text).detail
-          msg = Array.isArray(detail) ? detail.map((d) => d.msg).filter(Boolean).join(', ') : (detail || msg)
+          const parsed = JSON.parse(text)
+          const detail = parsed?.detail ?? parsed?.message ?? parsed
+          if (typeof detail === 'object' && detail !== null) {
+            // v73.5 — FastAPI manda detail como OBJETO {code, active_id, detail}:
+            // extraemos el texto legible en vez de dejar caer "[object Object]".
+            msg = detail.detail || detail.message || detail.code || JSON.stringify(detail)
+          } else if (detail) {
+            msg = String(detail)
+          }
         } catch { /* noop */ }
         throw new Error(`HTTP ${r.status}: ${msg}`)
       }
@@ -121,6 +139,15 @@ export const api = {
     })
   },
   deleteLearnedStyle: (styleId) => req(`${API.learnedStyles()}/${styleId}`, { method: 'DELETE' }),
+  // v73.6 — edición en vivo (PUT, mismo reuso del API.deleteLearnedStyle:141:
+  // firma updateLearnedStyle(id, body) → PUT con JSON; el router skills.py
+  // 459-474 acepta solo {name, description, prompt_modifier, negative_modifier, garment_type}
+  updateLearnedStyle: (styleId, body) =>
+    req(`${API.learnedStyles()}/${styleId}`, {
+      method: 'PUT',
+      body: JSON.stringify(body),
+      headers: { 'Content-Type': 'application/json' },
+    }),
   matchStyles:     (idea) =>
     req(API.matchStyles(), { method: 'POST', body: JSON.stringify({ idea: idea || {} }) })
       .catch(() => ({ match: null })),
@@ -161,8 +188,17 @@ export const api = {
     req(API.variations(id, ideaIndex), { method: 'POST', body: JSON.stringify({ idea_index: ideaIndex, n_variations: n }) }),
   approveDesign:   (id) => req(API.approveDesign(id), { method: 'POST' }),
   deleteDesign:    (id) => req(API.deleteDesign(id), { method: 'DELETE' }),
-  designMockupUrl: (id, garment = 'tshirt', color = '1A1A1A') =>
-    API.mockup(id, `?garment=${encodeURIComponent(garment)}&color=${encodeURIComponent(color)}`),
+  designMockupUrl: (id, garment = 'tshirt', color = '1A1A1A', extra = {}) => {
+    // F3: position/mirror/size/nonce opcionales — el mockup on-demand los aplica.
+    const qs = new URLSearchParams({ garment, color })
+    if (extra.position) qs.set('position', String(extra.position))
+    if (extra.mirror) qs.set('mirror', 'true')
+    if (extra.size) qs.set('size', String(extra.size))
+    if (extra.side) qs.set('side', String(extra.side))
+    if (extra.nonce) qs.set('t', String(extra.nonce))
+    return API.mockup(id, `?${qs.toString()}`)
+  },
+  designPositions: () => req(API.designPositions()),
   generateCatalog: (designIds) =>
     req(API.catalog(), { method: 'POST', body: JSON.stringify({ design_ids: designIds }) }),
 
@@ -188,6 +224,26 @@ export const api = {
   listBackups:     () => req(API.knowledgeBackups()).catch(() => []),
   createBackup:    (label = 'manual') =>
     req(API.knowledgeBackups(), { method: 'POST', body: JSON.stringify({ label }) }).catch(() => null),
+
+  // --- FASE 1 (v2): scoring de ideas + feedback ---
+  getIdeaCriteria: async (bookId) => {
+    try {
+      const r = await req(API.ideaCriteria(bookId))
+      if (!r) return null
+      const list = Array.isArray(r) ? r : (r?.ideas || r?.results || r?.items || [])
+      const map = {}
+      for (const it of list) {
+        if (it && it.idea_index != null) map[it.idea_index] = it
+      }
+      return map
+    } catch (e) {
+      console.warn('[v2] criterio no disponible para', bookId, '—', e.message)
+      return null
+    }
+  },
+  sendIdeaFeedback: (payload) =>
+    req(API.ideaFeedback(), { method: 'POST', body: JSON.stringify(payload) }),
+  getIdeaCounts:   (bookId) => req(API.ideaCounts(bookId)).catch(() => null),
 
   // Aliases heredados de las vistas — apuntan a las rutas reales del backend.
   listGallery:     () => req(API.designs()).catch(() => []),

@@ -116,13 +116,27 @@
               />
               <div v-else class="flex h-20 w-16 items-center justify-center rounded border border-dashed border-zinc-800 text-center text-[10px] leading-tight text-zinc-600">sin foto</div>
             </a>
-            <div class="min-w-0 flex-1">
-              <div class="flex items-start justify-between gap-2">
-                <p class="truncate text-sm font-medium">{{ s.name }}</p>
-                <button @click="delLearnedStyle(s)" class="shrink-0 text-xs text-red-400 hover:underline">eliminar</button>
-              </div>
-              <p class="mt-0.5 text-[10px] uppercase tracking-wide text-zinc-500">{{ garmentLabel(s.garment_type) }}</p>
-              <p class="mt-1 truncate text-xs text-zinc-500" :title="s.description">{{ s.description }}</p>
+              <div class="min-w-0 flex-1">
+                <div class="flex items-start justify-between gap-2">
+                  <p class="truncate text-sm font-medium">{{ s.name }}</p>
+                  <div class="flex shrink-0 items-center gap-2">
+                    <!-- v73.6 — EDITAR inline EN VIVO (PUT reactivo: editingId===s.id abre el form debajo; guardar→updateLearnedStyle→reloadLearned() actualiza SOLO esa celda sin recargar página = exactamente el "tiempo real" que pediste. La cancela: editingId=null) -->
+                    <button @click="editingId = s.id" class="text-xs text-zinc-400 hover:underline">editar</button>
+                    <button @click="delLearnedStyle(s)" class="text-xs text-red-400 hover:underline">eliminar</button>
+                  </div>
+                </div>
+                <p class="mt-0.5 text-[10px] uppercase tracking-wide text-zinc-500">{{ garmentLabel(s.garment_type) }}</p>
+                <p class="mt-1 truncate text-xs text-zinc-500" :title="s.description">{{ s.description }}</p>
+
+                <!-- form inline (solo el estilo en edición) — v-model sobre s.* del STORE = la lista se recarga sin recargar la página porque :key="s.id" en el v-for re-renderiza SOLO esa celda -->
+                <form v-if="editingId === s.id" class="mt-2 space-y-1.5 rounded border border-amber-400/20 bg-amber-400/5 p-2" @submit.prevent="saveLearnedForm(s)">
+                  <input v-model="s.name" class="w-full rounded bg-zinc-900 px-1.5 py-1 text-xs text-zinc-100 outline-none ring-1 ring-zinc-800 focus:ring-amber-400" placeholder="nombre" />
+                  <textarea v-model="s.prompt_modifier" rows="2" class="w-full resize-none rounded bg-zinc-900 px-1.5 py-1 text-xs text-zinc-100 outline-none ring-1 ring-zinc-800 focus:ring-amber-400" placeholder="modificador de prompt"></textarea>
+                  <div class="flex items-center justify-end gap-2 pt-0.5">
+                    <button type="button" @click="editingId = null" class="text-xs text-zinc-500 hover:underline">cancelar</button>
+                    <button type="submit" class="rounded bg-amber-400 px-2 py-0.5 text-xs font-semibold text-zinc-900 hover:bg-amber-300">Guardar</button>
+                  </div>
+                </form>
               <div class="mt-2 flex items-center gap-1.5">
                 <span
                   v-for="(c, i) in (s.key_colors || []).slice(0, 5)"
@@ -327,6 +341,32 @@ function onImgError(s) { lsBroken.value = { ...lsBroken.value, [s.id]: true } }
 async function reloadLearned() {
   lsLoading.value = true
   try { await store.loadLearnedStyles() } finally { lsLoading.value = false }
+}
+
+// v73.6 — edición REACTIVA en vivo (el form inline del tile 132 la llama).
+// MisMO patrón que delLearnedStyle (359-365): try/catch → TRUE sec para que el
+// formulario cierre (editingId=null) SOLO si el PUT 200 llegó; si NO → la celda
+// del v-for NO se re-renderiza con :key (el PUT falló) pero lsErr/lsMsg muestran
+// el detail del gateway SIN recargar la página = "tiempo real" de la edición,
+// con el mismo contrato de error que ya conocés de eliminar.
+const editingId = ref(null)
+
+async function saveLearnedEdit(s) {
+  lsErr.value = false; lsMsg.value = ''
+  try {
+    await api.updateLearnedStyle(s.id, {
+      name:                s.name,
+      description:         s.description,
+      prompt_modifier:     s.prompt_modifier,
+      negative_modifier:   s.negative_modifier,
+      garment_type:        s.garment_type,
+    })
+    editingId.value = null
+    await reloadLearned()
+  } catch (e) {
+    lsErr.value = true
+    lsMsg.value = e.message || 'No se pudo guardar la edición'
+  }
 }
 
 async function doLearnStyle() {

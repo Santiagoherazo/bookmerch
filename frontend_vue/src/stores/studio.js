@@ -80,6 +80,10 @@ export const useStudioStore = defineStore('studio', {
     knowledgeBackups: [],
     catalogPending: false,
     catalogUrl: '',
+    // FASE 1 (v2): feedback de ideas persistido en la sesión (mapa por book:idea).
+    ideaFeedback: {},
+    // FASE 1.5: verdad del server — { [bookId]: {like, dislike} }
+    feedbackCounts: {},
   }),
   actions: {
     async loadBooks() {
@@ -344,6 +348,30 @@ export const useStudioStore = defineStore('studio', {
       }
     },
 
+    async loadFeedbackCounts(bookId) {
+      if (!bookId) return null
+      try {
+        const r = await api.getIdeaCounts(bookId)
+        if (r?.counts) this.feedbackCounts[bookId] = r.counts
+        return r?.counts || null
+      } catch { return null }
+    },
+
+    async sendFeedback(bookId, ideaIndex, action) {
+      const key = `${bookId}:${ideaIndex}`
+      const prev = this.ideaFeedback[key] || null
+      this.ideaFeedback[key] = action
+      try {
+        const r = await api.sendIdeaFeedback({ book_id: bookId, idea_index: ideaIndex, action })
+        if (r?.counts) this.feedbackCounts[bookId] = { ...(this.feedbackCounts[bookId] || {}), ...r.counts }
+        return r
+      } catch (e) {
+        if (prev) this.ideaFeedback[key] = prev
+        else delete this.ideaFeedback[key]
+        throw e
+      }
+    },
+
     async loadMoreIdeas(bookId, opts = {}) {
       const bid = bookId || this.selectedBookId
       if (!bid) return
@@ -459,14 +487,18 @@ export const useStudioStore = defineStore('studio', {
 
     // --- EJ-7: Estado del sistema y cola GPU ---
     async loadSystemStatus() {
-      const [setup, flux, llm, vram] = await Promise.all([
-        api.setupStatus(), api.fluxStatus(), api.llmMode(), api.vram(),
+      // v73.4 — KPI modelo activo: gpuStatus() añadido al mismo refresh (sin timer nuevo)
+      const [setup, flux, llm, vram, gpu] = await Promise.all([
+        api.setupStatus(), api.fluxStatus(), api.llmMode(), api.vram(), api.gpuStatus(),
       ])
       this.system = {
         setup: setup || { ready: false },
         flux: flux || { ok: false },
         llm: llm || { active_mode: 'unknown' },
         vram: vram || null,
+        // v73.4 — payload real de GET /api/gpu/status (ollama.loaded_model puede ser null)
+        gpu: gpu || null,
+        loadedModel: gpu?.ollama?.loaded_model || null,
         loadedAt: Date.now(),
       }
       return this.system

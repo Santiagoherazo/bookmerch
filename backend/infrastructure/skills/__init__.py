@@ -11,7 +11,7 @@ Skills disponibles:
 """
 
 from __future__ import annotations
-import json, base64, uuid, datetime, os
+import asyncio, json, base64, uuid, datetime, os
 from pathlib import Path
 from typing import Optional
 import httpx
@@ -274,6 +274,21 @@ class StyleLearnerDB:
             return True
         return False
 
+    # v73.6 — edición de un estilo aprendido (PUT learn-style). Clona el patrón
+    # delete: muta _index[style_id] con merge PARCIAL (solo los campos que vengan,
+    # None = no se toca) + _save_index() + devuelve el dict actualizado. 404 si no existe.
+    def update_style(self, style_id: str, **fields) -> dict | None:
+        if style_id not in self._index:
+            return None
+        target = self._index[style_id]
+        updatable = ("name", "description", "prompt_modifier", "negative_modifier",
+                     "garment_type", "key_colors", "prompt_suffix", "negative_suffix")
+        for k, v in fields.items():
+            if k in updatable and v is not None:
+                target[k] = v
+        self._save_index()
+        return dict(target)
+
 
 # ── Commercial Pack Builder ───────────────────────────────────────────────
 
@@ -370,6 +385,84 @@ def build_trend_prompt(base_prompt: str, trend_key: str, style: str, garment: st
 
 # ── Analyze reference images with vision ─────────────────────────────────
 
+# v73.4 — robustez de la visión: reintento único con backoff corto para fallos
+# transitorios de red/VRAM (mismo patrón que _ANALYZE_RETRYABLE del worker).
+_VISION_RETRYABLE = (
+    httpx.ReadTimeout,
+    httpx.ConnectError,
+    httpx.RemoteProtocolError,
+    httpx.TimeoutException,
+    asyncio.TimeoutError,
+)
+_VISION_RETRY_BACKOFF_S = 5.0
+
+class _VisionHttpError(RuntimeError):
+    """v73.4 — fallo HTTP de la visión llava (5xx = transitorio/reintentable)."""
+    def __init__(self, status: int):
+        self.status = status
+        super().__init__(f"llava HTTP {status}")
+
+# v73.4 — confirmar VRAM libre antes de cargar llava (el /free era fire-and-forget).
+_VRAM_FREE_MIN_FRACTION   = 0.85
+_VRAM_FREE_POLL_ATTEMPTS  = 3
+_VRAM_FREE_POLL_GAP_S     = 2.0
+
+
+async def _free_vram_for_vision() -> float:
+    """v73.4 — libera VRAM de ComfyUI (Flux) y CONFIRMA que quedó libre antes
+    de que llava intente cargar en la misma GPU. Antes era `POST /free` +
+    `except: pass` (fire-and-forget): si ComfyUI no terminaba de descargar,
+    llava cargaba por encima → OOM/timeout → la imagen fallaba en silencio →
+    el estilo caía al fallback genérico. Retorna la fracción de VRAM libre
+    tras reintentos limitados sobre /system_stats (0.0 si no se pudo verificar).
+    """
+    comfyui_url = os.getenv("COMFYUI_URL", "http://comfyui:18188")
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as _c:
+            await _c.post(f"{comfyui_url}/free",
+                          json={"unload_models": True, "free_memory": True})
+    except Exception as _e:
+        import logging
+        logging.getLogger(__name__).warning(
+            f"_free_vram_for_vision: /free no respondió ({type(_e).__name__}) — "
+            "seguimos (el reintento de visión cubre el resto)"
+        )
+        return 0.0
+
+    free_frac = 0.0
+    for _attempt in range(_VRAM_FREE_POLL_ATTEMPTS):
+        try:
+            async with httpx.AsyncClient(timeout=5.0) as _c:
+                _stats = (await _c.get(f"{comfyui_url}/system_stats")).json()
+            _vf = _vt = None
+            _dev = _stats.get("devices") or []
+            if _dev:
+                _vf = _dev[0].get("vram_free")
+                _vt = _dev[0].get("vram_total")
+            if not _vt:
+                _sys = _stats.get("system", {})
+                _vf = _sys.get("vram_free")
+                _vt = _sys.get("vram_total")
+            if _vt:
+                free_frac = (_vf or 0) / max(1, _vt)
+            if free_frac >= _VRAM_FREE_MIN_FRACTION:
+                return free_frac
+        except Exception as _e:
+            import logging
+            logging.getLogger(__name__).warning(
+                f"_free_vram_for_vision: /system_stats falló ({type(_e).__name__}) — "
+                f"intento {_attempt + 1}/{_VRAM_FREE_POLL_ATTEMPTS}"
+            )
+        await asyncio.sleep(_VRAM_FREE_POLL_GAP_S)
+
+    import logging
+    logging.getLogger(__name__).warning(
+        f"_free_vram_for_vision: {free_frac:.0%} VRAM libre tras /free "
+        f"(< {_VRAM_FREE_MIN_FRACTION:.0%}) — prosiguiendo con riesgo"
+    )
+    return free_frac
+
+
 async def analyze_reference_images(
     image_paths: list,          # list[Path] o list[tuple[Path, str]] con etiqueta
     ollama_url: str,
@@ -388,16 +481,14 @@ async def analyze_reference_images(
 
     text_model = os.getenv("OLLAMA_MODEL", "llama3.1:8b")
 
-    # Liberar Flux de VRAM antes de cargar el modelo de visión
-    comfyui_url = os.getenv("COMFYUI_URL", "http://comfyui:18188")
-    try:
-        async with httpx.AsyncClient(timeout=10.0) as _c:
-            await _c.post(f"{comfyui_url}/free",
-                          json={"unload_models": True, "free_memory": True})
-    except Exception:
-        pass  # ComfyUI puede no estar corriendo; continuar igual
+    # v73.4 — liberar y CONFIRMAR VRAM antes de visionar (no fire-and-forget).
+    await _free_vram_for_vision()
 
-    descriptions = []
+    # v73.4 — telemetría: cuántas imágenes entraron al análisis con descripción
+    # útil (attached) vs cuántas fallaron y caen al fallback (failed).
+    attached = 0
+    failed = 0
+    descriptions = []  # v73.4 FIX — huérfana de mi refactor: la lista se USABA (552/556) y mi subagente backend le comió el init. Reintroducida en su scope real (junto a attached/failed).
 
     for item in image_paths[:5]:
         # Soportar tanto Path plano como (Path, label)
@@ -425,32 +516,57 @@ async def analyze_reference_images(
 
         try:
             img_data = base64.b64encode(img_path.read_bytes()).decode()
-            async with httpx.AsyncClient(timeout=120.0) as c:
-                resp = await c.post(
-                    f"{ollama_url}/api/generate",
-                    json={
-                        "model": model,
-                        "prompt": (
-                            f"{full_context}{side_context}"
-                            f"Analyze the GRAPHIC DESIGN / ARTWORK printed on this {garment_type}. "
-                            "Focus ONLY on the printed graphic/illustration/design — NOT the garment itself. "
-                            "Answer each point separately:\n"
-                            "1) ART STYLE: illustration technique (lineart, vintage engraving, bold illustration, minimal vector, screen print, etc.)\n"
-                            "2) COLOR PALETTE: list specific hex codes or color names of the artwork\n"
-                            "3) VISUAL ELEMENTS: what objects, figures, symbols, or motifs appear\n"
-                            "4) COMPOSITION LAYOUT: describe how the space is divided. What percentage of the area does the main element occupy? Is there a large text element? Where is it positioned (top, center, bottom, left, right)? Is there a secondary graphic element and where?\n"
-                            "5) VISUAL HIERARCHY: what do you see FIRST (dominant element), SECOND (supporting element), THIRD (detail you notice on closer look)?\n"
-                            "6) TEXT TREATMENT: is there any typography? If yes: what style (bold, condensed, script, distressed), how large relative to the graphic, and where is it placed?\n"
-                            "7) SPATIAL PROPORTIONS: estimate the rough split — e.g. '70% graphic, 30% empty space' or 'text takes top 40%, illustration takes bottom 60%'\n"
-                            "8) FLUX PROMPT KEYWORDS: technical words that would recreate JUST THIS GRAPHIC ARTWORK on white background, DTG print-ready.\n"
-                            "Be specific and technical. Think as a print designer who needs to brief another designer."
-                        ),
-                        "images": [img_data],
-                        "stream": False,
-                    }
-                )
-                if resp.status_code == 200:
-                    descriptions.append((label, resp.json().get("response", "")))
+            response_text = ""
+            for _attempt in range(2):  # v73.4: 1 reintento con backoff corto
+                _exc = None
+                try:
+                    async with httpx.AsyncClient(timeout=120.0) as c:
+                        resp = await c.post(
+                            f"{ollama_url}/api/generate",
+                            json={
+                                "model": model,
+                                "prompt": (
+                                    f"{full_context}{side_context}"
+                                    f"Analyze the GRAPHIC DESIGN / ARTWORK printed on this {garment_type}. "
+                                    "Focus ONLY on the printed graphic/illustration/design — NOT the garment itself. "
+                                    "Answer each point separately:\n"
+                                    "1) ART STYLE: illustration technique (lineart, vintage engraving, bold illustration, minimal vector, screen print, etc.)\n"
+                                    "2) COLOR PALETTE: list specific hex codes or color names of the artwork\n"
+                                    "3) VISUAL ELEMENTS: what objects, figures, symbols, or motifs appear\n"
+                                    "4) COMPOSITION LAYOUT: describe how the space is divided. What percentage of the area does the main element occupy? Is there a large text element? Where is it positioned (top, center, bottom, left, right)? Is there a secondary graphic element and where?\n"
+                                    "5) VISUAL HIERARCHY: what do you see FIRST (dominant element), SECOND (supporting element), THIRD (detail you notice on closer look)?\n"
+                                    "6) TEXT TREATMENT: is there any typography? If yes: what style (bold, condensed, script, distressed), how large relative to the graphic, and where is it placed?\n"
+                                    "7) SPATIAL PROPORTIONS: estimate the rough split — e.g. '70% graphic, 30% empty space' or 'text takes top 40%, illustration takes bottom 60%'\n"
+                                    "8) FLUX PROMPT KEYWORDS: technical words that would recreate JUST THIS GRAPHIC ARTWORK on white background, DTG print-ready.\n"
+                                    "Be specific and technical. Think as a print designer who needs to brief another designer."
+                                ),
+                                "images": [img_data],
+                                "stream": False,
+                            }
+                        )
+                        if resp.status_code == 200:
+                            response_text = resp.json().get("response", "")
+                            break
+                        # v73.4: 5xx = fallo transitorio (llava recargando/VRAM) →
+                        # reintentable; 4xx = petición mala, no reintentar.
+                        _exc = _VisionHttpError(resp.status_code)
+                        if resp.status_code < 500:
+                            break
+                except _VISION_RETRYABLE as _ve:
+                    _exc = _ve
+                if _attempt == 0:
+                    import logging
+                    logging.getLogger(__name__).warning(
+                        f"analyze_reference_images: reintento de visión '{label}' "
+                        f"({_exc.__class__.__name__ if _exc else 'desconocido'})"
+                    )
+                    await asyncio.sleep(_VISION_RETRY_BACKOFF_S)
+                    continue
+                raise _exc if _exc else RuntimeError("llava falló tras reintento")
+            if not response_text:
+                raise RuntimeError("llava no devolvió descripción")
+            descriptions.append((label, response_text))
+            attached += 1
         except Exception as e:
             import logging
             # BUG-STYLE-1 FIX: antes acumulaba un string de error sin loggear nada
@@ -458,9 +574,16 @@ async def analyze_reference_images(
                 f"analyze_reference_images: error analizando imagen '{label}': {type(e).__name__}: {e}"
             )
             descriptions.append((label, f"Error analizando imagen: {e}"))
+            failed += 1
 
     if not descriptions:
-        return {"error": "No se pudieron analizar las imágenes"}
+        return {
+            "error": "No se pudieron analizar las imágenes",
+            # v73.4 — telemetría también en el error
+            "photos_attached": attached,
+            "photos_failed":   failed,
+            "vision_model":    model,
+        }
 
     # Sintetizar las descripciones en un estilo unificado
     # descriptions es lista de (label, text)
@@ -526,7 +649,12 @@ async def analyze_reference_images(
                 import re
                 m = re.search(r'\{[\s\S]*\}', raw)
                 if m:
-                    return json.loads(m.group())
+                    # v73.4: telemetría de visión en la respuesta aprendida
+                    _parsed = json.loads(m.group())
+                    _parsed["photos_attached"] = attached
+                    _parsed["photos_failed"]   = failed
+                    _parsed["vision_model"]    = model
+                    return _parsed
                 # BUG-STYLE-1 FIX: si el modelo respondió pero sin JSON parseable, loggear
                 import logging
                 logging.getLogger(__name__).warning(
@@ -552,6 +680,10 @@ async def analyze_reference_images(
         "negative_modifier": "",
         "key_colors": [],
         "commercial_appeal": "General",
+        # v73.4: telemetría de visión también en el fallback
+        "photos_attached": attached,
+        "photos_failed":   failed,
+        "vision_model":    model,
     }
 
 

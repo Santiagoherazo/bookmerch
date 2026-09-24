@@ -112,13 +112,20 @@ services:
     deploy:
       resources:
         limits:
-          memory: 6G
+          # v73: qwen2.5:7b Q4 ≈ 4.5-5 GB RSS. 5.5G de tope con swap DESACTIVADO
+          # (ver memswap_limit abajo): si Ollama lo supera, el cgroup lo mata al
+          # contenedor (self-heal) en vez de dejar al host en swap/congelado.
+          memory: 5.5G
           cpus: '3'
         reservations:
           devices:
             - driver: nvidia
               count: all
               capabilities: [gpu]
+    # v73: swap DESACTIVADO para el contenedor — el límite es duro. Un pico que
+    # exceda el tope mata al contenedor (el worker lo reinicia), NUNCA congela
+    # el equipo por swap.
+    memswap_limit: 5.5G
     networks: [bookmerch]
     healthcheck:
       test: ["CMD-SHELL", "ollama list > /dev/null 2>&1 || exit 1"]
@@ -165,13 +172,19 @@ services:
           # OOM-kill visto en logs, sin acercarse tanto al techo de la VM.
           # La solución real es reducir el footprint de ComfyUI (T5 en GGUF
           # cuantizado en vez de fp8 — ver conversación) o subir RAM física.
-          memory: 8G
+          # v73.2: visto pico real 7.87G con Ollama AÚN residente (bug unload). Con
+          # Ollama realmente vacío durante Flux (fix vram.unload_ollama todos
+          # los modelos), 8.5G da margen por el pico medido. swap OFF sigue.
+          memory: 8.5G
           cpus: '3'
         reservations:
           devices:
             - driver: nvidia
               count: all
               capabilities: [gpu]
+    # v73: swap OFF — techo duro. Pico >8.5G → OOM del contenedor (recrear), no
+    # swap del host.
+    memswap_limit: 8.5G
     networks: [bookmerch]
     depends_on:
       ollama:
@@ -200,6 +213,7 @@ services:
     environment:
       - OLLAMA_URL=http://ollama:11434
       - OLLAMA_MODEL=${OLLAMA_MODEL:-llama3.2:3b}
+      - OLLAMA_PROPOSER_MODEL=${OLLAMA_PROPOSER_MODEL:-}
       - OLLAMA_VISION_MODEL=${OLLAMA_VISION_MODEL:-llava:7b}
       - COMFYUI_URL=http://comfyui:18188
       - PYTHONUNBUFFERED=1
@@ -232,6 +246,7 @@ services:
           # paralelo de huggingface_hub (crash del proceso → restart: on-failure en loop).
           memory: 1024M
           cpus: '0.5'
+    memswap_limit: 1024M
 
   # ── 5. GPU Worker ──────────────────────────────────────────────────────────
   # ── 5.5. Orquestador de modelos IA (Ollama + ComfyUI/Flux) ────────────────
@@ -244,12 +259,14 @@ services:
       - ./outputs:/app/outputs
       - ./orchestrator:/app
       - ./logs:/logs
+      - ./uploads:/app/uploads   # F4 E5: gemini_examples.json única-fuente compartida
     environment:
       OLLAMA_LOCAL_URL:    http://ollama:11434
       OLLAMA_LOCAL_TOKEN:  ""
       OLLAMA_REMOTE_URL:   ${OLLAMA_REMOTE_URL:-https://llm.santiagoherazo.ddns.net}
       OLLAMA_REMOTE_TOKEN: ${OLLAMA_REMOTE_TOKEN}
       OLLAMA_MODEL:        ${OLLAMA_MODEL:-llama3.2:3b}
+      OLLAMA_PROPOSER_MODEL: ${OLLAMA_PROPOSER_MODEL:-}
       COMFYUI_URL:         http://comfyui:18188
       FLUX_MODEL:          ${FLUX_MODEL:-flux1-schnell-Q4_K_S.gguf}
       FLUX_CLIP_T5_GGUF:   ${FLUX_CLIP_T5_GGUF:-t5-v1_1-xxl-encoder-Q5_K_M.gguf}
@@ -258,12 +275,15 @@ services:
       REDIS_URL:           redis://redis:6379
       OUTPUTS_DIR:         /app/outputs
       LOG_DIR:             /logs
+      V2_TEACHER_ANGULAR:  ${V2_TEACHER_ANGULAR:-off}
+      V2_UNICA_FUENTE:     ${V2_UNICA_FUENTE:-on}
       PYTHONUNBUFFERED:    "1"
     deploy:
       resources:
         limits:
           memory: 512M
           cpus: '0.5'
+    memswap_limit: 512M
     healthcheck:
       test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8500/health', timeout=5)\" || exit 1"]
       interval: 10s
@@ -300,11 +320,15 @@ services:
       OLLAMA_REMOTE_URL:   ${OLLAMA_REMOTE_URL:-https://llm.santiagoherazo.ddns.net}
       OLLAMA_REMOTE_TOKEN: ${OLLAMA_REMOTE_TOKEN}  # FIX v38-CRIT: token eliminado como fallback — definir en .env
       OLLAMA_MODEL:        ${OLLAMA_MODEL:-llama3.2:3b}
+      OLLAMA_PROPOSER_MODEL: ${OLLAMA_PROPOSER_MODEL:-}
       OLLAMA_VISION_MODEL: ${OLLAMA_VISION_MODEL:-llava:7b}
       COMFYUI_URL:         http://comfyui:18188
       FLUX_MODEL:          ${FLUX_MODEL:-flux1-schnell-Q4_K_S.gguf}
       ORCHESTRATOR_URL:    http://orchestrator:8500
       GEMINI_API_KEY:      ${GEMINI_API_KEY}  # EJ-3: self-teacher Gemini (NO commitear)
+      GEMINI_TEACHER:      ${GEMINI_TEACHER:-off}  # kill-switch temporal del teacher (endpoint caído)
+      V2_TEACHER_ANGULAR:  ${V2_TEACHER_ANGULAR:-off}  # F4: teacher evalúa ángulo + loser→winner + ruteo 429→local
+      V2_UNICA_FUENTE:     ${V2_UNICA_FUENTE:-on}      # F4: corpus única-fuente (mount compartido)
       GEMINI_EVAL_MODEL:   ${GEMINI_EVAL_MODEL:-gemini-3.5-flash-lite}  # EJ-3: 2.0 retirado por Google
       GEMINI_TEACH_MODEL:  ${GEMINI_TEACH_MODEL:-gemini-3.6-flash}      # EJ-3: 2.0 retirado por Google
       PRINT_SIZE:          ${PRINT_SIZE:-1024}
@@ -324,8 +348,9 @@ services:
     deploy:
       resources:
         limits:
-          memory: 2G
+          memory: 1.5G
           cpus: '1.5'
+    memswap_limit: 1.5G
     depends_on:
       redis:
         condition: service_healthy
@@ -375,6 +400,7 @@ services:
       OLLAMA_REMOTE_URL:   ${OLLAMA_REMOTE_URL:-https://llm.santiagoherazo.ddns.net}
       OLLAMA_REMOTE_TOKEN: ${OLLAMA_REMOTE_TOKEN}  # FIX v38-CRIT: token eliminado como fallback — definir en .env
       OLLAMA_MODEL:        ${OLLAMA_MODEL:-llama3.2:3b}
+      OLLAMA_PROPOSER_MODEL: ${OLLAMA_PROPOSER_MODEL:-}
       OLLAMA_VISION_MODEL: ${OLLAMA_VISION_MODEL:-llava:7b}
       COMFYUI_URL:         http://comfyui:18188
       FLUX_MODEL:          ${FLUX_MODEL:-flux1-schnell-Q4_K_S.gguf}
@@ -392,6 +418,9 @@ services:
       POSTGRES_URL:          ${POSTGRES_URL:-postgresql://bookmerch:bookmerch@postgres:5432/bookmerch}
       ALLOWED_ORIGINS:     http://localhost:3000,http://localhost:9000,http://localhost:80,http://localhost
       GEMINI_API_KEY:      ${GEMINI_API_KEY}  # EJ-3: self-teacher Gemini (NO commitear)
+      GEMINI_TEACHER:      ${GEMINI_TEACHER:-off}  # kill-switch temporal del teacher (endpoint caído)
+      V2_TEACHER_ANGULAR:  ${V2_TEACHER_ANGULAR:-off}  # F4: teacher evalúa ángulo + loser→winner + ruteo 429→local
+      V2_UNICA_FUENTE:     ${V2_UNICA_FUENTE:-on}      # F4: corpus única-fuente (mount compartido)
       GEMINI_EVAL_MODEL:   ${GEMINI_EVAL_MODEL:-gemini-3.5-flash-lite}  # EJ-3: 2.0 retirado por Google
       GEMINI_TEACH_MODEL:  ${GEMINI_TEACH_MODEL:-gemini-3.6-flash}      # EJ-3: 2.0 retirado por Google
       GARMENT_TEMPLATES_DIR: /app/assets/garments  # v48 MADWAYS
@@ -399,6 +428,18 @@ services:
       BM_BACKUP_DIR:         /app/uploads/knowledge_backups
       BM_BACKUP_KEEP:        20
       GENERATE_DEADLINE_SECS:        ${GENERATE_DEADLINE_SECS:-1200}
+      # FASE 0 brain/diseño: gate del brief estructurado (BriefSpec).
+      # off (default) = AnalyzeRequest.brief ignorado → contrato idéntico.
+      # on            = brief viaja en el job y se aplica de forma mínima.
+      V2_BRIEF:                      ${V2_BRIEF:-off}
+      # FASE 1 brain/diseño: gate del criterio offline (/api/v2).
+      # off (default) = /api/v2/ideas/* responde 404 (retrocompatible).
+      # on            = score read-only + feedback like/dislike habilitados.
+      V2_IDEA_SCORE:                ${V2_IDEA_SCORE:-off}
+      # FASE 3 brain/diseño: gate de posiciones de estampado + espejo.
+      # off (default) = position/mirror en mockup se ignoran (back_center).
+      # on            = 6 posiciones + flip_x disponibles y practicables.
+      V2_POSITIONS:                 ${V2_POSITIONS:-off}
     depends_on:
       redis:
         condition: service_healthy
@@ -416,6 +457,7 @@ services:
         limits:
           memory: 1G
           cpus: '1'
+    memswap_limit: 1G
     healthcheck:
       test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=5)\" || exit 1"]
       interval: 10s
