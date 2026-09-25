@@ -110,7 +110,20 @@ _raw_max_doc_bytes = os.getenv("MAX_DOC_BYTES", "").strip()
 MAX_DOC_BYTES = int(_raw_max_doc_bytes or (200 * 1024 * 1024))
 if MAX_DOC_BYTES < 0:
     raise ValueError("MAX_DOC_BYTES debe ser 0 o un entero positivo")
-MAX_ANALYZE_CHARS = 48_000                  # tope de texto que se manda al LLM
+# v73.5 — El tope tiene que caber en num_ctx (ver _ANALYZE_NUM_CTX). Antes eran
+# 48.000 chars contra num_ctx=8192 (~24k chars de capacidad real): Ollama
+# truncaba el prompt y se perdía el schema, que va AL FINAL del user_prompt.
+# El modelo respondía "no puedo extraer información de este documento sin un
+# formato específico" → sin JSON → el doc quedaba 'failed'. Medido 2026-09-25
+# con Print & Pattern (305 págs, 60k chars extraídos).
+MAX_ANALYZE_CHARS = 18_000
+# ~18k chars ≈ 5.5k tokens + system (561) + schema (816) ≈ 6.9k tokens: deja
+# holgura dentro del contexto y preserva la instrucción del schema.
+_ANALYZE_NUM_CTX = 16_384
+# El JSON del schema (summary + rules[] + 5 listas) no entra en 2048 tokens con
+# este modelo: se cortaba a mitad de estructura y json.loads fallaba aunque el
+# modelo obedeciera. Medido: 3 reglas extraídas con 4096.
+_ANALYZE_NUM_PREDICT = 4096
 
 def extract_doc_text(data: bytes, filename: str) -> str:
     """Extrae texto plano de un PDF (pypdf) o TXT/MD (utf-8)."""
@@ -290,18 +303,24 @@ _ANALYSIS_SYSTEM = (
     "recomendaciones. Responde SOLO con JSON válido, sin markdown, sin texto extra."
 )
 
+# v73.5 — Límites explícitos en el schema. Sin ellos el modelo se enrolla
+# inventando reglas hasta que el output se corta a mitad de estructura
+# (medido: JSON inválido en el char 15.609 → el doc quedaba 'failed'). Los
+# enums también van como lista real, no como "a|b|c": el modelo copiaba el
+# string literal entero como valor ("categoria": "printing|garment|…").
 _ANALYSIS_SCHEMA = (
     '{"summary": "resumen de 1-2 frases de qué cubre el documento", '
-    '"categoria": "printing|garment|color|typography|pattern|production|general", '
-    '"main_topics": ["tema 1", "tema 2"], '
-    '"print_methods": ["dtg", "dtf", "screen_print", "sublimation", "foil", "embroidery", "otro"], '
-    '"rules": [{"category": "ink_coverage|min_text_size|fabric_color|print_method|registration|substrate|composition|durability|cost|general", '
-    '"rule": "regla concreta y accionable", "rationale": "por qué (dato o causa técnica)", '
-    '"applies_to": "a qué método/prenda aplica (dtg, screen_print, tshirt, all…)"}], '
-    '"production_notes": ["nota práctica de producción"], '
-    '"palette_rules": ["regla de color/tinta aplicable"], '
-    '"typography_rules": ["regla tipográfica aplicable (tamaños, legibilidad)"], '
-    '"prohibitions": ["algo que NO se debe hacer técnicamente"]}'
+    '"categoria": "una de: printing, garment, color, typography, pattern, production, general", '
+    '"main_topics": ["máximo 3 temas"], '
+    '"print_methods": ["máximo 3 métodos de impresión"], '
+    '"rules": [MÁXIMO 5 objetos: '
+    '{"category": "una de: ink_coverage, min_text_size, fabric_color, print_method, registration, substrate, composition, durability, cost, general", '
+    '"rule": "regla concreta y accionable, 1 frase", "rationale": "por qué, 1 frase", '
+    '"applies_to": "a qué método/prenda aplica"}], '
+    '"production_notes": ["máximo 3 notas, 1 frase cada una"], '
+    '"palette_rules": ["máximo 3 reglas de color"], '
+    '"typography_rules": ["máximo 3 reglas tipográficas"], '
+    '"prohibitions": ["máximo 3 prohibiciones"]}'
 )
 
 
@@ -321,8 +340,11 @@ async def analyze_technical_doc(
     user_prompt = (
         f"Documento técnico: {title}\n\n"
         f"Texto del documento (puede estar truncado):\n\n{text[:MAX_ANALYZE_CHARS]}\n\n"
-        f"Extrae el conocimiento accionable y responde SOLO con este JSON (sin markdown):\n"
-        f"{_ANALYSIS_SCHEMA}"
+        f"Extrae el conocimiento accionable y responde SOLO con este JSON (sin markdown, "
+        f"sin texto antes ni después):\n{_ANALYSIS_SCHEMA}\n"
+        f"IMPORTANTE: respeta los máximos del esquema (5 reglas, 3 por lista) y elige UN valor "
+        f"exacto de cada enum, no la lista de opciones. Si el documento no es técnico, devuelve "
+        f"resumen y topics y deja las listas vacías."
     )
 
     try:
@@ -336,7 +358,8 @@ async def analyze_technical_doc(
                         {"role": "user", "content": user_prompt},
                     ],
                     "stream": False,
-                    "options": {"temperature": 0.2, "num_ctx": 8192, "num_predict": 2048},
+                    "options": {"temperature": 0.2, "num_ctx": _ANALYZE_NUM_CTX,
+                            "num_predict": _ANALYZE_NUM_PREDICT},
                 },
             )
             if resp.status_code != 200:

@@ -268,6 +268,12 @@ def test_generate_idea_corpus_archivo_real_de_runtime():
     from infrastructure.gemini import GeminiExamplesDB
     db = GeminiExamplesDB(real_path.parent)
     refs = db.generate_idea_corpus("novela")
+    # El archivo del runtime puede existir y contener sólo claves de research
+    # (ej. "research:visual_references:<genero>", que escribe el pipeline de
+    # libros), sin ningún corpus de composición por género. Antes este caso
+    # terminaba en FAIL en vez de SKIP: el guard sólo miraba exists().
+    if not refs:
+        pytest.skip("gemini_examples.json del runtime no tiene corpus de composición")
     assert len(refs) >= 1
     assert all({"nombre", "elemento"} <= set(r) for r in refs)
     # Llave que Brota real del libro vs el corpus real → parroting alto

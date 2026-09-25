@@ -176,8 +176,24 @@
           :disabled="!newFile || uploading"
           class="mt-3 rounded bg-amber-400 px-4 py-2 text-sm font-bold text-zinc-900 disabled:cursor-not-allowed disabled:opacity-40"
         >
-          {{ uploading ? 'Analizando… puede tardar ~1–3 min' : 'Subir y analizar' }}
+          {{ uploading ? (upDone ? 'Analizando en el servidor…' : 'Subiendo…') : 'Subir y analizar' }}
         </button>
+        <!-- v73.5: barra de subida + reloj. El endpoint lee el archivo entero en
+             RAM y después extrae texto y llama al LLM, así que el 100% de los
+             bytes NO significa "terminó": el texto lo aclara. -->
+        <div v-if="uploading" class="mt-3">
+          <div class="flex items-baseline justify-between text-xs text-zinc-400">
+            <span>{{ upDone ? 'Analizando en el servidor (puede tardar ~1–3 min)' : (upPct >= 100 ? 'Subida completa, analizando…' : 'Subiendo archivo') }}</span>
+            <span class="tabular-nums">{{ upPct }}% · {{ upElapsed }}</span>
+          </div>
+          <div class="mt-1 h-2 overflow-hidden rounded bg-zinc-800">
+            <div
+              class="h-full rounded bg-amber-400 transition-all duration-300"
+              :class="upDone ? 'animate-pulse' : ''"
+              :style="{ width: upPct + '%' }"
+            ></div>
+          </div>
+        </div>
         <p v-if="uploadMsg" :class="uploadErr ? 'mt-2 text-xs text-red-400' : 'mt-2 text-xs text-emerald-400'">{{ uploadMsg }}</p>
       </form>
 
@@ -287,6 +303,16 @@ const newFile = ref(null)
 const uploading = ref(false)
 const uploadMsg = ref("")
 const uploadErr = ref(false)
+const upPct = ref(0)
+const upDone = ref(false)
+const upStart = ref(Date.now())
+const tick = ref(Date.now())
+let timer = null
+const upElapsed = computed(() => {
+  void tick.value
+  const s = Math.round((tick.value - upStart.value) / 1000)
+  return s >= 60 ? `${Math.floor(s / 60)} min ${s % 60}s` : `${s}s`
+})
 const sourceOpen = ref({})
 const sourceText = ref({})
 
@@ -439,8 +465,24 @@ async function doUpload() {
   uploading.value = true
   uploadMsg.value = ""
   uploadErr.value = false
+  upPct.value = 0
+  upDone.value = false
+  const t0 = Date.now()
+  upStart.value = t0
+  tick.value = t0
+  timer = setInterval(() => { tick.value = Date.now() }, 1000)
   try {
-    const r = await api.uploadTechDoc(newFile.value, newTitle.value)
+    // onProgress cubre SOLO los bytes; cuando llegan al 100% el request aún
+    // sigue en el servidor (extrayendo texto + LLM). Por eso el mensaje cambia
+    // a "analizando" y corre un reloj aparte: sin eso el usuario ve la barra
+    // en 100% y asume que terminó, cuando el análisis puede tardar minutos.
+    const r = await api.uploadTechDoc(newFile.value, newTitle.value, {
+      onProgress: (loaded, total) => {
+        if (total) upPct.value = Math.round((loaded / total) * 100)
+      },
+    })
+    upDone.value = true
+    upPct.value = 100
     uploadMsg.value = r.message
     await store.loadTechDocs()
     newFile.value = null
@@ -450,6 +492,7 @@ async function doUpload() {
     uploadMsg.value = e.message
     await store.loadTechDocs()
   } finally {
+    if (timer) { clearInterval(timer); timer = null }
     uploading.value = false
   }
 }

@@ -67,6 +67,9 @@ export const useStudioStore = defineStore('studio', {
     seedingStatus: '',
     seedingProgress: 0,
     uploading: false,
+    uploadProgress: 0,
+    uploadLoaded: 0,
+    uploadTotal: 0,
     design: null,
     designPolling: false,
     designError: '',
@@ -128,8 +131,19 @@ export const useStudioStore = defineStore('studio', {
 
     async uploadBook(file) {
       this.uploading = true; this.error = ''
+      this.uploadProgress = 0; this.uploadLoaded = 0
+      this.uploadTotal = file.size || 0
       try {
-        const r = await api.uploadBook(file)
+        const r = await api.uploadBook(file, {
+          onProgress: (loaded, total) => {
+            this.uploadLoaded = loaded
+            this.uploadTotal = total || this.uploadTotal
+            this.uploadProgress = total ? Math.round((loaded / total) * 100) : 0
+          },
+        })
+        // El archivo ya está en el servidor: la barra de subida llega a 100 y
+        // ahora empieza la barra de análisis, que es otra fase.
+        this.uploadProgress = 100
         await this.loadBooks()
         const nuevo = this.books.find((b) => b.id === r.book_id)
         if (nuevo) this.selectedBook = nuevo
@@ -148,19 +162,28 @@ export const useStudioStore = defineStore('studio', {
       this.seedingProgress = 0
       const forceRegen = opts.force_regenerate !== false
       const started = Date.now()
+      // Techo generoso, no un timeout de UI. Antes eran 6 min: con un libro de
+      // 305 páginas el backend seguía trabajando a los 8 min y la barra se
+      // congelaba en 65% para siempre, que se ve idéntico a "se colgó". Un
+      // trabajo legítimamente largo tiene que seguir mostrando avance; si de
+      // verdad se traba, el backend lo marca como error y lo vemos abajo.
+      const deadline = Date.now() + 45 * 60 * 1000
+      const elapsed = () => {
+        const s = Math.round((Date.now() - started) / 1000)
+        return s >= 60 ? `${Math.floor(s / 60)} min ${s % 60}s` : `${s}s`
+      }
       try {
         const r = await api.analyzeBook(bid, forceRegen)
-        const deadline = Date.now() + 6 * 60 * 1000
         while (Date.now() < deadline) {
-          await new Promise((res) => setTimeout(res, 4000))
+          await new Promise((res) => setTimeout(res, 3000))
           const s = await api.getBookStatus(bid)
           this.seedingStatus = s.status
           this.seedingProgress = s.progress ?? 0
-          this.seedingMessage = bookStatusLabel(s.status, s.progress)
+          this.seedingMessage = `${bookStatusLabel(s.status, s.progress)} · ${elapsed()}`
           if (s.ideas?.length) {
             this.ideas = s.ideas
             const secs = Math.round((Date.now() - started) / 1000)
-            this.seedingMessage = `¡${s.ideas.length} ideas listas en ${secs}s!`
+            this.seedingMessage = `¡${s.ideas.length} ideas listas en ${Math.floor(secs / 60)} min ${secs % 60}s!`
             await this.openBook(bid)
             return r
           }
@@ -174,7 +197,7 @@ export const useStudioStore = defineStore('studio', {
         }
         const final = await api.getBookStatus(bid)
         this.ideas = final.ideas || []
-        this.seedingMessage = 'El análisis sigue en cola. Revisalo desde la biblioteca.'
+        this.seedingMessage = `Sigue trabajando (${elapsed()}). Podés seguir con la biblioteca.`
         return r
       } catch (e) { this.error = e.message }
       finally { this.seeding = false }
@@ -353,7 +376,12 @@ export const useStudioStore = defineStore('studio', {
 
     async pollDesign(designId, opts = {}) {
       const interval = opts.interval ?? 4000
-      const timeoutMs = opts.timeoutMs ?? 6 * 60 * 1000
+      // Antes 6 min. Flux en una 4050 con lowvram tarda legítimamente varios
+      // minutos por imagen y a veces hay cola: 6 min cortaba con jobs que iban
+      // bien y el usuario veía "tarda demasiado" sobre un render que salía a
+      // los 7. Mismo criterio que en seedIdeas: el techo es para no colgarse
+      // para siempre, no para abandonar trabajo sano.
+      const timeoutMs = opts.timeoutMs ?? 20 * 60 * 1000
       this.designPolling = true
       this.designError = ''
       this.design = null

@@ -131,7 +131,17 @@
         <div v-if="store.designPolling" class="flex flex-col items-center gap-3 px-6 py-12 text-center">
           <span class="size-2 animate-pulse rounded-full bg-amber-400"></span>
           <p class="text-sm font-semibold text-amber-300">{{ phaseLabel(store.design?.status || 'queued') }}</p>
-          <p v-if="store.design?.progress" class="text-xs text-zinc-500">Progreso: {{ store.design.progress }}%</p>
+          <!-- Barra de la generación: antes el progreso era sólo el texto
+               "Progreso: 45%", sin ninguna señal visual de avance. -->
+          <div class="w-full max-w-xs">
+            <div class="h-2 w-full overflow-hidden rounded-full bg-zinc-800">
+              <div class="h-full rounded-full bg-amber-400 transition-all duration-300 ease-out"
+                   :style="{ width: designProgress + '%' }"></div>
+            </div>
+            <p class="mt-1 font-mono text-[11px] tabular-nums text-zinc-500">
+              {{ designProgress }}% · {{ designElapsed }}
+            </p>
+          </div>
           <p class="text-xs text-zinc-500">El backend encola el trabajo y la imagen aparece sola acá cuando Flux termine.</p>
         </div>
 
@@ -240,7 +250,7 @@
 </template>
 
 <script setup>
-import { computed, ref, reactive, onMounted, watch, nextTick } from "vue"
+import { computed, ref, reactive, onMounted, watch, nextTick, onUnmounted } from "vue"
 import { useStudioStore, designPhaseLabel } from "../stores/studio"
 import { api } from "../services/api"
 
@@ -251,6 +261,38 @@ const designId = computed(() => store.design?.id)
 const recentDesigns = computed(() => store.jobs.slice(0, 6))
 const hasImage = (job) => Boolean(String(job?.image_url || '').trim())
 const DESIGN_POLLING_STATUSES = ['queued', 'refining_prompt', 'generating', 'processing']
+
+// ── Progreso de la generación ─────────────────────────────────────────────
+// El backend expone design.progress, pero en varias fases viene en 0 o null
+// durante minutos (espera en cola, swap de VRAM). Una barra clavada en 0% es
+// indistinguible de "colgado", que es justo la sensación que había que eliminar.
+// Por eso: piso no-cero mientras se pollée + reloj de elapsed, para que siempre
+// haya una señal de vida aunque el backend no reporte avance.
+const pollStart = ref(Date.now())
+const tick = ref(Date.now())
+let timer = null
+watch(() => store.designPolling, (on) => {
+  if (on) {
+    pollStart.value = Date.now()
+    if (!timer) timer = setInterval(() => { tick.value = Date.now() }, 1000)
+  } else if (timer) {
+    clearInterval(timer); timer = null
+  }
+})
+onUnmounted(() => { if (timer) clearInterval(timer) })
+
+const designProgress = computed(() => {
+  const raw = Number(store.design?.progress ?? 0)
+  if (raw > 0) return Math.min(99, raw)
+  // Sin avance reportado: al menos mostrar ~8% mientras el job está vivo, para
+  // que la barra exista y se mueva. El 99 se reserva para el estado real casi listo.
+  return store.designPolling ? 8 : 0
+})
+const designElapsed = computed(() => {
+  void tick.value //dependency: recalcula cada segundo
+  const s = Math.round((tick.value - pollStart.value) / 1000)
+  return s >= 60 ? `${Math.floor(s / 60)} min ${s % 60}s` : `${s}s`
+})
 
 // ── F3: preview de mockup por posición + espejo ─────────────────────────────
 const mockupOpts = reactive({ position: 'center_chest', mirror: false, side: 'back', nonce: 0 })

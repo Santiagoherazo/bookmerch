@@ -91,19 +91,43 @@ async function req(url, opts = {}) {
   return res.json()
 }
 
+// Subida con progreso real. fetch() no puede reportar progreso de subida (sólo
+// de descarga), así que para el byte-a-byte hace falta XMLHttpRequest: el evento
+// upload.onprogress trae loaded/total mientras el archivo viaja. Para un PDF de
+// 76 MB la diferencia es "Subiendo…" contra una barra que avanza de verdad.
+function uploadWithProgress(url, formData, { onProgress, timeoutMs = 0 } = {}) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest()
+    if (timeoutMs) xhr.timeout = timeoutMs
+    xhr.open('POST', url, true)
+    if (VITE_API_KEY) xhr.setRequestHeader('X-Api-Key', VITE_API_KEY)
+    if (VITE_ADMIN_KEY) xhr.setRequestHeader('X-Admin-Key', VITE_ADMIN_KEY)
+    // NO seteamos Content-Type a mano: el browser tiene que poner el boundary
+    // multipart. Si lo forzamos, FastAPI no parsea el form y responde 422.
+    xhr.upload.onprogress = (e) => {
+      if (e.lengthComputable && onProgress) onProgress(e.loaded, e.total)
+    }
+    xhr.onload = () => {
+      let body = null
+      try { body = JSON.parse(xhr.responseText) } catch { /* noop */ }
+      if (xhr.status >= 200 && xhr.status < 300) return resolve(body)
+      const detail = body?.detail
+      const msg = typeof detail === 'string' ? detail
+                : detail?.message || xhr.responseText.slice(0, 200)
+      reject(new Error(`HTTP ${xhr.status}: ${msg}`))
+    }
+    xhr.onerror   = () => reject(new Error('Error de red al subir el archivo'))
+    xhr.ontimeout = () => reject(new Error('La subida excedió el tiempo de espera'))
+    xhr.send(formData)
+  })
+}
+
 export const api = {
   listBooks:       () => req(API.books()),
-  uploadBook:      (file) => {
+  uploadBook:      (file, opts = {}) => {
     const fd = new FormData()
     fd.append('file', file)
-    const res = apiFetch(API.bookUpload(), { method: 'POST', body: fd })
-    return res.then(async (r) => {
-      if (!r.ok) {
-        const text = await r.text().catch(() => '')
-        throw new Error(`HTTP ${r.status}: ${text.slice(0, 200)}`)
-      }
-      return r.json()
-    })
+    return uploadWithProgress(API.bookUpload(), fd, opts)
   },
   getBookStatus:   (id) => req(API.bookStatus(id)),
   listIdeas:       (id) => req(API.bookStatus(id)).then((r) => r.ideas || []),
@@ -154,19 +178,14 @@ export const api = {
 
   // Cerebro técnico (v48): documentación de producción → directivas de ideas/prompts.
   techDocs:            () => req(API.technicalDocs()).catch(() => []),
-  uploadTechDoc:       (file, title = '') => {
+  uploadTechDoc:       (file, title = '', opts = {}) => {
     const fd = new FormData()
     fd.append('file', file)
     if (title) fd.append('title', title)
-    return apiFetch(API.technicalDocsUpload(), { method: 'POST', body: fd }).then(async (r) => {
-      if (!r.ok) {
-        const text = await r.text().catch(() => '')
-        let msg = text.slice(0, 200)
-        try { msg = JSON.parse(text).detail || msg } catch { /* noop */ }
-        throw new Error(`HTTP ${r.status}: ${msg}`)
-      }
-      return r.json()
-    })
+    // XHR (no fetch) para poder reportar bytes: un PDF de 76 MB tarda lo
+    // suficiente como para que el usuario piense que colgó. fetch() no expone
+    // progreso de subida.
+    return uploadWithProgress(API.technicalDocsUpload(), fd, opts)
   },
   deleteTechDoc:       (id) => req(`${API.technicalDocs()}/${id}`, { method: 'DELETE' }),
   techDocSourceText:   (id) =>
