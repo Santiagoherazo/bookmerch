@@ -277,11 +277,47 @@ export const useStudioStore = defineStore('studio', {
           this.currentIdea = pending.idea
           if (pending.book_id) {
             this.selectedBookId = pending.book_id
-            await this.openBook(pending.book_id).catch((e) => { this.error = e.message })
+            try {
+              await this.openBook(pending.book_id)
+            } catch {
+              // El libro ya no existe (p.ej. base reiniciada): no dejamos el
+              // Studio atrapado en un error. Descartamos la idea obsoleta para
+              // que el usuario vea el estado vacío con su llamada a la acción.
+              this.forgetIdea()
+              return
+            }
+            // openBook no lanza, pero deja this.error si falló: si el libro no
+            // está en la lista real, la idea es obsoleta → la descartamos.
+            if (this.error) {
+              this.forgetIdea()
+              return
+            }
           }
         }
       } catch { /* noop */ }
     },
+
+    // Descarta la idea pendiente (incluye sessionStorage) y deja el Studio
+    // en estado navegable en vez de mostrar un error irrecuperable.
+    forgetIdea() {
+      this.currentIdea = null
+      this.selectedBookId = null
+      this.ideas = []
+      this.error = ''
+      this.designError = ''
+      try { window.sessionStorage.removeItem(IDEA_KEY) } catch { /* noop */ }
+    },
+
+    // Cierra el panel de resultado y devuelve al usuario a la idea, para poder
+    // volver a generar sin perder el contexto.
+    backToIdea() {
+      this.design = null
+      this.designError = ''
+      this.catalogUrl = ''
+      this.designPolling = false
+    },
+
+    clearError() { this.error = '' },
 
     selectIdea(idea) {
       this.currentIdea = idea
@@ -474,6 +510,10 @@ export const useStudioStore = defineStore('studio', {
         return this.design
       } catch (e) { this.error = e.message; throw e }
     },
+
+    // Cierra el panel de resultado y vuelve a la idea activa para poder
+    // generar otra variante sin perder el contexto.
+    closeDesign() { this.backToIdea() },
 
     async generateCatalog(designIds) {
       this.catalogPending = true; this.error = ''

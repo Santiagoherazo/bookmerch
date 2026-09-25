@@ -126,10 +126,15 @@ class TrendsDB:
     def _load(self) -> dict:
         if self._path.exists():
             try:
-                return json.loads(self._path.read_text(encoding="utf-8"))
+                loaded = json.loads(self._path.read_text(encoding="utf-8"))
+                # El archivo debe ser un dict {id: trend}. Si alguien lo dejó
+                # como lista (o cualquier otro tipo), no reventamos con un 500
+                # eterno: lo reconstruimos desde las built-in.
+                if isinstance(loaded, dict):
+                    return loaded
             except Exception:
                 pass
-        # Primera vez: sembrar con las tendencias built-in
+        # Primera vez (o archivo inválido): sembrar con las tendencias built-in
         seed = {k: {**v, "id": k, "builtin": True} for k, v in CURRENT_TRENDS.items()}
         self._path.write_text(json.dumps(seed, ensure_ascii=False, indent=2), encoding="utf-8")
         return seed
@@ -197,7 +202,11 @@ class StyleLearnerDB:
     def _load_index(self) -> dict:
         if self._index_path.exists():
             try:
-                return json.loads(self._index_path.read_text())
+                loaded = json.loads(self._index_path.read_text())
+                # Debe ser un dict {id: estilo}. Si quedó como lista u otro tipo,
+                # arrancamos vacío en vez de propagar un 500 al panel.
+                if isinstance(loaded, dict):
+                    return loaded
             except Exception:
                 pass
         return {}

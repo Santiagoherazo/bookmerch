@@ -16,7 +16,10 @@
       </div>
     </header>
 
-    <p v-if="store.error" class="mb-5 rounded-lg bg-red-950/60 px-4 py-3 text-sm text-red-300">{{ store.error }}</p>
+    <p v-if="store.error" class="mb-5 flex items-start gap-3 rounded-lg bg-red-950/60 px-4 py-3 text-sm text-red-300">
+      <span class="flex-1">{{ store.error }}</span>
+      <button class="shrink-0 text-xs text-red-400/70 hover:text-red-200" title="Descartar el mensaje" @click="store.clearError()">✕</button>
+    </p>
 
     <section v-if="recentDesigns.length" class="card mb-5 overflow-hidden">
       <div class="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800 px-5 py-3">
@@ -105,7 +108,7 @@
         </div>
 
         <div class="flex gap-3">
-          <button class="btn btn-primary btn-sm flex-1" @click="generate()" :disabled="store.loading || store.designPolling">
+          <button id="generate-cta" class="btn btn-primary btn-sm flex-1" @click="generate()" :disabled="store.loading || store.designPolling">
             <template v-if="store.designPolling">
               <span class="size-2 animate-pulse rounded-full bg-zinc-900"></span>
               {{ phaseLabel(store.design?.status || 'queued') }}
@@ -122,7 +125,7 @@
       <div class="card overflow-hidden">
         <div class="flex items-center justify-between border-b border-zinc-800 px-5 py-3">
           <span class="text-[10px] uppercase tracking-widest text-amber-300">Resultado del diseño</span>
-          <button class="text-xs text-zinc-500 hover:text-zinc-300" @click="closeResult()">Cerrar vista ✕</button>
+          <button class="btn btn-ghost btn-sm" @click="goBack()">← Volver a la idea</button>
         </div>
 
         <div v-if="store.designPolling" class="flex flex-col items-center gap-3 px-6 py-12 text-center">
@@ -196,6 +199,10 @@
               Confirmado ✓
             </span>
             <span class="ml-auto flex flex-wrap items-center gap-2">
+              <button v-if="store.currentIdea" class="btn btn-ghost btn-sm" :disabled="store.loading || store.designPolling"
+                @click="goBackAndGenerate()">
+                Generar otra variante →
+              </button>
               <button v-if="store.design.status !== 'done' && store.design.status !== 'error'"
                 class="btn btn-primary btn-sm" :disabled="store.approvingDesign" @click="approve()">
                 {{ store.approvingDesign ? 'Confirmando…' : 'Aprobar pieza →' }}
@@ -219,8 +226,15 @@
     </section>
 
     <div v-if="!store.currentIdea && !store.design && !store.designPolling" class="mt-12 flex flex-col items-center gap-3 text-center">
-      <p class="text-sm text-zinc-500">No hay una idea seleccionada.</p>
-      <RouterLink to="/" class="btn btn-ghost btn-sm">Ir a la biblioteca →</RouterLink>
+      <template v-if="!store.books.length">
+        <p class="text-sm font-semibold text-zinc-400">Todavía no hay ningún libro cargado.</p>
+        <p class="max-w-sm text-xs text-zinc-500">Subí un libro y el motor extrae ideas de merch. Después volvé acá para diseñar cada idea.</p>
+        <RouterLink to="/generate" class="btn btn-primary btn-sm mt-1">Subir un libro →</RouterLink>
+      </template>
+      <template v-else>
+        <p class="text-sm text-zinc-500">No hay una idea seleccionada.</p>
+        <RouterLink to="/" class="btn btn-ghost btn-sm">Ir a la biblioteca →</RouterLink>
+      </template>
     </div>
   </div>
 </template>
@@ -350,6 +364,22 @@ const closeResult = () => {
   store.design = null
   store.designError = ''
   store.catalogUrl = ''
+}
+
+// Volver a la vista de la idea: cierra el resultado y sube arriba para que la
+// idea y el botón «Generar» queden a la vista (antes el usuario quedaba
+// atrapado sin forma de generar otro diseño).
+const goBack = () => {
+  store.closeDesign()
+  window.scrollTo({ top: 0, behavior: 'smooth' })
+}
+
+const goBackAndGenerate = () => {
+  goBack()
+  nextTick(() => {
+    const btn = document.getElementById('generate-cta')
+    btn?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+  })
 }
 
 onMounted(() => {
