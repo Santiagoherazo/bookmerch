@@ -208,15 +208,12 @@ class TechnicalDocsDB:
         return {}
 
     def _save_index(self):
-        merged = self._index
-        try:
-            if self._index_path.exists():
-                disk = json.loads(self._index_path.read_text())
-                if isinstance(disk, dict):
-                    merged = {**disk, **self._index}
-        except Exception:
-            merged = self._index
-        self._index_path.write_text(json.dumps(merged, ensure_ascii=False, indent=2))
+        # v73.5 — self._index es la única fuente de verdad. Antes se mergeaba
+        # con el disco ({**disk, **self._index}), lo que resucitaba en cada save
+        # los docs que delete_doc acababa de borrar: el borrado se desvanecía y
+        # el doc volvía al listado. technical_docs sólo lo escribe el proceso
+        # del backend (un único escritor), así que el merge no protecía nada.
+        self._index_path.write_text(json.dumps(self._index, ensure_ascii=False, indent=2))
 
     def _doc_dir(self, doc_id: str) -> Path:
         d = self._dir / doc_id
