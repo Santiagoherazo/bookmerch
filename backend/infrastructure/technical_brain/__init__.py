@@ -24,10 +24,12 @@ Flujo:
 from __future__ import annotations
 
 import datetime
+import difflib
 import json
 import logging
 import os
 import re
+import unicodedata
 import uuid
 from pathlib import Path
 from typing import Optional
@@ -124,6 +126,14 @@ _ANALYZE_NUM_CTX = 16_384
 # este modelo: se cortaba a mitad de estructura y json.loads fallaba aunque el
 # modelo obedeciera. Medido: 3 reglas extraídas con 4096.
 _ANALYZE_NUM_PREDICT = 4096
+# v73.5 — tope de reglas tras fusionar los chunks. Con 11 chunks × 5 reglas el
+# merged sin límite devolvía 50+ reglas, que es ruido para el matcher.
+_MERGE_MAX_RULES = 25
+# Umbral de similitud para descartar reglas repetidas entre chunks. Medido con
+# casos reales del corpus: reformulaciones del mismo consejo ("un mínimo de
+# 1 mm de texto" / "textos mínimos de 1 mm" / "el tamaño mínimo de texto es
+# 1 mm") dan 0.48–0.64, mientras que reglas realmente distintas dan 0.30.
+_RULE_DEDUPE_SIM = 0.45
 
 def extract_doc_text(data: bytes, filename: str) -> str:
     """Extrae texto plano de un PDF (pypdf) o TXT/MD (utf-8)."""
@@ -163,7 +173,12 @@ def extract_doc_text(data: bytes, filename: str) -> str:
         except UnicodeDecodeError:
             text = data.decode("latin-1", errors="replace")
 
-    return _sample_text(text, MAX_ANALYZE_CHARS)
+    # v73.5 — se devuelve el texto COMPLETO. Antes pasaba por _sample_text(),
+    # que se quedaba con el 60% inicial + 40% final: en un libro de 305 págs
+    # eso es la portada legal y los agradecimientos, y el 91% del contenido
+    # (195k de 195k chars) nunca llegaba al LLM. Ahora el troceado por chunks
+    # es el que decide qué entra en cada llamada.
+    return text
 
 
 def _sample_text(text: str, max_chars: int) -> str:
@@ -345,23 +360,179 @@ async def analyze_technical_doc(
     text: str,
     title: str,
     ollama_url: str | None = None,
+    progress=None,
 ) -> dict | None:
     """
     Envía el texto extraído a Ollama y devuelve el conocimiento estructurado.
     Devuelve None si el LLM no responde JSON válido (el documento se marca
     como 'failed').
+
+    v73.5 — Por chunks. Antes se mandaba sólo _sample_text(): 60% del principio
+    + 40% del final. En un manual técnico eso funciona (intro + specs), pero en
+    un libro de 305 páginas el 60% inicial es la portada legal y el 40% final
+    los agradecimientos: el modelo recibía 18k chars de 195k y devolvía reglas
+    INVENTADAS porque no había visto el contenido. Ahora se parte el texto
+    completo en trozos de MAX_ANALYZE_CHARS y se analiza cada uno.
     """
+    chunks = _split_chunks(text)
+    if not chunks:
+        return None
+
+    results: list[dict] = []
+    for i, chunk in enumerate(chunks, start=1):
+        if progress:
+            try:
+                progress(i, len(chunks))
+            except Exception:
+                pass
+        part = await _analyze_chunk(chunk, title, i, len(chunks), ollama_url)
+        if part:
+            results.append(part)
+
+    if not results:
+        return None
+    if len(results) == 1:
+        return results[0]
+    return _merge_results(results)
+
+
+def _split_chunks(text: str) -> list[str]:
+    """Parte el texto en trozos de MAX_ANALYZE_CHARS, cortando en saltos de
+    párrafo para no partir una frase a la mitad."""
+    if not text.strip():
+        return []
+    if len(text) <= MAX_ANALYZE_CHARS:
+        return [text]
+
+    chunks: list[str] = []
+    cur = ""
+    for para in re.split(r"\n\s*\n", text):
+        # un párrafo más solo no puede exceder el presupuesto del chunk
+        if len(para) > MAX_ANALYZE_CHARS:
+            if cur:
+                chunks.append(cur)
+                cur = ""
+            for i in range(0, len(para), MAX_ANALYZE_CHARS):
+                chunks.append(para[i:i + MAX_ANALYZE_CHARS])
+            continue
+        if len(cur) + len(para) + 2 > MAX_ANALYZE_CHARS:
+            chunks.append(cur)
+            cur = para
+        else:
+            cur = f"{cur}\n\n{para}" if cur else para
+    if cur.strip():
+        chunks.append(cur)
+    return chunks
+
+
+def _as_rule_lines(value) -> list[str]:
+    """Normaliza a strings. El modelo a veces devuelve las listas de reglas
+    como dicts {'category':..,'rule':..} aunque el schema pida strings."""
+    out: list[str] = []
+    for item in value or []:
+        if isinstance(item, dict):
+            txt = str(item.get("rule") or item.get("text") or "").strip()
+            if txt:
+                out.append(txt)
+        elif isinstance(item, str) and item.strip():
+            out.append(item.strip())
+    return out
+
+
+def _norm_for_dedupe(text: str) -> str:
+    """Normaliza para comparar reglas: minúsculas, sin acentos, sin puntuación
+    y con palabras de menos de 3 letras Drops (artículos y preposiciones)."""
+    t = unicodedata.normalize("NFD", str(text).lower())
+    t = "".join(c for c in t if unicodedata.category(c) != "Mn")
+    t = re.sub(r"[^a-z0-9ñ\s]", " ", t)
+    return " ".join(w for w in t.split() if len(w) >= 3)
+
+
+def _similar(a: str, b: str) -> float:
+    return difflib.SequenceMatcher(None, a, b).ratio()
+
+
+def _merge_results(parts: list[dict]) -> dict:
+    """Fusiona los resultados de cada chunk en un solo documento de conocimiento."""
+    merged: dict = {
+        "summary": "", "categoria": "general", "main_topics": [],
+        "print_methods": [], "rules": [], "production_notes": [],
+        "palette_rules": [], "typography_rules": [], "prohibitions": [],
+    }
+
+    cats: list[str] = []
+    for p in parts:
+        if not isinstance(p, dict):
+            continue
+        if not merged["summary"] and str(p.get("summary") or "").strip():
+            merged["summary"] = str(p["summary"]).strip()
+        cat = str(p.get("categoria") or "general").strip()
+        if cat in TECH_DOC_CATEGORIES and cat != "general":
+            cats.append(cat)
+        for field in ("main_topics", "print_methods", "production_notes",
+                      "palette_rules", "typography_rules", "prohibitions"):
+            for line in _as_rule_lines(p.get(field)):
+                if line not in merged[field]:
+                    merged[field].append(line)
+        for r in p.get("rules") or []:
+            if isinstance(r, dict) and str(r.get("rule") or "").strip():
+                merged["rules"].append(r)
+
+    if cats:
+        # la categoría más frecuente entre los chunks que sí clasificaron
+        merged["categoria"] = max(set(cats), key=cats.count)
+
+    # Dedupe por similitud de texto. Se comparan las reglas normalizadas con
+    # difflib porque el mismo concepto vuelve redactado distinto entre chunks
+    # ("un mínimo de 1 mm de texto" / "textos mínimos de 1 mm"), y una lista de
+    # stopwords dejaba pasar los duplicados o descartaba reglas por el motivo
+    # equivocado (se comía "textos"/"mínimos", que son justamente el contenido).
+    uniq: list[dict] = []
+    kept_norm: list[str] = []
+    for r in merged["rules"]:
+        txt = str(r.get("rule", "")).strip()
+        if not txt:
+            continue
+        norm = _norm_for_dedupe(txt)
+        if not norm:
+            continue
+        if any(_similar(norm, prev) >= _RULE_DEDUPE_SIM for prev in kept_norm):
+            continue
+        kept_norm.append(norm)
+        uniq.append(r)
+    merged["rules"] = uniq[:_MERGE_MAX_RULES]
+
+    for field, cap in (
+        ("main_topics", 6), ("print_methods", 6), ("production_notes", 6),
+        ("palette_rules", 6), ("typography_rules", 6), ("prohibitions", 6),
+    ):
+        merged[field] = merged[field][:cap]
+
+    merged["summary"] = merged["summary"][:500]
+    return merged
+
+
+async def _analyze_chunk(
+    text: str,
+    title: str,
+    idx: int,
+    total: int,
+    ollama_url: str | None = None,
+) -> dict | None:
+    """Analiza un solo trozo. Devuelve None si el LLM no responde JSON válido."""
     url = ollama_url or os.getenv("OLLAMA_LOCAL_URL", "http://ollama:11434")
     model = os.getenv("OLLAMA_MODEL", "llama3.1:8b")
 
+    where = f" (parte {idx} de {total})" if total > 1 else ""
     user_prompt = (
-        f"Documento técnico: {title}\n\n"
-        f"Texto del documento (puede estar truncado):\n\n{text[:MAX_ANALYZE_CHARS]}\n\n"
+        f"Documento técnico: {title}{where}\n\n"
+        f"Texto del documento:\n\n{text}\n\n"
         f"Extrae el conocimiento accionable y responde SOLO con este JSON (sin markdown, "
         f"sin texto antes ni después):\n{_ANALYSIS_SCHEMA}\n"
         f"IMPORTANTE: respeta los máximos del esquema (5 reglas, 3 por lista) y elige UN valor "
-        f"exacto de cada enum, no la lista de opciones. Si el documento no es técnico, devuelve "
-        f"resumen y topics y deja las listas vacías."
+        f"exacto de cada enum, no la lista de opciones. Extrae SÓLO lo que esté escrito en este "
+        f"texto: si no dice algo, no lo inventes. Si no es un documento técnico, devuelve el "
+        f"resumen y los topics y deja las listas vacías."
     )
 
     try:
@@ -380,16 +551,16 @@ async def analyze_technical_doc(
                 },
             )
             if resp.status_code != 200:
-                log.warning(f"analyze_technical_doc: HTTP {resp.status_code} — {resp.text[:200]}")
+                log.warning(f"analyze_technical_doc{where}: HTTP {resp.status_code} — {resp.text[:200]}")
                 return None
             raw = resp.json()["message"]["content"]
     except Exception as e:
-        log.warning(f"analyze_technical_doc: excepción ({type(e).__name__}): {e}")
+        log.warning(f"analyze_technical_doc{where}: excepción ({type(e).__name__}): {e}")
         return None
 
     m = re.search(r"\{[\s\S]*\}", raw)
     if not m:
-        log.warning("analyze_technical_doc: respuesta sin JSON parseable")
+        log.warning(f"analyze_technical_doc{where}: respuesta sin JSON parseable")
         return None
     try:
         data = json.loads(m.group())
@@ -429,6 +600,11 @@ async def analyze_technical_doc(
             "applies_to": str(r.get("applies_to", "all") or "all")[:60],
         })
     data["rules"] = rules
+    # v73.5 — el modelo devuelve estas listas como dicts {'category','rule'}
+    # aunque el schema pida strings. El matcher de abajo las tokeniza como
+    # texto, así que se normalizan a strings acá.
+    for f in ("production_notes", "palette_rules", "typography_rules", "prohibitions"):
+        data[f] = _as_rule_lines(data.get(f))
     return data
 
 
