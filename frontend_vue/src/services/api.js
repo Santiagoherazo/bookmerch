@@ -188,14 +188,17 @@ export const api = {
     return uploadWithProgress(API.technicalDocsUpload(), fd, opts)
   },
   deleteTechDoc:       (id) => req(`${API.technicalDocs()}/${id}`, { method: 'DELETE' }),
+  // v73.6: antes pegaba GET /source, que devuelve el PDF binario completo
+  // (76 MB, sin Range) y el browser lo pasaba por res.text() — la página se
+  // quedaba pensando. /preview devuelve el texto extraído, acotado.
   techDocSourceText:   (id) =>
-    apiFetch(API.technicalDocSource(id)).then(async (res) => {
-      if (!res.ok) {
-        const text = await res.text().catch(() => '')
-        throw new Error(`HTTP ${res.status}: ${text.slice(0, 200)}`)
-      }
-      return res.text()
-    }).catch((e) => { throw e }),
+    req(`${API.technicalDocs()}/${id}/preview`, { method: 'GET' })
+      .then((d) => {
+        const head = d.truncated
+          ? `(mostrando ${(d.text || '').length.toLocaleString('es-AR')} de ${(d.total_chars || 0).toLocaleString('es-AR')} caracteres)\n\n`
+          : ''
+        return head + (d.text || '')
+      }),
   matchTechDocs:       (ctx) =>
     req(API.technicalDocsMatch(), { method: 'POST', body: JSON.stringify(ctx || {}) })
       .catch(() => ({ matches: [] })),

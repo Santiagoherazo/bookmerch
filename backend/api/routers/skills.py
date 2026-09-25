@@ -5,6 +5,7 @@ v24: Imágenes almacenadas en MinIO — endpoint /styles/{id}/image/{side} sirve
 """
 from __future__ import annotations
 import os, uuid
+import asyncio
 from pathlib import Path
 from typing import Optional, List
 from fastapi import APIRouter, HTTPException, UploadFile, File, Form, Response, Depends
@@ -213,8 +214,13 @@ async def learn_from_images(
     # pipeline (ANALYZE/GENERATE) está usando la GPU cuando llava intenta cargar,
     # hay un race de VRAM no serializado → la visión a veces funciona, a veces no.
     # Mismo lock (c.pipeline_lock v73.3) y mismo shape 409 que books.py/designs.py.
+    # TTL corto + heartbeat. El default de RedisPipelineLock es 5400s (90 min)
+    # y learn-style tarda ~1 min: si el worker muere, el finally no corre y el
+    # lock dejaba la subida bloqueada 83 minutos. Con TTL corto + refresh, un
+    # crash se autonomous-recupera en minutos sin pisar un job sano.
+    _LOCK_TTL = 300
     _lock_owner = f"learn:{style_id}"
-    if not await c.pipeline_lock.acquire(_lock_owner):
+    if not await c.pipeline_lock.acquire(_lock_owner, ttl=_LOCK_TTL):
         _ocupante = await c.pipeline_lock.owner()
         raise HTTPException(
             status_code=409,
@@ -226,6 +232,16 @@ async def learn_from_images(
             },
         )
 
+    async def _heartbeat():
+        while True:
+            await asyncio.sleep(_LOCK_TTL / 3)
+            try:
+                if not await c.pipeline_lock.refresh(_lock_owner, ttl=_LOCK_TTL):
+                    return
+            except Exception:
+                return
+
+    _hb = asyncio.create_task(_heartbeat())
     try:
         # Construir lista etiquetada: [(path, label, bytes, suffix)]
         labeled_paths: list[tuple] = []
@@ -333,6 +349,7 @@ async def learn_from_images(
     finally:
         # v73.4 — liberar el lock global de pipeline al terminar (éxito/error).
         # RedisPipelineLock.release es compare-and-del: nunca pisa un lock ajeno.
+        _hb.cancel()
         await c.pipeline_lock.release(_lock_owner)
 
 # FIX BACKEND 4: /styles/match declarado ANTES de /styles/{style_id}/image/{side}

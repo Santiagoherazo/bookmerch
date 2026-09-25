@@ -276,6 +276,11 @@ class TechnicalDocsDB:
             "summary":          doc.get("summary", ""),
             "knowledge":        doc.get("knowledge", {}),
             "content_hash":     doc.get("content_hash", ""),
+            # v73.6: preview del texto extraído para el panel "ver fuente".
+            # Tiene que estar en el whitelist: save_doc() arma el registro con
+            # esta lista, así que un campo ausente se pierde en silencio.
+            "text_preview":     doc.get("text_preview", ""),
+            "text_chars":       doc.get("text_chars", 0),
             "created_at":       doc.get("created_at") or datetime.datetime.now().isoformat(),
         }
         # v73.5 — read-modify-write contra disco: si no, este worker pisaría

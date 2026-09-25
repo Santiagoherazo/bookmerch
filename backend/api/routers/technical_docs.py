@@ -97,6 +97,57 @@ def get_doc_source(doc_id: str):
     )
 
 
+PREVIEW_MAX_CHARS = 40_000
+
+
+def _build_text_preview(text: str) -> str:
+    """Preview del texto extraído, acotado.
+
+    Corta por párrafo para no partir una frase y avisa cuánto se omitió, así
+    nadie cree que está viendo el documento entero.
+    """
+    text = (text or "").strip()
+    if len(text) <= PREVIEW_MAX_CHARS:
+        return text
+    cut = text.rfind("\n", 0, PREVIEW_MAX_CHARS)
+    if cut < PREVIEW_MAX_CHARS // 2:
+        cut = PREVIEW_MAX_CHARS
+    return (
+        text[:cut].rstrip()
+        + f"\n\n[… {len(text) - cut:,} caracteres más. "
+        + f"El documento tiene {len(text):,} caracteres en total. …]"
+    )
+
+
+@router.get("/{doc_id}/preview")
+def get_doc_preview(doc_id: str):
+    """Texto extraído del documento (acotado) para el panel 'ver fuente'.
+
+    Antes 'ver fuente' pegaba un GET a /source, que devuelve el PDF binario
+    completo: 76 MB en una request, sin Range, y el browser los pasaba por
+    res.text(). La página se quedaba pensando.
+    """
+    doc = _db.get_doc(doc_id)
+    if not doc:
+        raise HTTPException(status_code=404, detail="Documento técnico no encontrado")
+    preview = doc.get("text_preview")
+    if not preview:
+        total = doc.get("text_chars") or 0
+        if total:
+            return {"doc_id": doc_id, "text": "", "truncated": True, "total_chars": total,
+                    "note": "Este documento se subió antes de guardar el preview de texto."}
+        raise HTTPException(
+            status_code=404,
+            detail="Este documento no tiene texto extraído (¿es un PDF escaneado?)",
+        )
+    return {
+        "doc_id":      doc_id,
+        "text":        preview,
+        "truncated":   len(preview) >= PREVIEW_MAX_CHARS,
+        "total_chars": doc.get("text_chars") or len(preview),
+    }
+
+
 @router.delete("/{doc_id}")
 def delete_doc(doc_id: str):
     """Elimina un documento técnico (registro + archivo fuente)."""
@@ -168,6 +219,12 @@ async def upload_doc(
 
     knowledge = await analyze_technical_doc(text, title=title)
 
+    # v73.6 — "ver fuente" no puede servir el PDF crudo: son 76 MB de binario
+    # que el browser baja entero y el frontend convierte con res.text(), que
+    # cuelga la página. Guardamos un preview del texto REAL que se analizando
+    # (ya lo tenemos en memoria acá, no cuesta re-extraer).
+    preview = _build_text_preview(text)
+
     if knowledge:
         _db.save_doc({
             "id":               doc_id,
@@ -180,6 +237,8 @@ async def upload_doc(
             "summary":          knowledge.get("summary", ""),
             "knowledge":        knowledge,
             "content_hash":     content_hash,
+            "text_preview":     preview,
+            "text_chars":       len(text),
         })
     else:
         _db.save_doc({
@@ -193,6 +252,8 @@ async def upload_doc(
             "summary":          "",
             "knowledge":        {},
             "content_hash":     content_hash,
+            "text_preview":     preview,
+            "text_chars":       len(text),
         })
 
     doc = _db.get_doc(doc_id)

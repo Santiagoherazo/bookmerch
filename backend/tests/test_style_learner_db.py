@@ -123,3 +123,24 @@ def test_indice_corrupto_no_revienta(dos_workers):
     assert b.list_styles() == []
     (Path(b._index_path)).write_text("{roto")
     assert b.list_styles() == []
+
+
+# ── lock del pipeline: un worker muerto no puede dejar la subida bloqueada ────
+
+def test_learn_style_no_usa_el_ttl_default_de_90_min():
+    """El default de RedisPipelineLock es 5400s y learn-style tarda ~1 min.
+    Si el worker muere, el finally no corre y el lock bloquea 83 minutos: eso
+    se reportó como un 502 seguido de 'no puedo subir estilos'."""
+    import inspect
+    from api.routers import skills
+
+    src = inspect.getsource(skills.learn_from_images)
+    codigo = "\n".join(
+        l for l in src.splitlines() if not l.strip().startswith("#")
+    )
+    assert "ttl=_LOCK_TTL" in codigo, (
+        "learn_style tiene que pasar un TTL corto al lock, no usar el default"
+    )
+    assert "pipeline_lock.refresh" in codigo, (
+        "falta el heartbeat: sin refresh, un job lento pierde el lock a mitad de camino"
+    )
