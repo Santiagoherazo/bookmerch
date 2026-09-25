@@ -13,7 +13,6 @@
           <span v-if="store.seeding" class="size-1.5 animate-pulse rounded-full bg-amber-400"></span>
           {{ store.seeding ? 'Generando…' : 'Más ideas ✚' }}
         </button>
-        <RouterLink to="/generate" class="elevated-button hidden sm:inline-block">Generar más ✦</RouterLink>
       </div>
     </header>
     <p class="mb-6 text-xs text-zinc-500">{{ store.selectedBook?.autor }} · {{ store.selectedBook?.genero }}</p>

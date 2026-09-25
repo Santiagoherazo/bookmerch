@@ -3,7 +3,6 @@
     <header class="mb-8">
       <h1 class="text-3xl font-black tracking-tight">Biblioteca</h1>
       <p class="mt-2 text-sm text-zinc-400">Todos los libros analizados por el motor de ideas MAD WAYS.</p>
-      <RouterLink to="/generate" class="elevated-button mt-6 mb-1 inline-block">+ Generar ideas para un libro</RouterLink>
     </header>
     <p v-if="store.error" class="mb-5 rounded-lg bg-red-950/60 px-4 py-3 text-sm text-red-300">{{ store.error }}</p>
 

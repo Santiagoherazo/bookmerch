@@ -103,7 +103,11 @@ RULE_CATEGORIES = {
 # ── Extracción de texto desde archivo ───────────────────────────────────────
 
 ALLOWED_DOC_SUFFIXES = {".pdf", ".txt", ".md", ".markdown"}
-MAX_DOC_BYTES = 50 * 1024 * 1024            # 50 MB (consistente con subida de libros)
+# v73.7 — límite de subida configurable por env (default 200 MB).
+# Antes estaba hardcodeado a 50 MB (v73.3) y eso bloqueaba PDFs técnicos de
+# producción (>50MB). Para quitar el límite del todo: MAX_DOC_BYTES=0 (vacío)
+# desactiva la validación de tamaño.
+MAX_DOC_BYTES = int(os.getenv("MAX_DOC_BYTES", "0") or "0") or (200 * 1024 * 1024)
 MAX_ANALYZE_CHARS = 48_000                  # tope de texto que se manda al LLM
 
 def extract_doc_text(data: bytes, filename: str) -> str:

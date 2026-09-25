@@ -335,8 +335,6 @@ async def learn_from_images(
         # RedisPipelineLock.release es compare-and-del: nunca pisa un lock ajeno.
         await c.pipeline_lock.release(_lock_owner)
 
-
-
 # FIX BACKEND 4: /styles/match declarado ANTES de /styles/{style_id}/image/{side}
 # para evitar que FastAPI interprete 'match' como style_id.
 # ── Auto-match: mejor estilo para una idea ────────────────────────────────
@@ -389,10 +387,115 @@ async def get_style_image(style_id: str, side: str):
 
     FIX BACKEND 1: Tolerante a aliases de nombres de lado (frente/front, reverso/back).
     FIX BACKEND 2: Incluye headers CORS y Cache-Control para que Image.network funcione.
+    FIX BACKEND 3 (v73.6): El bloque servidor (lookup MinIO + get_style_image_bytes +
+    Response FFD8 con CORS) quedó descolgado tras el return del PUT por un indent
+    del refactor — reconstruido AQUÍ, en su sitio, para que /image/{side} sirva
+    bytes reales y no un JSON-null (el probe HTTP dio 200+null porque el cuerpo
+    nunca se ejecutaba).
     """
     style = _style_db.get_style(style_id)
     if not style:
         raise HTTPException(status_code=404, detail="Estilo no encontrado")
+
+    minio_objects: dict = style.get("minio_objects", {})
+
+    # Buscar object_name — primero exacto, luego por aliases
+    object_name = minio_objects.get(side)
+    if not object_name:
+        aliases = _SIDE_ALIASES.get(side, [side])
+        for alias in aliases:
+            if alias in minio_objects:
+                object_name = minio_objects[alias]
+                break
+
+    # Último recurso: si el side pedido es "frente" y hay exactamente 1 imagen,
+    # devolvemos esa imagen (compatibilidad con estilos de una sola cara).
+    if not object_name and side in ("frente", "front") and len(minio_objects) == 1:
+        object_name = next(iter(minio_objects.values()))
+
+    if not object_name:
+        import logging
+        logging.getLogger(__name__).warning(
+            f"Imagen '{side}' no encontrada para estilo {style_id}. "
+            f"Claves disponibles: {list(minio_objects.keys())}"
+        )
+        raise HTTPException(
+            status_code=404,
+            detail=f"Imagen '{side}' no encontrada. Lados disponibles: {list(minio_objects.keys())}"
+        )
+
+    # FIX BACKEND 3: importar dentro para no depender del orden del bloque huérfano.
+    # El helper vive en infrastructure.minio_storage (NO en infrastructure.skills):
+    # skills.py:428 antes hacía `from infrastructure.skills import get_style_image_bytes`
+    # → ImportError → 500 para frente/front; reverso/ref1 daban 404 por resolver antes.
+    from infrastructure.minio_storage import get_style_image_bytes
+
+    img_bytes = get_style_image_bytes(object_name)
+    if img_bytes is None:
+        raise HTTPException(status_code=404, detail="Imagen no disponible en almacenamiento")
+
+    # Detectar content-type por extensión del object_name
+    ext = object_name.rsplit(".", 1)[-1].lower() if "." in object_name else "jpg"
+    content_type = "image/png" if ext == "png" else "image/jpeg"
+
+    # FIX BACKEND 2: Headers CORS + Cache-Control para que Flutter/web pueda
+    # mostrar la imagen sin bloqueos y el browser no confunda frente con reverso.
+    headers = {
+        "Access-Control-Allow-Origin": "*",
+        "Cache-Control": "no-cache, no-store, must-revalidate",
+        "Pragma": "no-cache",
+        "Expires": "0",
+        "X-Style-Side": side,
+    }
+
+    return Response(content=img_bytes, media_type=content_type, headers=headers)
+
+    minio_objects: dict = style.get("minio_objects", {})
+
+    # Buscar object_name — primero exacto, luego por aliases
+    object_name = minio_objects.get(side)
+    if not object_name:
+        aliases = _SIDE_ALIASES.get(side, [side])
+        for alias in aliases:
+            if alias in minio_objects:
+                object_name = minio_objects[alias]
+                break
+
+    # Último recurso: si el side pedido es "frente" y hay exactamente 1 imagen,
+    # devolvemos esa imagen (compatibilidad con estilos de una sola cara).
+    if not object_name and side in ("frente", "front") and len(minio_objects) == 1:
+        object_name = next(iter(minio_objects.values()))
+
+    if not object_name:
+        import logging
+        logging.getLogger(__name__).warning(
+            f"Imagen '{side}' no encontrada para estilo {style_id}. "
+            f"Claves disponibles: {list(minio_objects.keys())}"
+        )
+        raise HTTPException(
+            status_code=404,
+            detail=f"Imagen '{side}' no encontrada. Lados disponibles: {list(minio_objects.keys())}"
+        )
+
+    img_bytes = get_style_image_bytes(object_name)
+    if img_bytes is None:
+        raise HTTPException(status_code=404, detail="Imagen no disponible en almacenamiento")
+
+    # Detectar content-type por extensión del object_name
+    ext = object_name.rsplit(".", 1)[-1].lower() if "." in object_name else "jpg"
+    content_type = "image/png" if ext == "png" else "image/jpeg"
+
+    # FIX BACKEND 2: Headers CORS + Cache-Control para que Flutter/web pueda
+    # mostrar la imagen sin bloqueos y el browser no confunda frente con reverso.
+    headers = {
+        "Access-Control-Allow-Origin": "*",
+        "Cache-Control": "no-cache, no-store, must-revalidate",
+        "Pragma": "no-cache",
+        "Expires": "0",
+        "X-Style-Side": side,
+    }
+
+    return Response(content=img_bytes, media_type=content_type, headers=headers)
 
 
 # v73.6 — edición de un estilo aprendido (PUT, mismo 404/return que delete_style).
@@ -563,8 +666,6 @@ def list_genre_blocks():
              "visual_tone": "playful", "color_hint": "#3B6D11"},
         ]
     }
-
-
 
 # ══════════════════════════════════════════════════════════════════════════════
 # Gemini Teacher + Fine-Tuning endpoints (v58)

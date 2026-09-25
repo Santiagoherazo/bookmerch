@@ -163,8 +163,13 @@ async def proxy(path: str, request: Request):
 
     client_ip = _get_client_ip(request)
 
-    # Rate limiting
-    if not _check_rate_limit(client_ip):
+    # Rate limiting — SOLO en mutaciones (POST/PUT/DELETE/PATCH).
+    # EJ-7 A1: las lecturas del panel (GET learned-styles/technical-docs/mockup)
+    # pasan sin cuota. El 429 prematuro que se veía al navegar el panel venía
+    # de contar TODOS los métodos (60 rpm por IP los agotaban las rafagas de
+    # polling de mockup/texturas). El límite sigue protegiendo las mutaciones,
+    # que son las únicas que escriben datos y las únicas que ya exigen X-Api-Key.
+    if request.method in MUTATING_METHODS and not _check_rate_limit(client_ip):
         raise HTTPException(
             status_code=429,
             detail=f"Rate limit excedido: máximo {RATE_LIMIT_RPM} requests/minuto"

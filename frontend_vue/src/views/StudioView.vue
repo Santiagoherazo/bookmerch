@@ -18,6 +18,37 @@
 
     <p v-if="store.error" class="mb-5 rounded-lg bg-red-950/60 px-4 py-3 text-sm text-red-300">{{ store.error }}</p>
 
+    <section v-if="recentDesigns.length" class="card mb-5 overflow-hidden">
+      <div class="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800 px-5 py-3">
+        <div>
+          <span class="text-[10px] uppercase tracking-widest text-amber-300">Diseños recientes</span>
+          <p class="mt-1 text-xs text-zinc-500">Hacé clic en una imagen para usarla en el mockup.</p>
+        </div>
+        <button class="elevated-button px-3 py-1.5 text-xs" @click="store.loadJobs()">Actualizar</button>
+      </div>
+      <div class="grid gap-2 p-4 sm:grid-cols-2 lg:grid-cols-3">
+        <button v-for="job in recentDesigns" :key="job.id" type="button"
+          class="flex min-w-0 items-center gap-3 rounded-lg border p-2 text-left transition"
+          :class="store.design?.id === job.id
+            ? 'border-amber-400/60 bg-amber-400/10'
+            : 'border-zinc-800 bg-zinc-900/50 hover:border-zinc-600 hover:bg-zinc-900'"
+          :aria-pressed="store.design?.id === job.id" @click="selectRecentDesign(job)">
+          <img v-if="job.image_url" :src="job.image_url" :alt="job.idea_nombre || 'Diseño reciente'"
+            class="size-14 shrink-0 rounded-md border border-zinc-700 object-cover" loading="lazy" />
+          <span v-else class="flex size-14 shrink-0 items-center justify-center rounded-md border border-zinc-800 bg-zinc-900 text-center text-[9px] uppercase tracking-widest text-zinc-600">
+            {{ job.status === 'error' ? 'Falló' : 'Sin img' }}
+          </span>
+          <span class="min-w-0 flex-1">
+            <span class="block truncate text-xs font-semibold text-zinc-200">{{ job.idea_nombre || job.idea_tipo || 'Diseño' }}</span>
+            <span class="mt-1 block truncate text-[10px] text-zinc-500">{{ phaseLabel(job.status) }}</span>
+          </span>
+          <span class="shrink-0 text-[10px] text-amber-300">
+            {{ store.design?.id === job.id ? 'Activo' : 'Usar →' }}
+          </span>
+        </button>
+      </div>
+    </section>
+
     <section class="mb-5 grid gap-3 sm:grid-cols-3" v-if="store.currentIdea">
       <div class="card p-4 text-sm">
         <span class="text-[10px] uppercase tracking-widest text-zinc-500">Elemento central</span>
@@ -190,7 +221,7 @@
 </template>
 
 <script setup>
-import { computed, ref, reactive, onMounted, watch } from "vue"
+import { computed, ref, reactive, onMounted, watch, nextTick } from "vue"
 import { useStudioStore, designPhaseLabel } from "../stores/studio"
 import { api } from "../services/api"
 
@@ -198,6 +229,7 @@ const store = useStudioStore()
 const phaseLabel = (s) => designPhaseLabel(s)
 const activeTab = ref('Frente')
 const designId = computed(() => store.design?.id)
+const recentDesigns = computed(() => store.jobs.slice(0, 6))
 
 // ── F3: preview de mockup por posición + espejo ─────────────────────────────
 const mockupOpts = reactive({ position: 'center_chest', mirror: false, side: 'back', nonce: 0 })
@@ -269,6 +301,14 @@ const activeAsset = computed(() => assets.value.find((a) => a.label === activeTa
 
 watch(designId, () => { activeTab.value = 'Frente' })
 
+const selectRecentDesign = async (job) => {
+  try {
+    await store.viewDesign(job.id)
+    await nextTick()
+    activeTab.value = 'Mockup'
+  } catch {}
+}
+
 const generate = async () => {
   try {
     const r = await store.generateArt()
@@ -302,5 +342,6 @@ const closeResult = () => {
 
 onMounted(() => {
   if (!store.currentIdea) store.loadPending()
+  store.loadJobs()
 })
 </script>

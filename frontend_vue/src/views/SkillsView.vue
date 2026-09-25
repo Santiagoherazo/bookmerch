@@ -181,10 +181,17 @@
         <p v-if="uploadMsg" :class="uploadErr ? 'mt-2 text-xs text-red-400' : 'mt-2 text-xs text-emerald-400'">{{ uploadMsg }}</p>
       </form>
 
-      <div v-if="store.techDocs.length" class="mt-4 space-y-3">
-        <div v-for="d in store.techDocs" :key="d.id" class="rounded-lg bg-zinc-950/60 px-4 py-3">
+      <div v-if="techDocsWithCounts.length" class="mt-4 space-y-3">
+        <div v-for="d in techDocsWithCounts" :key="d.id" class="rounded-lg bg-zinc-950/60 px-4 py-3">
           <div class="flex items-center gap-3">
-            <p class="flex-1 truncate text-sm font-medium">{{ d.title }}</p>
+            <p class="flex min-w-0 flex-1 items-center gap-2 truncate text-sm font-medium">
+              <span class="truncate">{{ d.title }}</span>
+              <span
+                v-if="d.duplicateCount > 1"
+                class="shrink-0 rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] font-semibold text-amber-300"
+                :title="`${d.duplicateCount} documentos con el mismo contenido`"
+              >×{{ d.duplicateCount }}</span>
+            </p>
             <span :class="`rounded px-2 py-0.5 text-[10px] ${statusClass(d.status)}`">{{ statusLabel(d.status) }}</span>
           </div>
           <p class="mt-1 truncate text-xs text-zinc-500">{{ d.summary || d.extraction_error || d.source_filename }}</p>
@@ -255,6 +262,25 @@ import { useStudioStore } from "../stores/studio"
 import { api } from "../services/api"
 const store = useStudioStore()
 const byCategory = computed(() => store.geminiStats?.by_category || {})
+
+const techDocKey = (d, index) => {
+  const hash = [d?.content_hash, d?.doc_hash].find((value) => value != null && String(value).trim())
+  if (hash != null) return `hash:${String(hash).trim().toLowerCase()}`
+  const title = String(d?.title || '').trim().toLowerCase().replace(/\s+/g, ' ')
+  return title ? `title:${title}` : `item:${index}`
+}
+const techDocsWithCounts = computed(() => {
+  const docs = Array.isArray(store.techDocs) ? store.techDocs : []
+  const counts = new Map()
+  docs.forEach((d, index) => {
+    const key = techDocKey(d, index)
+    counts.set(key, (counts.get(key) || 0) + 1)
+  })
+  return docs.map((d, index) => ({
+    ...d,
+    duplicateCount: counts.get(techDocKey(d, index)) || 1,
+  }))
+})
 
 const newTitle = ref("")
 const newFile = ref(null)

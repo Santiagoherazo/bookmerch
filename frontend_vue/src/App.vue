@@ -40,7 +40,7 @@ const route = useRoute()
 const links = [
   { to: '/',         label: 'Biblioteca',        code: 'Bi' },
   { to: '/gallery',  label: 'Galería',           code: 'Ga' },
-  { to: '/generate', label: 'Generar ideas',     code: 'Ge' },
+  { to: '/generate', label: 'Generar ideas de producto', code: 'Ge' },
   { to: '/studio',   label: 'Estudio de diseño', code: 'Es' },
   { to: '/history',  label: 'Historial',         code: 'Hi' },
   { to: '/services', label: 'Servicios',         code: 'Se' },
