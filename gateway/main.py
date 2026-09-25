@@ -208,11 +208,16 @@ async def proxy(path: str, request: Request):
         k: v for k, v in request.headers.items()
         if k.lower() not in ("host", "content-length")
     }
-    # NOTA: la identidad real del usuario ahora viaja en el header
-    # Authorization (JWT), que se reenvía tal cual arriba sin tocar.
-    # Antes acá se inyectaba X-User-Id = IP del cliente como "identidad" —
-    # se quitó porque el backend nunca debe confiar en un header que
-    # cualquiera puede falsificar; el JWT se verifica del lado del backend.
+    # NOTA (corregido 2026-09-25): este comentario antes decía que "la identidad
+    # real del usuario viaja en Authorization (JWT) y el JWT se verifica del lado
+    # del backend". ESO ERA FALSO — no hay JWT en ninguna parte del repo: no hay
+    # librería, ni emisión, ni verificación. Los únicos "Authorization: Bearer"
+    # del proyecto son llamadas salientes a la API de Ollama. Lo único que hay es
+    # una API key compartida (X-Api-Key) comparada con compare_digest, y para
+    # efectos de identidad el gateway no autenticado a nadie.
+    # El header Authorization se sigue reenviando tal cual porque es inocuo: el
+    # backend tampoco lo interpreta. Si algún día hay usuarios reales, la auth
+    # hay que construirla (no está a medio hacer).
     headers["X-Client-IP"] = client_ip  # solo informativo/logging, no es identidad
 
     try:

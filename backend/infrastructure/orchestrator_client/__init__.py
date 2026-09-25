@@ -5,15 +5,16 @@ ComfyUI directo. Reemplazan a OllamaLlmAdapter/ComfyUIAdapter en el
 WorkerContainer — el orquestador es el único proceso que instancia esas
 clases reales y gestiona la VRAM.
 
-Args/kwargs/resultados viajan serializados con pickle en base64 — ver la
-nota de seguridad en orchestrator/main.py (tráfico interno, mismo código
-en ambos lados, no expuesto fuera de la red de docker-compose).
+Args/kwargs/resultados viajan serializados con pickle en base64. El servidor
+exige `X-Orchestrator-Key` antes de deserializar y sólo acepta métodos de una
+whitelist — ver la nota de seguridad en orchestrator/main.py.
 """
 
 from __future__ import annotations
 import asyncio
 import base64
 import json
+import os
 import pickle
 import socket as _socket
 from uuid import uuid4
@@ -45,6 +46,11 @@ _RPC_TIMEOUT_S = 1800.0
 _RPC_RETRIES      = 4
 _RPC_RETRY_BASE_S = 1.0   # backoff exponencial: 1s, 2s, 4s, 8s
 
+# Secreto del salto interno hacia /rpc. Debe ser el MISMO valor que
+# ORCHESTRATOR_INTERNAL_KEY del servicio orchestrator. Si falta, el servidor
+# responde 503 y el cliente falla acá antes de enviar nada.
+ORCHESTRATOR_INTERNAL_KEY = os.getenv("ORCHESTRATOR_INTERNAL_KEY", "")
+
 
 def _b64_pickle(obj) -> str:
     return base64.b64encode(pickle.dumps(obj)).decode("ascii")
@@ -58,6 +64,12 @@ def _unb64_pickle(s: str):
 
 async def _rpc(base_url: str, target: str, method: str, kwargs: dict,
                progress_channel: str | None = None, label: str = "") -> object:
+    if not ORCHESTRATOR_INTERNAL_KEY:
+        raise RuntimeError(
+            "ORCHESTRATOR_INTERNAL_KEY no configurada en el cliente: /rpc la "
+            "rechaza por diseño. Definirla en .env (el .example la lista) y "
+            "reiniciar backend/gpu-worker/orchestrator."
+        )
     payload = {
         "target": target,
         "method": method,
@@ -65,11 +77,12 @@ async def _rpc(base_url: str, target: str, method: str, kwargs: dict,
         "progress_channel": progress_channel,
         "label": label,
     }
+    headers = {"X-Orchestrator-Key": ORCHESTRATOR_INTERNAL_KEY}
     last_err: Exception | None = None
     for attempt in range(_RPC_RETRIES):
         try:
             async with httpx.AsyncClient(timeout=_RPC_TIMEOUT_S) as c:
-                resp = await c.post(f"{base_url}/rpc", json=payload)
+                resp = await c.post(f"{base_url}/rpc", json=payload, headers=headers)
                 resp.raise_for_status()
                 data = resp.json()
             break

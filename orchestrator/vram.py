@@ -151,8 +151,8 @@ class VramManager:
                 L.warn(
                     "  ComfyUI NO responde y no se puede leer VRAM — estado "
                     "DESCONOCIDO. NO se asume libre (v73): el contenedor puede "
-                    "seguir residente. Si el worker tiene docker.sock, reiniciará "
-                    "ComfyUI antes del paso LLM."
+                    "seguir residente. El worker llama POST /free sobre ComfyUI "
+                    "antes del paso LLM para descargar lo que pueda."
                 )
                 return False
             if v["free_mb"] > 4000:

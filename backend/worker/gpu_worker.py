@@ -1774,124 +1774,79 @@ async def handle_generate(job, c) -> None:
         # ComfyUI retiene ~7.5 GB de pesos en caché aunque esté ocioso (--lowvram
         # mantiene todo cargado en RAM para descargar/recargar a VRAM por capa).
         # Eso dejaba el host a 13/15 GB con swap → el PC se colgaba con el resto
-        # de apps mientras nadie generaba. Reiniciamos el contenedor al terminar
-        # el job (el próximo job solo paga ~30-60s de recarga, antes de esto la
-        # RAM estaba ocupada de forma permanente).
-        if _restart_comfyui_container():
-            L.ok("ComfyUI reiniciado — RAM del host liberada")
+        # de apps mientras nadie generaba. Bajamos los modelos con POST /free.
+        # Antes esto reiniciaba el contenedor por docker.sock — el socket equivalía
+        # a root sobre el host para liberar RAM, o sea, un martillo enorme para
+        # una operación que ComfyUI hace por HTTP. Ver _comfyui_free_memory.
+        if await _comfyui_free_memory():
+            L.ok("ComfyUI liberado — RAM del host liberada (/free)")
         else:
-            L.warn("No se pudo reiniciar ComfyUI (sin docker.sock o error)")
+            L.warn("No se pudo liberar ComfyUI con /free (error)")
 
 
-def _restart_comfyui_container() -> bool:
-    """Reinicia el contenedor ComfyUI por el socket de Docker (API v1.41).
+async def _comfyui_free_memory() -> bool:
+    """Descarga los modelos de ComfyUI y libera memoria vía su propia API /free.
 
-    Se usa para liberar la RAM (no VRAM) que ComfyUI retiene en caché tras
-    generar — los pesos de Flux quedan ~7.5 GB residentes (--lowvram) y,
-    sin reiniciar, el host se queda sin memoria libre y la máquina se cuelga.
+    SEGURIDAD: esto reemplaza al restart del contenedor por docker.sock. El socket
+    de Docker equivale a root sobre el host (con él se puede lanzar cualquier
+    container con `-v /:/host` y tomar el host entero) y sólo se usaba para dos
+    cosas triviales: reiniciar ComfyUI y leer su RSS. ComfyUI ya expone
+    `POST /free` justamente para descargar modelos — o sea que el restart era un
+    martillo mucho más grande que la operación pedida, y además costaba 30-60s de
+    recarga en el próximo job.
 
-    Devuelve True si el restart se disparó correctamente (HTTP 204).
+    No usa el socket, no toca VRAM (eso lo sigue gobernando el orquestador) y es
+    idempotente: si no hay nada cargado, el /free es instantáneo y no-op.
     """
-    import socket as _sock
-    _sock_path = _Path("/var/run/docker.sock")
-    if not _sock_path.exists():
-        return False
-    _req = (
-        "POST /containers/bookmerch-comfyui/restart?t=5 HTTP/1.1\r\n"
-        "Host: docker\r\n"
-        "Connection: close\r\n"
-        "\r\n"
-    )
     try:
-        _s = _sock.socket(_sock.AF_UNIX, _sock.SOCK_STREAM)
-        _s.settimeout(30)
-        _s.connect(str(_sock_path))
-        _s.sendall(_req.encode("utf-8"))
-        _resp = b""
-        while True:
-            _chunk = _s.recv(4096)
-            if not _chunk:
-                break
-            _resp += _chunk
-        _s.close()
-        _code = int(_resp.split(b" ", 2)[1])
-        return _code == 204
-    except Exception:
+        async with httpx.AsyncClient(timeout=30.0) as c:
+            r = await c.post(
+                f"{COMFYUI_URL}/free",
+                json={"unload_models": True, "free_memory": True},
+            )
+            return r.status_code == 200
+    except Exception as e:
+        L.warn(f"ComfyUI /free falló ({type(e).__name__}: {e})")
         return False
 
 
 def _comfyui_rss_bytes() -> int:
-    """RSS del contenedor ComfyUI leído por el socket de Docker (0 si no legible).
+    """DEPRECADO — devolvía 0 siempre. Se conserva sólo como no-op de transición.
 
-    v73 — antes de cualquier paso LLM hay que saber si ComfyUI sigue residente
-    en RAM del host: con --lowvram retiene ~4.5-7.5 GB aunque esté ocioso, y si
-    un modelo de Ollama se carga encima el host entra en swap y se congela.
+    Leía el RSS del contenedor por el socket de Docker, que ya no se monta
+    (ver _comfyui_free_memory). No hay reemplazo por HTTP: la API de ComfyUI sólo
+    expone `/system_stats` y esa imagen no reporta `ram_*` (sin psutil), y con
+    --lowvram los pesos viven en RAM y seoltip a VRAM por capa, así que el VRAM
+    libre tampoco sirve como proxy del RSS. La decisión dejó de ser "medir y
+    decidir": ahora siempre se libera, que es la acción que queríamos.
     """
-    import socket as _sock
-    _sock_path = _Path("/var/run/docker.sock")
-    if not _sock_path.exists():
-        return 0
-    _req = (
-        "GET /containers/bookmerch-comfyui/stats?stream=false HTTP/1.1\r\n"
-        "Host: docker\r\n"
-        "Connection: close\r\n"
-        "\r\n"
-    )
-    try:
-        _s = _sock.socket(_sock.AF_UNIX, _sock.SOCK_STREAM)
-        _s.settimeout(20)
-        _s.connect(str(_sock_path))
-        _s.sendall(_req.encode("utf-8"))
-        _buf = b""
-        while True:
-            _chunk = _s.recv(65536)
-            if not _chunk:
-                break
-            _buf += _chunk
-        _s.close()
-        _head, _sep, _body = _buf.partition(b"\r\n\r\n")
-        if not _sep or int(_head.split(b" ", 2)[1]) != 200:
-            return 0
-        _j = json.loads(_body)
-        return int(_j.get("memory_stats", {}).get("usage", 0) or 0)
-    except Exception:
-        return 0
+    return 0
 
 
-# v73: ComfyUI se considera "residente" (pesado en RAM del host) por encima de 1.5 GiB.
-# Tras cargar Flux o tras arrancar pesa bastante más; en reposo puro pesa ~0.5 GiB.
-_COMFYUI_RSS_IDLE_LIMIT = 1536 * 1024 * 1024
-_COMFYUI_FREED_POLL_S   = 90
+
+
+# (v73 usaba aquí _COMFYUI_RSS_IDLE_LIMIT y _COMFYUI_FREED_POLL_S para medir el
+#  RSS por docker.sock y decidir si reiniciar. Se fueron con el socket: ahora
+#  siempre se llama POST /free, sin umbral ni polling.)
 
 
 async def _ensure_comfyui_freed_before_llm(ctx: str = "") -> None:
-    """v73 — ANTES de un paso LLM (Ollama): si ComfyUI está residente en RAM del
-    host, reiniciar el contenedor para liberarla. Es la protección contra el
-    congelamiento por swap cuando qwen/u otros modelos se cargan encima de un
-    ComfyUI ocioso pero residente. El orquestador no tiene docker.sock; este
-    guard del worker (que sí lo tiene) cierra ese hueco.
+    """v73 — ANTES de un paso LLM (Ollama): que ComfyUI suelte la RAM que retiene.
+
+    Con --lowvram ComfyUI deja ~4.5-7.5 GB de pesos de Flux residentes en el host
+    aunque esté ocioso; si encima se carga un modelo de Ollama, el host entra en
+    swap y se congela. Este guard es la protección.
+
+    Antes: medir RSS por docker.sock y, si superaba el umbral, reiniciar el
+    contenedor. Ahora: llamar `POST /free` (models fuera + gc), que es la acción
+    que se buscaba, sin root sobre el host y sin 30-60s de recarga después.
+    Sin medición previa: /free es idempotente y barato cuando no hay nada
+    cargado, así que no vale la pena condicionar la llamada a un umbral.
     """
-    _rss = _comfyui_rss_bytes()
-    if _rss == 0:
-        L.debug(f"ComfyUI RSS no legible o contenedor caído ({ctx}) — sin restart")
-        return
-    if _rss < _COMFYUI_RSS_IDLE_LIMIT:
-        L.info(f"ComfyUI RSS={_rss / 1024 / 1024:.0f} MiB — ya liberado, sin restart ({ctx})")
-        return
-    L.warn(
-        f"ComfyUI residente ({_rss / 1024 / 1024:.0f} MiB RSS) — reiniciando "
-        f"antes del paso LLM ({ctx})"
-    )
-    if not _restart_comfyui_container():
-        L.warn("No se pudo reiniciar ComfyUI — prosiguiendo con precaución (riesgo RAM)")
-        return
-    _deadline = time.monotonic() + _COMFYUI_FREED_POLL_S
-    while time.monotonic() < _deadline:
-        await asyncio.sleep(5)
-        if _comfyui_rss_bytes() < _COMFYUI_RSS_IDLE_LIMIT:
-            L.ok(f"ComfyUI liberado tras restart ({ctx})")
-            return
-    L.warn(f"ComfyUI aún residente tras restart ({ctx}) — prosiguiendo")
+    if await _comfyui_free_memory():
+        L.ok(f"ComfyUI liberado de memoria (/free) antes del paso LLM ({ctx})")
+    else:
+        L.warn(f"No se pudo liberar ComfyUI con /free — prosiguiendo (riesgo RAM) ({ctx})")
 
 
 # ══════════════════════════════════════════════════════════════════════════

@@ -314,7 +314,7 @@ async def download_catalog(filename: str):
     # para prevenir path traversal (ej: catalog_../../etc/passwd.pdf)
     outputs_resolved = Path(settings.outputs_dir).resolve()
     path = (outputs_resolved / filename).resolve()
-    if not str(path).startswith(str(outputs_resolved)):
+    if not path.is_relative_to(outputs_resolved):
         raise HTTPException(status_code=400, detail="Ruta inválida")
     if not path.exists():
         raise HTTPException(status_code=404, detail="Catálogo no encontrado")
@@ -341,7 +341,7 @@ async def download_tech_pack_file(file_path: str):
 
     outputs_resolved = Path(settings.outputs_dir).resolve()
     full_path = (outputs_resolved / safe_path).resolve()
-    if not str(full_path).startswith(str(outputs_resolved)):
+    if not full_path.is_relative_to(outputs_resolved):
         raise HTTPException(status_code=400, detail="Ruta inválida")
 
     if not full_path.exists():
@@ -398,7 +398,7 @@ async def approve_design(design_id: str, c: Container = Depends(get_container)):
 
     outputs_resolved = Path(settings.outputs_dir).resolve()
     src_path = (outputs_resolved / design.image_url).resolve()
-    if not str(src_path).startswith(str(outputs_resolved)):
+    if not src_path.is_relative_to(outputs_resolved):
         raise HTTPException(status_code=400, detail="Ruta de imagen inválida")
     if not src_path.exists():
         raise HTTPException(status_code=404, detail="Archivo de imagen no encontrado")
@@ -452,7 +452,7 @@ async def catalog_preview(design_id: str, c: Container = Depends(get_container))
 
     outputs_resolved = Path(settings.outputs_dir).resolve()
     src = (outputs_resolved / design.image_url).resolve()
-    if not str(src).startswith(str(outputs_resolved)) or not src.exists():
+    if not src.is_relative_to(outputs_resolved) or not src.exists():
         raise HTTPException(status_code=404, detail="Imagen no disponible")
 
     preview_fname = f"catalog_preview_{design_id[:12]}.png"
@@ -510,7 +510,7 @@ async def get_design_image(design_id: str, c: Container = Depends(get_container)
     # FIX v38-ALTO: sanitizar image_url para evitar path traversal desde la BD
     outputs_resolved = Path(settings.outputs_dir).resolve()
     path = (outputs_resolved / design.image_url).resolve()
-    if not str(path).startswith(str(outputs_resolved)):
+    if not path.is_relative_to(outputs_resolved):
         raise HTTPException(status_code=400, detail="Ruta de imagen inválida")
     if not path.exists():
         raise HTTPException(status_code=404, detail="No se encontró el archivo de imagen")
@@ -531,7 +531,7 @@ async def get_design_image_back(design_id: str, c: Container = Depends(get_conta
     # FIX v38-ALTO: sanitizar image_url_back para evitar path traversal desde la BD
     outputs_resolved = Path(settings.outputs_dir).resolve()
     path = (outputs_resolved / design.image_url_back).resolve()
-    if not str(path).startswith(str(outputs_resolved)):
+    if not path.is_relative_to(outputs_resolved):
         raise HTTPException(status_code=400, detail="Ruta de imagen inválida")
     if not path.exists():
         raise HTTPException(status_code=404, detail="No se encontró el archivo de la imagen trasera")

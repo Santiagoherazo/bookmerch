@@ -272,6 +272,10 @@ services:
       FLUX_CLIP_T5_GGUF:   ${FLUX_CLIP_T5_GGUF:-t5-v1_1-xxl-encoder-Q5_K_M.gguf}
       LLM_DEFAULT_MODE:    ${LLM_DEFAULT_MODE:-local}
       ORCH_BATCH_WINDOW_S: ${ORCH_BATCH_WINDOW_S:-0.75}
+      # SEGURIDAD: secreto compartido del salto interno hacia /rpc. Vacío deja
+      # /rpc cerrado (fail-closed) — sin esto el endpoint deserializa pickle sin
+      # autenticar, que es RCE para cualquier contenedor de la red.
+      ORCHESTRATOR_INTERNAL_KEY: ${ORCHESTRATOR_INTERNAL_KEY:?falta ORCHESTRATOR_INTERNAL_KEY en .env - ver .env.example}
       REDIS_URL:           redis://redis:6379
       OUTPUTS_DIR:         /app/outputs
       LOG_DIR:             /logs
@@ -310,10 +314,12 @@ services:
       - ./outputs:/app/outputs
       - ./backend:/app
       - ./logs:/logs
-      # OPT-V2 (auditoría): socket de Docker para que el worker reinicie
-      # ComfyUI al terminar cada generación y libere la ~7.5 GB de RAM que
-      # retiene en caché (sin esto el host se cuelga por swap). Solo local.
-      - /var/run/docker.sock:/var/run/docker.sock
+      # SEGURIDAD: aquí iba /var/run/docker.sock para que el worker reiniciara
+      # ComfyUI y liberara RAM. El socket equivale a root sobre el host (con él
+      # se puede lanzar cualquier container con -v /:/host) y sólo servía para
+      # dos operaciones triviales. ComfyUI expone POST /free para descargar sus
+      # modelos, así que ahora se usa eso: mismo efecto, sin root. Ver
+      # _comfyui_free_memory() en backend/worker/gpu_worker.py.
     environment:
       OLLAMA_LOCAL_URL:    http://ollama:11434
       OLLAMA_LOCAL_TOKEN:  ""
@@ -325,6 +331,8 @@ services:
       COMFYUI_URL:         http://comfyui:18188
       FLUX_MODEL:          ${FLUX_MODEL:-flux1-schnell-Q4_K_S.gguf}
       ORCHESTRATOR_URL:    http://orchestrator:8500
+      # Mismo secreto que el orchestrator exige en X-Orchestrator-Key.
+      ORCHESTRATOR_INTERNAL_KEY: ${ORCHESTRATOR_INTERNAL_KEY:?falta ORCHESTRATOR_INTERNAL_KEY en .env - ver .env.example}
       GEMINI_API_KEY:      ${GEMINI_API_KEY}  # EJ-3: self-teacher Gemini (NO commitear)
       GEMINI_TEACHER:      ${GEMINI_TEACHER:-off}  # kill-switch temporal del teacher (endpoint caído)
       V2_TEACHER_ANGULAR:  ${V2_TEACHER_ANGULAR:-off}  # F4: teacher evalúa ángulo + loser→winner + ruteo 429→local
