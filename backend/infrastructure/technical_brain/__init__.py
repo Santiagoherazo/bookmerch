@@ -129,11 +129,16 @@ _ANALYZE_NUM_PREDICT = 4096
 # v73.5 — tope de reglas tras fusionar los chunks. Con 11 chunks × 5 reglas el
 # merged sin límite devolvía 50+ reglas, que es ruido para el matcher.
 _MERGE_MAX_RULES = 25
-# Umbral de similitud para descartar reglas repetidas entre chunks. Medido con
-# casos reales del corpus: reformulaciones del mismo consejo ("un mínimo de
-# 1 mm de texto" / "textos mínimos de 1 mm" / "el tamaño mínimo de texto es
-# 1 mm") dan 0.48–0.64, mientras que reglas realmente distintas dan 0.30.
-_RULE_DEDUPE_SIM = 0.45
+# Umbral de dedupe fuzzy. Medido sobre casos reales del corpus:
+#   duplicados  -> similitud de caracteres 0.48 / 0.63 / 0.64
+#   distintos   -> similitud de caracteres 0.23 / 0.38 / 0.64
+# Las dos distribuciones SE SOLAPAN (una regla distinta puntúa 0.64, más que
+# un duplicado que puntúa 0.48), así que no hay umbral que las separe: con
+# 0.45 se perdían reglas reales como "no utilizar logos de terceros".
+# 0.85 sólo descarta cadenas casi idénticas, que es el único caso en que
+# descartar no puede costar una regla real. El resto se resuelve con dedupe
+# exacto normalizado, que nunca confunde dos frases distintas.
+_RULE_DEDUPE_SIM = 0.85
 
 def extract_doc_text(data: bytes, filename: str) -> str:
     """Extrae texto plano de un PDF (pypdf) o TXT/MD (utf-8)."""
@@ -149,10 +154,20 @@ def extract_doc_text(data: bytes, filename: str) -> str:
         raise ValueError(f"El archivo excede el límite de {MAX_DOC_BYTES // (1024*1024)} MB")
 
     if suffix == ".pdf":
-        from io import BytesIO
         from pypdf import PdfReader
+        import tempfile
+        # v73.5 — OOM: PdfReader(BytesIO(data)) hace una COPIA de los 76 MB del
+        # PDF, y encima pypdf mantiene los streams de imagen vivos. Con un
+        # PDF de 305 páginas y 7.265 imágenes eso reventaba el límite de 1 GB del
+        # container (exit=137). Pasándole un archivo, pypdf lo lee perezoso desde
+        # disco y el pico de RAM queda en el texto extraído, no en el PDF.
+        tmp_path = None
         try:
-            reader = PdfReader(BytesIO(data))
+            with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tmp:
+                tmp.write(data)
+                tmp_path = tmp.name
+            del data
+            reader = PdfReader(tmp_path)
             parts: list[str] = []
             for page in reader.pages:
                 try:
@@ -161,9 +176,21 @@ def extract_doc_text(data: bytes, filename: str) -> str:
                     t = ""
                 if t.strip():
                     parts.append(t.strip())
+                del t
+                # pypdf cachea cada objeto indirecto resuelto y la memoria
+                # crece página a página (medido: 174 MB en 50 páginas, mata el
+                # container a las ~90). Vaciar el caché la deja plana (~122 MB).
+                reader.resolved_objects.clear()
             text = "\n\n".join(parts)
+            del reader
         except Exception as e:
             raise ValueError(f"PDF inválido o corrupto: {e}")
+        finally:
+            if tmp_path:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
         if not text.strip():
             raise ValueError("El PDF no tiene texto extraíble (¿está escaneado?)")
     else:
@@ -501,23 +528,24 @@ def _merge_results(parts: list[dict]) -> dict:
     if esteticas:
         merged["estetica"] = esteticas[0][:300]
 
-    # Dedupe por similitud de texto. Se comparan las reglas normalizadas con
-    # difflib porque el mismo concepto vuelve redactado distinto entre chunks
-    # ("un mínimo de 1 mm de texto" / "textos mínimos de 1 mm"), y una lista de
-    # stopwords dejaba pasar los duplicados o descartaba reglas por el motivo
-    # equivocado (se comía "textos"/"mínimos", que son justamente el contenido).
+    # Dedupe. Primero exacto (barato y seguro: nunca confunde dos frases
+    # distintas), después fuzzy sólo para casi-idénticas — ver _RULE_DEDUPE_SIM.
     uniq: list[dict] = []
     kept_norm: list[str] = []
+    kept_exact: set[str] = set()
     for r in merged["rules"]:
         txt = str(r.get("rule", "")).strip()
         if not txt:
             continue
         norm = _norm_for_dedupe(txt)
-        if not norm:
-            continue
-        if any(_similar(norm, prev) >= _RULE_DEDUPE_SIM for prev in kept_norm):
-            continue
-        kept_norm.append(norm)
+        if norm:
+            if norm in kept_exact:
+                continue
+            if any(_similar(norm, prev) >= _RULE_DEDUPE_SIM for prev in kept_norm):
+                continue
+            kept_exact.add(norm)
+            kept_norm.append(norm)
+        # norm vacío (regla muy corta) no se descarta: antes se perdía entera
         uniq.append(r)
     merged["rules"] = uniq[:_MERGE_MAX_RULES]
 
@@ -822,18 +850,26 @@ def build_technical_section(matched: list[dict], garment: str = "") -> str:
         return ""
 
     lines: list[str] = [
-        "━━━ DIRECTIVA TÉCNICA — VIABILIDAD DE PRODUCCIÓN (cerebro técnico) ━━━",
+        "━━━ REFERENCIA DE DOCUMENTACIÓN (cerebro técnico) ━━━",
     ]
     if garment:
         lines.append(f"Prenda/enmarcación objetivo: {garment}.")
-    lines.append("Reglas extraídas de documentación real (manuales/cursos). Son RESTRICCIONES:"
-                 " una idea o prompt que no cumpla estas reglas es técnicamente inviable.")
+    lines.append("Este bloque tiene DOS partes, y son independientes:\n"
+                 "  (A) RESTRICCIONES → límites duros de producción. No se pueden violar.\n"
+                 "  (B) REFERENCIA DE ESTILO → dirección visual del documento. "
+                 "Podés inspirarte; no son obligaciones.")
 
     seen_rules: set[str] = set()
     prohibited: list[str] = []
     notes: list[str] = []
     palette: list[str] = []
     typo: list[str] = []
+    # ── v73.5: campos de contenido de diseño (inspiración, no restricciones) ──
+    esteticas: list[str] = []
+    pal_dom: list[str] = []
+    motivos: list[str] = []
+    materiales: list[str] = []
+    tecnicas: list[str] = []
 
     for entry in matched:
         m = entry
@@ -867,10 +903,24 @@ def build_technical_section(matched: list[dict], garment: str = "") -> str:
         for t in knowledge.get("typography_rules", []) if isinstance(knowledge.get("typography_rules"), list) else []:
             typo.append(str(t))
 
+        # ── contenido de diseño: va a la sección de inspiración ─────────────
+        est = str(knowledge.get("estetica") or "").strip()
+        if est and est not in esteticas:
+            esteticas.append(est)
+        for key, bucket in (("paleta_dominante", pal_dom), ("motivos", motivos),
+                            ("materiales", materiales), ("tecnicas_artisticas", tecnicas)):
+            vals = knowledge.get(key)
+            if isinstance(vals, list):
+                bucket.extend(str(v).strip() for v in vals if str(v).strip())
+
         matched_topics = m.get("matched_topics") or []
         if matched_topics:
             lines.append(f"  → Temas coincidentes: {', '.join(matched_topics[:4])}")
 
+    # ── (A) RESTRICCIONES ───────────────────────────────────────────────────
+    if seen_rules or prohibited or notes or palette or typo:
+        lines.append("\n━━━ (A) RESTRICCIONES DE PRODUCCIÓN ━━━")
+        lines.append("Respetalas sí o sí. Si una idea las contradice, es inviable.")
     if prohibited:
         lines.append("\nPROHIBICIONES TÉCNICAS:")
         lines.extend(f"- {p}" for p in prohibited[:8])
@@ -883,10 +933,24 @@ def build_technical_section(matched: list[dict], garment: str = "") -> str:
     if typo:
         lines.append("\nREGLAS TIPOGRÁFICAS:")
         lines.extend(f"- {t}" for t in typo[:8])
+    if seen_rules:
+        lines.append("\n→ Una idea que contradiga estas restricciones debe reformularse para"
+                     " ser producible en la prenda indicada.")
 
-    lines.append("\n→ Decisiones de diseño que contradigan estas reglas deben reformularse"
-                 " para ser producibles (cubrir tinta, no exigir registros imposibles,"
-                 " respetar tamaño mínimo de texto y contraste sobre la tela).")
+    # ── (B) REFERENCIA DE ESTILO ───────────────────────────────────────────
+    if esteticas or pal_dom or motivos or materiales or tecnicas:
+        lines.append("\n━━━ (B) REFERENCIA DE ESTILO (inspiración) ━━━")
+        lines.append("Sacado de documentos de diseño/libros. NO son restricciones:"
+                     " usalo como dirección estética, no como requisito técnico.")
+        if esteticas:
+            lines.append(f"\nEstética general: {esteticas[0][:300]}")
+        for label, bucket, cap in (("Paleta dominante", pal_dom, 8),
+                                   ("Motivos y formas", motivos, 8),
+                                   ("Materiales", materiales, 6),
+                                   ("Técnicas artísticas", tecnicas, 6)):
+            uniq = list(dict.fromkeys(bucket))[:cap]
+            if uniq:
+                lines.append(f"\n{label}: {', '.join(uniq)}")
 
     return "\n".join(lines)
 

@@ -211,11 +211,47 @@
             <span :class="`rounded px-2 py-0.5 text-[10px] ${statusClass(d.status)}`">{{ statusLabel(d.status) }}</span>
           </div>
           <p class="mt-1 truncate text-xs text-zinc-500">{{ d.summary || d.extraction_error || d.source_filename }}</p>
-          <div class="mt-2 flex items-center gap-4 text-xs">
+          <div class="mt-2 flex flex-wrap items-center gap-4 text-xs">
             <span class="rounded bg-zinc-800 px-2 py-0.5 text-[10px] text-zinc-400">{{ d.category }}</span>
-            <span class="text-zinc-500">{{ d.rules_count ?? d.source_filename }}</span>
+            <span v-if="d.rules_count" class="text-zinc-500">{{ d.rules_count }} reglas</span>
+            <span v-else class="text-zinc-500">{{ d.source_filename }}</span>
+            <button v-if="d.status === 'analyzed'" class="text-amber-400 hover:underline" @click="toggleAnalysis(d.id)">
+              {{ analysisOpen[d.id] ? 'ocultar análisis' : 'ver análisis' }}
+            </button>
             <button class="text-amber-400 hover:underline" @click="toggleSource(d.id)">{{ sourceOpen[d.id] ? 'ocultar' : 'ver fuente' }}</button>
             <button @click="doDelete(d)" class="ml-auto text-red-400 hover:underline">eliminar</button>
+          </div>
+
+          <!-- v73.5: el análisis se mostraba sólo como un número suelto.
+               El usuario esperaba ver qué se ekstrajo del documento. -->
+          <div v-if="analysisOpen[d.id]" class="mt-3 space-y-3 rounded-md bg-zinc-950 p-3 text-xs">
+            <p v-if="!d.knowledge" class="text-zinc-500">Sin conocimiento extraído.</p>
+            <template v-else>
+              <div v-if="d.knowledge.estetica">
+                <p class="text-[10px] uppercase tracking-widest text-zinc-500">Estética</p>
+                <p class="mt-0.5 text-zinc-300">{{ d.knowledge.estetica }}</p>
+              </div>
+              <div v-for="f in designFields(d)" :key="f.label" v-show="f.values.length">
+                <p class="text-[10px] uppercase tracking-widest text-zinc-500">{{ f.label }}</p>
+                <div class="mt-1 flex flex-wrap gap-1.5">
+                  <span v-for="v in f.values" :key="v" class="rounded bg-zinc-900 px-2 py-0.5 text-[11px] text-zinc-300">{{ v }}</span>
+                </div>
+              </div>
+              <div v-if="(d.knowledge.rules || []).length">
+                <p class="text-[10px] uppercase tracking-widest text-zinc-500">
+                  Restricciones de producción ({{ d.knowledge.rules.length }})
+                </p>
+                <ul class="mt-1 list-disc space-y-0.5 pl-4 text-zinc-400">
+                  <li v-for="(r, i) in d.knowledge.rules" :key="i">{{ r.rule || r }}</li>
+                </ul>
+              </div>
+              <div v-if="(d.knowledge.prohibitions || []).length">
+                <p class="text-[10px] uppercase tracking-widest text-zinc-500">Prohibiciones</p>
+                <ul class="mt-1 list-disc space-y-0.5 pl-4 text-zinc-400">
+                  <li v-for="(p, i) in d.knowledge.prohibitions" :key="i">{{ p }}</li>
+                </ul>
+              </div>
+            </template>
           </div>
           <pre v-if="sourceOpen[d.id]" class="mt-3 overflow-x-auto whitespace-pre-wrap rounded-md bg-zinc-950 p-3 text-[11px] leading-relaxed text-zinc-400">{{ sourceText[d.id] || 'Cargando fuente…' }}</pre>
         </div>
@@ -315,6 +351,26 @@ const upElapsed = computed(() => {
 })
 const sourceOpen = ref({})
 const sourceText = ref({})
+const analysisOpen = ref({})
+
+function toggleAnalysis(id) {
+  analysisOpen.value = { ...analysisOpen.value, [id]: !analysisOpen.value[id] }
+}
+
+const DESIGN_FIELD_KEYS = [
+  { key: 'paleta_dominante', label: 'Paleta dominante', cap: 10 },
+  { key: 'motivos', label: 'Motivos y formas', cap: 10 },
+  { key: 'materiales', label: 'Materiales', cap: 8 },
+  { key: 'tecnicas_artisticas', label: 'Técnicas artísticas', cap: 8 },
+]
+
+function designFields(d) {
+  const k = (d && d.knowledge) || {}
+  return DESIGN_FIELD_KEYS.map(({ key, label, cap }) => ({
+    label,
+    values: (Array.isArray(k[key]) ? k[key] : []).map(String).filter(Boolean).slice(0, cap),
+  }))
+}
 
 async function toggleSource(id) {
   if (sourceOpen.value[id]) { sourceOpen.value[id] = false; return }
