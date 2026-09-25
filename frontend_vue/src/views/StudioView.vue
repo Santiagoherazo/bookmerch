@@ -28,12 +28,16 @@
       </div>
       <div class="grid gap-2 p-4 sm:grid-cols-2 lg:grid-cols-3">
         <button v-for="job in recentDesigns" :key="job.id" type="button"
-          class="flex min-w-0 items-center gap-3 rounded-lg border p-2 text-left transition"
-          :class="store.design?.id === job.id
-            ? 'border-amber-400/60 bg-amber-400/10'
-            : 'border-zinc-800 bg-zinc-900/50 hover:border-zinc-600 hover:bg-zinc-900'"
-          :aria-pressed="store.design?.id === job.id" @click="selectRecentDesign(job)">
-          <img v-if="job.image_url" :src="job.image_url" :alt="job.idea_nombre || 'Diseño reciente'"
+          class="flex min-w-0 items-center gap-3 rounded-lg border p-2 text-left transition disabled:cursor-not-allowed disabled:opacity-50"
+          :class="[
+            store.design?.id === job.id
+              ? 'border-amber-400/60 bg-amber-400/10'
+              : 'border-zinc-800 bg-zinc-900/50',
+            hasImage(job) ? 'cursor-pointer hover:border-zinc-600 hover:bg-zinc-900' : '',
+          ]"
+          :disabled="!hasImage(job)" :aria-pressed="store.design?.id === job.id"
+          @click="selectRecentDesign(job)">
+          <img v-if="hasImage(job)" :src="job.image_url" :alt="job.idea_nombre || 'Diseño reciente'"
             class="size-14 shrink-0 rounded-md border border-zinc-700 object-cover" loading="lazy" />
           <span v-else class="flex size-14 shrink-0 items-center justify-center rounded-md border border-zinc-800 bg-zinc-900 text-center text-[9px] uppercase tracking-widest text-zinc-600">
             {{ job.status === 'error' ? 'Falló' : 'Sin img' }}
@@ -42,7 +46,8 @@
             <span class="block truncate text-xs font-semibold text-zinc-200">{{ job.idea_nombre || job.idea_tipo || 'Diseño' }}</span>
             <span class="mt-1 block truncate text-[10px] text-zinc-500">{{ phaseLabel(job.status) }}</span>
           </span>
-          <span class="shrink-0 text-[10px] text-amber-300">
+          <span v-if="!hasImage(job)" class="shrink-0 text-[10px] text-zinc-500">Sin imagen</span>
+          <span v-else class="shrink-0 text-[10px] text-amber-300">
             {{ store.design?.id === job.id ? 'Activo' : 'Usar →' }}
           </span>
         </button>
@@ -230,6 +235,8 @@ const phaseLabel = (s) => designPhaseLabel(s)
 const activeTab = ref('Frente')
 const designId = computed(() => store.design?.id)
 const recentDesigns = computed(() => store.jobs.slice(0, 6))
+const hasImage = (job) => Boolean(String(job?.image_url || '').trim())
+const DESIGN_POLLING_STATUSES = ['queued', 'refining_prompt', 'generating', 'processing']
 
 // ── F3: preview de mockup por posición + espejo ─────────────────────────────
 const mockupOpts = reactive({ position: 'center_chest', mirror: false, side: 'back', nonce: 0 })
@@ -302,8 +309,13 @@ const activeAsset = computed(() => assets.value.find((a) => a.label === activeTa
 watch(designId, () => { activeTab.value = 'Frente' })
 
 const selectRecentDesign = async (job) => {
+  if (!hasImage(job)) return
   try {
-    await store.viewDesign(job.id)
+    const design = await store.viewDesign(job.id)
+    if (DESIGN_POLLING_STATUSES.includes(design?.status)) {
+      store.pollDesign(job.id)
+      return
+    }
     await nextTick()
     activeTab.value = 'Mockup'
   } catch {}

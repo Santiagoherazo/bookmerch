@@ -38,9 +38,10 @@ ALLOWED_ORIGINS          = os.getenv("ALLOWED_ORIGINS", "http://localhost:3000")
 # una advertencia clara en los logs.
 GATEWAY_API_KEY           = os.getenv("GATEWAY_API_KEY", "")
 
-# Métodos que MUTAN estado en el backend — los GET quedan públicos; OPTIONS
-# (preflight CORS) siempre exento.
+# Métodos que MUTAN estado en el backend y fragmentos de lecturas costosas;
+# OPTIONS (preflight CORS) siempre exento.
 MUTATING_METHODS = {"POST", "PUT", "DELETE", "PATCH"}
+RATE_LIMITED_READ_PATHS = ("/mockup", "/progress", "/generate", "/analyze")
 
 app = FastAPI(title="BookMerch Gateway", version=APP_VERSION)
 
@@ -163,22 +164,21 @@ async def proxy(path: str, request: Request):
 
     client_ip = _get_client_ip(request)
 
-    # Rate limiting — SOLO en mutaciones (POST/PUT/DELETE/PATCH).
-    # EJ-7 A1: las lecturas del panel (GET learned-styles/technical-docs/mockup)
-    # pasan sin cuota. El 429 prematuro que se veía al navegar el panel venía
-    # de contar TODOS los métodos (60 rpm por IP los agotaban las rafagas de
-    # polling de mockup/texturas). El límite sigue protegiendo las mutaciones,
-    # que son las únicas que escriben datos y las únicas que ya exigen X-Api-Key.
-    if request.method in MUTATING_METHODS and not _check_rate_limit(client_ip):
+    # Rate limiting para mutaciones y lecturas costosas. Los GET baratos de
+    # catálogo/panel pasan sin cuota, pero mockup y el SSE de progreso siguen
+    # limitados aunque sean GET.
+    rate_limited_read = request.method != "OPTIONS" and any(
+        fragment in path for fragment in RATE_LIMITED_READ_PATHS
+    )
+    if (request.method in MUTATING_METHODS or rate_limited_read) and not _check_rate_limit(client_ip):
         raise HTTPException(
             status_code=429,
             detail=f"Rate limit excedido: máximo {RATE_LIMIT_RPM} requests/minuto"
         )
 
     # SSE: proxy con streaming
-    # MED-5 FIX: el rate limit se aplica ANTES de este bloque (línea ~123).
-    # IMPORTANTE: no reordenar este bloque por encima del check de rate limit —
-    # las rutas SSE también deben estar sujetas a rate limiting.
+    # MED-5 FIX: el rate limit se aplica ANTES de este bloque; progress es un
+    # GET costoso y también queda sujeto a rate limiting.
     if path.endswith("/progress"):
         # rate limiting ya aplicado — continuar con proxy SSE sin timeout
         timeout = httpx.Timeout(None)  # sin timeout para SSE

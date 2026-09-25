@@ -263,22 +263,22 @@ import { api } from "../services/api"
 const store = useStudioStore()
 const byCategory = computed(() => store.geminiStats?.by_category || {})
 
-const techDocKey = (d, index) => {
-  const hash = [d?.content_hash, d?.doc_hash].find((value) => value != null && String(value).trim())
-  if (hash != null) return `hash:${String(hash).trim().toLowerCase()}`
-  const title = String(d?.title || '').trim().toLowerCase().replace(/\s+/g, ' ')
-  return title ? `title:${title}` : `item:${index}`
+const techDocKey = (d) => {
+  const hash = [d?.content_hash, d?.doc_hash]
+    .map((value) => String(value ?? '').trim())
+    .find(Boolean)
+  return hash ? hash.toLowerCase() : null
 }
 const techDocsWithCounts = computed(() => {
   const docs = Array.isArray(store.techDocs) ? store.techDocs : []
+  const keys = docs.map(techDocKey)
   const counts = new Map()
-  docs.forEach((d, index) => {
-    const key = techDocKey(d, index)
-    counts.set(key, (counts.get(key) || 0) + 1)
+  keys.forEach((key) => {
+    if (key) counts.set(key, (counts.get(key) || 0) + 1)
   })
   return docs.map((d, index) => ({
     ...d,
-    duplicateCount: counts.get(techDocKey(d, index)) || 1,
+    duplicateCount: keys[index] ? (counts.get(keys[index]) || 1) : 1,
   }))
 })
 

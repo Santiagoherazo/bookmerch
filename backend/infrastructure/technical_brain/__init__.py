@@ -103,11 +103,13 @@ RULE_CATEGORIES = {
 # ── Extracción de texto desde archivo ───────────────────────────────────────
 
 ALLOWED_DOC_SUFFIXES = {".pdf", ".txt", ".md", ".markdown"}
-# v73.7 — límite de subida configurable por env (default 200 MB).
-# Antes estaba hardcodeado a 50 MB (v73.3) y eso bloqueaba PDFs técnicos de
-# producción (>50MB). Para quitar el límite del todo: MAX_DOC_BYTES=0 (vacío)
-# desactiva la validación de tamaño.
-MAX_DOC_BYTES = int(os.getenv("MAX_DOC_BYTES", "0") or "0") or (200 * 1024 * 1024)
+# v73.7 — límite de subida configurable por env (default 200 MiB).
+# MAX_DOC_BYTES se expresa en bytes: si falta o está vacío usa 200 MiB;
+# un valor positivo fija el límite y 0 lo desactiva.
+_raw_max_doc_bytes = os.getenv("MAX_DOC_BYTES", "").strip()
+MAX_DOC_BYTES = int(_raw_max_doc_bytes or (200 * 1024 * 1024))
+if MAX_DOC_BYTES < 0:
+    raise ValueError("MAX_DOC_BYTES debe ser 0 o un entero positivo")
 MAX_ANALYZE_CHARS = 48_000                  # tope de texto que se manda al LLM
 
 def extract_doc_text(data: bytes, filename: str) -> str:
@@ -120,7 +122,7 @@ def extract_doc_text(data: bytes, filename: str) -> str:
         )
     if not data:
         raise ValueError("El archivo está vacío")
-    if len(data) > MAX_DOC_BYTES:
+    if MAX_DOC_BYTES > 0 and len(data) > MAX_DOC_BYTES:
         raise ValueError(f"El archivo excede el límite de {MAX_DOC_BYTES // (1024*1024)} MB")
 
     if suffix == ".pdf":

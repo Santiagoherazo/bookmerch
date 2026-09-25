@@ -62,7 +62,13 @@ def list_docs():
     docs = _db.list_docs()
     return {
         "total": len(docs),
-        "docs":  [_strip_doc_for_response(d) for d in docs],
+        "docs":  [
+            {
+                **_strip_doc_for_response(d),
+                "content_hash":     d.get("content_hash", ""),
+            }
+            for d in docs
+        ],
     }
 
 

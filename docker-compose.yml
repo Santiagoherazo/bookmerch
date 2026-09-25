@@ -407,6 +407,8 @@ services:
       PRINT_SIZE:          ${PRINT_SIZE:-1024}
       FLUX_STEPS:          ${FLUX_STEPS:-4}
       MAX_PDF_PAGES:       ${MAX_PDF_PAGES:-50}
+      # Bytes: el backend usa 200 MiB por defecto; 0 desactiva el límite.
+      MAX_DOC_BYTES:      "${MAX_DOC_BYTES:-209715200}"
       REDIS_URL:           redis://redis:6379
       LOG_DIR:             /logs
       GPU_MODE:            ${GPU_MODE:-auto}
