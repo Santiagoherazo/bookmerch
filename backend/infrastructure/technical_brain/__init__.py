@@ -236,6 +236,10 @@ class TechnicalDocsDB:
             "content_hash":     doc.get("content_hash", ""),
             "created_at":       doc.get("created_at") or datetime.datetime.now().isoformat(),
         }
+        # v73.5 — read-modify-write contra disco: si no, este worker pisaría
+        # en index.json lo que el otro worker haya escrito/subido hace un
+        # segundo (subir y borrar en paralelo se losing cada vez).
+        self._index = self._fresh()
         self._index[doc_id] = record
         self._save_index()
         return doc_id
@@ -247,24 +251,37 @@ class TechnicalDocsDB:
         return p
 
     # ── lectura ───────────────────────────────────────────────────────────
+    # v73.5 — el backend corre con `uvicorn --workers 2`, así que hay DOS
+    # procesos con su propia instancia de esta clase. Con el índice cacheado en
+    # self._index, un borrado hecho en el worker A no llegaba al B: la misma
+    # consulta GET devolvía 1 doc y después 3, según el worker que atendiera.
+    # Por eso toda operación parte de disco (read-modify-write). El archivo es
+    # un JSON diminuto y el volumen es bajo, así que no compensa cachearlo.
+    def _fresh(self) -> dict:
+        self._index = self._load_index()
+        return self._index
+
     def list_docs(self) -> list[dict]:
-        return list(self._index.values())
+        return list(self._fresh().values())
 
     def get_doc(self, doc_id: str) -> dict | None:
-        return self._index.get(doc_id)
+        return self._fresh().get(doc_id)
 
     def get_doc_by_hash(self, content_hash: str) -> dict | None:
         """Devuelve el primer documento con ese content_hash (para dedup de
         subidas: evita re-analizar el mismo archivo dos veces)."""
         if not content_hash:
             return None
-        for doc in self._index.values():
+        # v73.5 — _fresh(): el dedup por hash se usa en cada subida, y con dos
+        # workers la copia en memoria hacía que un doc subido por el worker A
+        # fuera invisible al worker B → se re-analizaba el mismo archivo.
+        for doc in self._fresh().values():
             if doc.get("content_hash") == content_hash:
                 return doc
         return None
 
     def count(self) -> int:
-        return len(self._index)
+        return len(self._fresh())
 
     def source_path(self, doc_id: str) -> Path | None:
         doc = self.get_doc(doc_id)
@@ -275,6 +292,9 @@ class TechnicalDocsDB:
 
     # ── borrado ───────────────────────────────────────────────────────────
     def delete_doc(self, doc_id: str) -> bool:
+        # v73.5 — igual que save_doc: relee antes de borrar, o el worker podría
+        # responder 404 por un doc que existe en disco pero no en su copia.
+        self._index = self._fresh()
         if doc_id not in self._index:
             return False
         del self._index[doc_id]
