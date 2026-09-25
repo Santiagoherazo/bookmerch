@@ -352,7 +352,16 @@ _ANALYSIS_SCHEMA = (
     '"production_notes": ["máximo 3 notas, 1 frase cada una"], '
     '"palette_rules": ["máximo 3 reglas de color"], '
     '"typography_rules": ["máximo 3 reglas tipográficas"], '
-    '"prohibitions": ["máximo 3 prohibiciones"]}'
+    '"prohibitions": ["máximo 3 prohibiciones"], '
+    # ── campos de contenido de diseño (v73.5) ──────────────────────────────
+    # Un libro de moda/patrón no tiene reglas de serigrafía, pero sí tiene
+    # paleta, motivos, materiales y técnicas. Estos campos capturan ESO sin
+    # tocar los de producción, que siguen sirviendo para un manual real de DTG.
+    '"estetica": "1 frase con la estética/estilo general del documento", '
+    '"paleta_dominante": ["máximo 6 colores citados en el texto"], '
+    '"motivos": ["máximo 6 motivos, formas o patrones visuales"], '
+    '"materiales": ["máximo 5 tejidos o materiales citados"], '
+    '"tecnicas_artisticas": ["máximo 5: serigrafía, acuarela, bordado, fieltro…"]}'
 )
 
 
@@ -458,19 +467,27 @@ def _merge_results(parts: list[dict]) -> dict:
         "summary": "", "categoria": "general", "main_topics": [],
         "print_methods": [], "rules": [], "production_notes": [],
         "palette_rules": [], "typography_rules": [], "prohibitions": [],
+        "estetica": "", "paleta_dominante": [], "motivos": [],
+        "materiales": [], "tecnicas_artisticas": [],
     }
 
     cats: list[str] = []
+    esteticas: list[str] = []
     for p in parts:
         if not isinstance(p, dict):
             continue
         if not merged["summary"] and str(p.get("summary") or "").strip():
             merged["summary"] = str(p["summary"]).strip()
+        est = str(p.get("estetica") or "").strip()
+        if est and est not in esteticas:
+            esteticas.append(est)
         cat = str(p.get("categoria") or "general").strip()
         if cat in TECH_DOC_CATEGORIES and cat != "general":
             cats.append(cat)
         for field in ("main_topics", "print_methods", "production_notes",
-                      "palette_rules", "typography_rules", "prohibitions"):
+                      "palette_rules", "typography_rules", "prohibitions",
+                      "paleta_dominante", "motivos", "materiales",
+                      "tecnicas_artisticas"):
             for line in _as_rule_lines(p.get(field)):
                 if line not in merged[field]:
                     merged[field].append(line)
@@ -481,6 +498,8 @@ def _merge_results(parts: list[dict]) -> dict:
     if cats:
         # la categoría más frecuente entre los chunks que sí clasificaron
         merged["categoria"] = max(set(cats), key=cats.count)
+    if esteticas:
+        merged["estetica"] = esteticas[0][:300]
 
     # Dedupe por similitud de texto. Se comparan las reglas normalizadas con
     # difflib porque el mismo concepto vuelve redactado distinto entre chunks
@@ -505,6 +524,8 @@ def _merge_results(parts: list[dict]) -> dict:
     for field, cap in (
         ("main_topics", 6), ("print_methods", 6), ("production_notes", 6),
         ("palette_rules", 6), ("typography_rules", 6), ("prohibitions", 6),
+        ("paleta_dominante", 8), ("motivos", 8), ("materiales", 6),
+        ("tecnicas_artisticas", 6),
     ):
         merged[field] = merged[field][:cap]
 
@@ -529,10 +550,16 @@ async def _analyze_chunk(
         f"Texto del documento:\n\n{text}\n\n"
         f"Extrae el conocimiento accionable y responde SOLO con este JSON (sin markdown, "
         f"sin texto antes ni después):\n{_ANALYSIS_SCHEMA}\n"
-        f"IMPORTANTE: respeta los máximos del esquema (5 reglas, 3 por lista) y elige UN valor "
-        f"exacto de cada enum, no la lista de opciones. Extrae SÓLO lo que esté escrito en este "
-        f"texto: si no dice algo, no lo inventes. Si no es un documento técnico, devuelve el "
-        f"resumen y los topics y deja las listas vacías."
+        f"IMPORTANTE: respeta los máximos del esquema (5 reglas, 3-6 por lista) y elige UN valor "
+        f"exacto de cada enum, no la lista de opciones.\n"
+        f"Regla principal: extrae SÓLO lo que esté escrito en este texto. Si un dato no aparece, "
+        f"NO lo completes de conocimiento general — es peor omitirlo que inventarlo.\n"
+        f"Aplica según el tipo de documento:\n"
+        f"- Manual técnico de impresión/producción: llená rules, production_notes, "
+        f"print_methods, palette_rules, typography_rules, prohibitions.\n"
+        f"- Libro de moda, ilustración o diseño: llená estetica, paleta_dominante, motivos, "
+        f"materiales, tecnicas_artisticas, y dejá las listas de producción vacías salvo que el "
+        f"texto mencione explícitamente métodos de impresión o tintas."
     )
 
     try:
@@ -577,6 +604,7 @@ async def _analyze_chunk(
         data["categoria"] = "general"
     data.setdefault("main_topics", [])
     data.setdefault("print_methods", [])
+    data["estetica"] = str(data.get("estetica", "") or "")[:300]
     data["production_notes"] = data.get("production_notes", []) or []
     data["palette_rules"] = data.get("palette_rules", []) or []
     data["typography_rules"] = data.get("typography_rules", []) or []
@@ -603,7 +631,8 @@ async def _analyze_chunk(
     # v73.5 — el modelo devuelve estas listas como dicts {'category','rule'}
     # aunque el schema pida strings. El matcher de abajo las tokeniza como
     # texto, así que se normalizan a strings acá.
-    for f in ("production_notes", "palette_rules", "typography_rules", "prohibitions"):
+    for f in ("production_notes", "palette_rules", "typography_rules", "prohibitions",
+              "paleta_dominante", "motivos", "materiales", "tecnicas_artisticas"):
         data[f] = _as_rule_lines(data.get(f))
     return data
 
@@ -631,6 +660,11 @@ def _doc_fingerprint(doc: dict) -> set[str]:
         parts.append(" ".join(str(x) for x in k.get("palette_rules", [])))
         parts.append(" ".join(str(x) for x in k.get("typography_rules", [])))
         parts.append(" ".join(str(x) for x in k.get("prohibitions", [])))
+        # v73.5 — los campos de diseño también deben pesar en el fingerprint,
+        # si no el doc de un libro de moda matchea por su summary y nada más.
+        parts.append(str(k.get("estetica", "")))
+        for f in ("paleta_dominante", "motivos", "materiales", "tecnicas_artisticas"):
+            parts.append(" ".join(str(x) for x in k.get(f, [])))
 
     tokens = set()
     for part in parts:
