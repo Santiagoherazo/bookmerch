@@ -248,7 +248,10 @@ class StyleLearnerDB:
         """
         if style_id is None:
             style_id = uuid.uuid4().hex[:8]
-        self._index[style_id] = {
+        # parte del disco, no de la copia cacheada del worker: si no, un
+        # borrado hecho por el otro worker vuelve con cada guardado
+        current = self._fresh()
+        current[style_id] = {
             "id": style_id,
             "name": name,
             "description": description,
@@ -267,19 +270,37 @@ class StyleLearnerDB:
             "spatial_proportions":   spatial_proportions,
             "created_at": datetime.datetime.now().isoformat(),
         }
-        self._save_index()
+        self._index = current
+        self._index_path.write_text(
+            json.dumps(current, ensure_ascii=False, indent=2)
+        )
         return style_id
 
+    def _fresh(self) -> dict:
+        """Relee el índice del disco.
+
+        El backend corre con --workers 2 y skills.py crea un StyleLearnerDB a
+        nivel de módulo, así que cada worker tiene su propia copia en memoria.
+        Un estilo aprendido por el worker A nunca llegaba al worker B: la misma
+        llamada a GET /learned-styles alternaba entre 1 y 0 estilos según el
+        worker que atendiera. Todos los lectores pasan por acá.
+        """
+        return self._load_index()
+
     def list_styles(self) -> list[dict]:
-        return list(self._index.values())
+        return list(self._fresh().values())
 
     def get_style(self, style_id: str) -> dict | None:
-        return self._index.get(style_id)
+        return self._fresh().get(style_id)
 
     def delete_style(self, style_id: str) -> bool:
-        if style_id in self._index:
-            del self._index[style_id]
-            self._save_index()
+        current = self._fresh()
+        if style_id in current:
+            del current[style_id]
+            self._index_path.write_text(
+                json.dumps(current, ensure_ascii=False, indent=2)
+            )
+            self._index = current
             return True
         return False
 
@@ -287,14 +308,16 @@ class StyleLearnerDB:
     # delete: muta _index[style_id] con merge PARCIAL (solo los campos que vengan,
     # None = no se toca) + _save_index() + devuelve el dict actualizado. 404 si no existe.
     def update_style(self, style_id: str, **fields) -> dict | None:
-        if style_id not in self._index:
+        current = self._fresh()
+        if style_id not in current:
             return None
-        target = self._index[style_id]
+        target = current[style_id]
         updatable = ("name", "description", "prompt_modifier", "negative_modifier",
                      "garment_type", "key_colors", "prompt_suffix", "negative_suffix")
         for k, v in fields.items():
             if k in updatable and v is not None:
                 target[k] = v
+        self._index = current
         self._save_index()
         return dict(target)
 

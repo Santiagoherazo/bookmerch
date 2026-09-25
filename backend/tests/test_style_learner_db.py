@@ -1,0 +1,125 @@
+"""
+Tests de infrastructure/skills/__init__.py — StyleLearnerDB
+
+v73.6 — Estos tests existen por un bug que el usuario reportó como "aprendí un
+estilo y no sale". La causa: skills.py crea un StyleLearnerDB a nivel de módulo
+y el backend corre con `uvicorn --workers 2`, así que cada worker tenía su
+propia copia del índice en memoria. Un estilo aprendido por el worker A nunca
+llegaba al worker B: la MISMA llamada a GET /learned-styles devolvía 1 o 0
+estilos según cuál worker atendiera.
+
+Se reproduce acá con dos instancias separadas del mismo StyleLearnerDB, que es
+exactamente lo que hacen los dos workers.
+"""
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from infrastructure.skills import StyleLearnerDB  # noqa: E402
+
+
+@pytest.fixture
+def dos_workers(tmp_path):
+    """Dos instancias sobre el MISMO data_dir = los dos workers de uvicorn."""
+    worker_a = StyleLearnerDB(tmp_path)
+    worker_b = StyleLearnerDB(tmp_path)
+    return worker_a, worker_b
+
+
+def _save(db: StyleLearnerDB, name: str = "Japan") -> str:
+    return db.save_style(
+        name=name,
+        description="ilustraciones en línea",
+        prompt_modifier="bold illustration",
+        negative_modifier="photograph",
+        reference_count=2,
+        minio_objects={"frente": f"style_references/x/frente.png"},
+    )
+
+
+# ── el bug reportado ─────────────────────────────────────────────────────────
+
+def test_un_estilo_aprendido_se_ve_desde_el_otro_worker(dos_workers):
+    """Si esto falla, el estilo aprendido 'no sale' en la interfaz."""
+    a, b = dos_workers
+    style_id = _save(a)
+
+    assert style_id in [s["id"] for s in b.list_styles()], (
+        "el worker B no ve el estilo que aprendió el worker A: el índice se "
+        "cachea en memoria y con --workers 2 cada proceso tiene una copia"
+    )
+
+
+def test_list_styles_es_consistente_entre_workers(dos_workers):
+    """La misma lectura tiene que dar lo mismo en los dos workers."""
+    a, b = dos_workers
+    _save(a, "Japan")
+    _save(a, "Bowie")
+
+    ids_a = sorted(s["id"] for s in a.list_styles())
+    ids_b = sorted(s["id"] for s in b.list_styles())
+    assert ids_a == ids_b
+    assert len(ids_b) == 2
+
+
+def test_get_style_desde_el_otro_worker(dos_workers):
+    a, b = dos_workers
+    style_id = _save(a)
+    assert b.get_style(style_id) is not None
+    assert b.get_style(style_id)["name"] == "Japan"
+
+
+# ── escrituras: no perder ni resucitar ───────────────────────────────────────
+
+def test_borrar_en_un_worker_no_lo_resucita_el_otro(dos_workers):
+    """El _save_index mergeaba con el disco, pero partía de la copia cacheada:
+    un borrado hecho en el worker B volvía en el próximo guardado del worker A."""
+    a, b = dos_workers
+    style_id = _save(a)
+
+    assert b.delete_style(style_id) is True
+    assert b.list_styles() == [], "el borrado no se persistió"
+
+    # el worker A todavía tiene la copia vieja en memoria
+    otro = _save(a, "Bowie")
+    assert len(a.list_styles()) == 1, "el estilo borrado reapareció"
+    assert a.get_style(otro)["name"] == "Bowie"
+
+
+def test_update_style_desde_el_otro_worker(dos_workers):
+    a, b = dos_workers
+    style_id = _save(a)
+    updated = b.update_style(style_id, name="Japan Editado")
+    assert updated is not None
+    assert updated["name"] == "Japan Editado"
+    assert a.get_style(style_id)["name"] == "Japan Editado"
+
+
+def test_update_style_inexistente_devuelve_none(dos_workers):
+    a, _ = dos_workers
+    assert a.update_style("noexiste", name="x") is None
+
+
+def test_save_style_persiste_los_campos_completos(dos_workers):
+    a, b = dos_workers
+    style_id = _save(a)
+    s = b.get_style(style_id)
+    for campo in ("id", "name", "description", "prompt_modifier",
+                  "negative_modifier", "reference_count", "minio_objects",
+                  "created_at"):
+        assert campo in s, f"falta {campo} en el estilo guardado"
+
+
+def test_indice_corrupto_no_revienta(dos_workers):
+    """Si index.json queda como lista o JSON inválido, se arranca vacío en vez
+    de propagar un 500 al panel."""
+    a, b = dos_workers
+    (Path(b._index_path)).write_text("[1, 2, 3]")
+    assert b.list_styles() == []
+    (Path(b._index_path)).write_text("{roto")
+    assert b.list_styles() == []
