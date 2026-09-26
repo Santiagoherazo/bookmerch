@@ -53,6 +53,7 @@ class StubAsyncRedis:
 
     def __init__(self):
         self.data: dict[str, str] = {}
+        self.ttls: dict[str, int] = {}
 
     async def set(self, key, value, nx=False, ex=None):
         if nx and key in self.data:
@@ -65,6 +66,12 @@ class StubAsyncRedis:
 
     async def exists(self, key):
         return 1 if key in self.data else 0
+
+    async def expire(self, key, ttl):
+        if key in self.data:
+            self.ttls[key] = ttl
+            return 1
+        return 0
 
     async def delete(self, key):
         self.data.pop(key, None)
@@ -209,10 +216,13 @@ def _pid_vivo() -> int:
     return os.getpid()
 
 
-def test_lock_adquirido_registra_el_pid_dueno():
+def test_lock_adquirido_registra_el_pid_y_su_start():
     lk, r = _make_lock()
     _run(lk.acquire("job:a", ttl=300))
-    assert r.data[lk._KEY_PID] == str(_pid_vivo())
+    pid_s, _, start = r.data[lk._KEY_PID].partition(":")
+    assert pid_s == str(_pid_vivo())
+    assert start == RedisPipelineLock._proc_start_token(_pid_vivo()), \
+        "sin el start-time no se puede detectar un PID reciclado"
 
 
 def test_release_borra_el_pid_dueno():
@@ -226,7 +236,7 @@ def test_release_borra_el_pid_dueno():
 def test_reap_libera_lock_de_proceso_muerto():
     lk, r = _make_lock()
     _run(lk.acquire("job:muerta", ttl=5400))
-    r.data[lk._KEY_PID] = "999999"        # un PID que no existe
+    r.data[lk._KEY_PID] = "999999:123"        # un PID que no existe
     reaped = _run(lk.reap_if_orphan())
     assert reaped == "job:muerta", "no reapeó un lock de un worker inexistente"
     assert lk._KEY not in r.data
@@ -245,7 +255,7 @@ def test_acquire_reapea_y_toma_el_lock_de_un_muerto():
     la acción, sin esperar a que expirara el TTL."""
     lk, r = _make_lock()
     _run(lk.acquire("job:muerta", ttl=5400))
-    r.data[lk._KEY_PID] = "999999"
+    r.data[lk._KEY_PID] = "999999:123"
     ok = _run(lk.acquire("job:nueva", ttl=300))
     assert ok, "acquire no pudo tomar el lock porque el dueño muerto no fue reapeado"
     assert r.data[lk._KEY] == "job:nueva"
@@ -259,3 +269,63 @@ def test_reap_no_rompe_sin_pid_registrado():
     r.data.pop(lk._KEY_PID, None)
     assert _run(lk.reap_if_orphan()) is None
     assert lk._KEY in r.data
+
+
+def test_reap_no_toca_un_pid_reciclado_de_un_job_sano():
+    """El caso peligroso de usar sólo el PID: el kernel recicla números, así
+    que /proc/<pid> puede existir y pertenecer a OTRO proceso. Con el start-time
+    guardado se detecta que no es el dueño y se reapea; sin él, se liberaría el
+    lock de un job vivo."""
+    import os
+    lk, r = _make_lock()
+    _run(lk.acquire("job:viva", ttl=300))
+    # mismo PID, start-time inventado = el kernel recicló el número
+    r.data[lk._KEY_PID] = f"{os.getpid()}:999999999"
+    reaped = _run(lk.reap_if_orphan())
+    assert reaped == "job:viva", "no detectó el PID reciclado: el lock de un job sano queda vivo"
+
+
+def test_reap_respeta_start_time_correcto():
+    import os
+    lk, r = _make_lock()
+    _run(lk.acquire("job:viva", ttl=300))
+    assert _run(lk.reap_if_orphan()) is None, \
+        "reapeó un lock cuyo dueño está vivo con el start-time correcto"
+
+
+def test_reap_es_conservador_con_un_pid_sin_start_time():
+    """Lock escrito por una versión anterior: pid sin start-time. No hay forma
+    de saber si el proceso es el dueño, así que no se toca."""
+    import os
+    lk, r = _make_lock()
+    _run(lk.acquire("job:viva", ttl=300))
+    r.data[lk._KEY_PID] = str(os.getpid())
+    assert _run(lk.reap_if_orphan()) is None
+
+
+def test_refresh_renueva_tambien_el_pid():
+    """Si refresh() sólo renovara el lock, la key del PID caducaría a los 300s
+    mientras el heartbeat mantiene el lock: a partir de ahí reap_if_orphan
+    vuelve a no poder hacer nada y se cae al comportamiento del TTL."""
+    lk, r = _make_lock()
+    _run(lk.acquire("job:larga", ttl=300))
+    expiraciones = []
+    _orig = r.expire
+
+    def _exp(key, ttl):
+        expiraciones.append((key, ttl))
+        return _orig(key, ttl)
+    r.expire = _exp
+    _run(lk.refresh("job:larga", ttl=300))
+    assert (lk._KEY_PID, 300) in expiraciones, \
+        "refresh() no renovó la key del PID: el reap se apaga a los 5 minutos"
+
+
+def test_refresh_no_renueva_el_pid_de_un_lock_ajeno():
+    """No se puede tocar la key del PID si el lock ya es de otro job: sería
+    dejar el PID del job ajeno apuntando al proceso equivocado."""
+    lk, r = _make_lock()
+    _run(lk.acquire("job:otro", ttl=300))
+    # este worker NO es el dueño: refresh debe fallar y no tocar el PID ajeno
+    ok = _run(lk.refresh("job:ajeno", ttl=300))
+    assert not ok, "refresh() devolvió True para un owner que no es el dueño real"

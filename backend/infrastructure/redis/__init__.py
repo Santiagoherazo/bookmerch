@@ -880,7 +880,11 @@ class RedisPipelineLock(PipelineLockPort):
             # uvicorn comparten el namespace del container, así que /proc/<pid>
             # es verificable desde cualquiera de los dos.
             try:
-                await self._r.set(self._KEY_PID, str(os.getpid()), ex=ttl)
+                await self._r.set(
+                    self._KEY_PID,
+                    f"{os.getpid()}:{self._proc_start_token(os.getpid())}",
+                    ex=ttl,
+                )
             except Exception:
                 pass
             _get_logger().ok(f"Pipeline lock ADQUIRIDO por job={owner} (ttl={ttl}s)")
@@ -889,6 +893,27 @@ class RedisPipelineLock(PipelineLockPort):
                 f"Pipeline lock OCUPADO — actual={await self.owner()} — job {owner} rechazado"
             )
         return ok
+
+    @staticmethod
+    def _proc_start_token(pid: int) -> str:
+        """Identidad verificable de un proceso: PID + cuándo arrancó.
+
+        Un PID solo no alcanza: el kernel recicla PIDs, así que un worker que
+        murió hace un rato puede dejar un /proc/<pid> vivo que pertenece a otro
+        proceso. Sumando el start-time de /proc/<pid>/stat (campo 22, que no
+        cambia nunca para un proceso dado) el par ya no se puede confundir con
+        otro. Es la misma técnica que usa systemd para identificar procesos.
+        """
+        try:
+            with open(f"/proc/{pid}/stat", "rb") as fh:
+                raw = fh.read()
+            # El comm puede traer espacios y paréntesis: todo lo que está
+            # después del último ')' es el resto del stat, donde el campo 22
+            # es el índice 19 contando desde state.
+            rest = raw[raw.rindex(b")") + 2:].split()
+            return rest[19].decode()
+        except (OSError, ValueError, IndexError):
+            return ""
 
     async def owner_pid(self) -> Optional[str]:
         return await self._r.get(self._KEY_PID)
@@ -903,28 +928,33 @@ class RedisPipelineLock(PipelineLockPort):
 
         Devuelve el owner reapeado, o None si no había nada que limpiar.
         """
-        pid = await self.owner_pid()
-        if not pid:
+        raw = await self.owner_pid()
+        if not raw:
             return None
         try:
-            os.kill(int(pid), 0)
-            return None  # el dueño vive: no tocar
-        except (ValueError, TypeError):
-            pass  # PID no parseable: no se puede afirmar que esté muerto
-        except ProcessLookupError:
-            pass  # el proceso no existe
-        except PermissionError:
-            return None  # existe pero no es nuestro: asumir vivo
-        except OSError:
-            return None
+            pid_s, _, start_s = raw.partition(":")
+            pid = int(pid_s)
+        except ValueError:
+            return None  # formato desconocido: no se puede afirmar nada
+
+        if not os.path.isdir(f"/proc/{pid}"):
+            pass  # el proceso ya no existe
+        else:
+            guardado = start_s.strip()
+            if not guardado:
+                return None  # sin start-time no se puede distinguir: asumir vivo
+            if self._proc_start_token(pid) == guardado:
+                return None  # el dueño sigue vivo: no tocar
+            # el PID se recicló: el dueño real ya no está
+
         actual = await self.owner()
         if not actual:
             return None
         reaped = await self.release(actual)
         if reaped:
             _get_logger().warn(
-                f"Pipeline lock HUÉRFANO reapeado (job={actual}, pid={pid} no existe) — "
-                "el worker murió sin ejecutar el release"
+                f"Pipeline lock HUÉRFANO reapeado (job={actual}, pid={pid} no corresponde "
+                "a ningún worker vivo) — el worker murió sin ejecutar el release"
             )
             return actual
         return None
@@ -949,7 +979,18 @@ class RedisPipelineLock(PipelineLockPort):
         return released
 
     async def refresh(self, owner: str, ttl: int = 5400) -> bool:
-        return bool(await self._r.eval(self._REFRESH_LUA, 1, self._KEY, owner, ttl))
+        ok = bool(await self._r.eval(self._REFRESH_LUA, 1, self._KEY, owner, ttl))
+        # Renovar SÓLO el lock dejaba caducar la key del PID: el heartbeat
+        # mantiene el lock vivo indefinidamente pero el PID se iba a los 300s,
+        # y a partir de ahí reap_if_orphan() encontraba pid=None y volvía al
+        # comportamiento de esperar el TTL. Se renueva sólo si el refresh tuvo
+        # éxito, o sea si seguimos siendo el dueño.
+        if ok:
+            try:
+                await self._r.expire(self._KEY_PID, ttl)
+            except Exception:
+                pass
+        return ok
 
     async def force_set(self, owner: str, ttl: int = 5400) -> None:
         await self._r.set(self._KEY, owner, ex=ttl)

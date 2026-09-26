@@ -198,15 +198,25 @@ async def proxy(path: str, request: Request):
         return StreamingResponse(sse_proxy(), media_type="text/event-stream",
                                   headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
-    # Request body
-    body = await request.body()
+    # Request body — con streaming, NO `await request.body()`.
+    #
+    # Eso leía el body entero a RAM y después lo pasaba como content=bytes, con
+    # lo cual un upload de 250 MB ya son 250 MB de body + la copia que hace
+    # httpx al reenviar. El gateway tiene 384 MB de límite, así que las subidas
+    # grandes mataban el gateway y el browser veía "Empty reply from server" sin
+    # ningún log del lado del servidor. Un body en chunks mantiene la RAM
+    # plana, que es lo mismo que se persigue del lado del backend con el spool.
+    body = request.stream()
 
     timeout   = _get_timeout(path)
     url       = f"{BACKEND_URL}/{path}"
     params    = dict(request.query_params)
+    # content-length fuera a propósito: con un body en streaming no se conoce
+    # el tamaño hasta el final, y mandarlo haría que httpx tenga que acumular el
+    # stream entero. httpx pone Transfer-Encoding: chunked solo.
     headers   = {
         k: v for k, v in request.headers.items()
-        if k.lower() not in ("host", "content-length")
+        if k.lower() not in ("host", "content-length", "transfer-encoding")
     }
     # NOTA (corregido 2026-09-25): este comentario antes decía que "la identidad
     # real del usuario viaja en Authorization (JWT) y el JWT se verifica del lado

@@ -215,7 +215,13 @@ async def upload_doc(
     - El análisis con Ollama puede tardar hasta ~180s.
     """
     filename = file.filename or "doc"
-    spool_path, content_hash, size_bytes = await _spool_upload(file, filename)
+    try:
+        spool_path, content_hash, size_bytes = await _spool_upload(file, filename)
+    except ValueError as e:
+        # El spool corta apenas pasa MAX_DOC_BYTES. Sin este catch el ValueError
+        # sube hasta Starlette y el usuario recibe un 500 con traceback en vez
+        # del 400 con el motivo, que es lo que corresponde a un archivo demaisado.
+        raise HTTPException(status_code=413, detail=str(e))
 
     existing = _db.get_doc_by_hash(content_hash)
     if existing and existing.get("status") == "analyzed":

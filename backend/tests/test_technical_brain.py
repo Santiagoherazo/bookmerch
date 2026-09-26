@@ -400,3 +400,19 @@ def test_flock_no_deadlock_por_anidamiento(tmp_path):
     t = threading.Thread(target=_run, daemon=True)
     t.start()
     assert listo.wait(10), "save_doc se colgó: el flock se está tomando dos veces"
+
+
+def test_archivo_demasado_da_413_no_500():
+    """El spool corta por MAX_DOC_BYTES con un ValueError que estaba FUERA del
+    try/except de upload_doc: sin este catch el usuario recibía un 500 con
+    traceback en vez del motivo limpio."""
+    import inspect
+    from api.routers import technical_docs
+
+    src = inspect.getsource(technical_docs.upload_doc)
+    i_spool = src.index("_spool_upload(file")
+    i_except = src.index("except ValueError as e", i_spool)
+    i_raise = src.index("HTTPException", i_except)
+    assert i_spool < i_except < i_raise, \
+        "el ValueError del spool no está cubierto: un archivo grande da 500"
+    assert "413" in src[i_except:i_raise + 60], "el error de tamaño debería ser 413"
