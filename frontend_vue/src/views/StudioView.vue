@@ -102,9 +102,30 @@
         </div>
 
         <div class="card p-5">
-          <span class="text-[10px] uppercase tracking-widest text-amber-300">Prompt para Flux</span>
-          <p class="mt-3 whitespace-pre-wrap text-xs leading-relaxed text-zinc-300">{{ store.currentIdea.prompt_en }}</p>
-          <p class="mt-4 border-t border-zinc-800 pt-3 text-[11px] text-zinc-500">{{ store.currentIdea.negative_prompt }}</p>
+          <div class="flex items-baseline justify-between gap-3">
+            <span class="text-[10px] uppercase tracking-widest text-amber-300">Prompt para Flux</span>
+            <span v-if="store.design?.prompt_used" class="text-[10px] uppercase tracking-widest text-emerald-400">
+              Refinado — el que se generó la imagen
+            </span>
+            <span v-else class="text-[10px] uppercase tracking-widest text-zinc-600">
+              Borrador — se refina al generar
+            </span>
+          </div>
+          <!--
+            Sólo DESPUÉS de generar se conoce el prompt real: el worker lo refina
+            con Ollama, le inyecta el cerebro técnico, el estilo aprendido, las
+            técnicas de Flux y el blueprint, y recién ahí lo manda a ComfyUI.
+            Antes de eso lo único que existe es idea.prompt_en, que es el
+            borrador. Mostrar siempre el borrador bajo el título "Prompt para
+            Flux" hacía creer que esa era la pieza que se había generado, y no
+            tiene nada que ver: refined llega a ser otra frase entera.
+          -->
+          <p class="mt-3 whitespace-pre-wrap text-xs leading-relaxed text-zinc-300">
+            {{ store.design?.prompt_used || store.currentIdea.prompt_en }}
+          </p>
+          <p class="mt-4 border-t border-zinc-800 pt-3 text-[11px] text-zinc-500">
+            {{ store.currentIdea.negative_prompt }}
+          </p>
         </div>
 
         <div class="flex gap-3">

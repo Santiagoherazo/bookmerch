@@ -335,6 +335,73 @@ def _technique_suggestions_for(tono_dominante: str) -> str:
     return _TECHNIQUE_SUGGESTIONS.get(tono_dominante, _TECHNIQUE_SUGGESTIONS["neutral"])
 
 
+# Placeholders de la plantilla de refine_prompt que el LLM copió literal dentro
+# del valor de "prompt" (bug en producción: el prompt usado empezaba con
+# "[prosa narrativa descriptiva mínimo 80 palabras: QUÉ se ve exactamente,
+# CÓMO está ilustrado con técnica específica, ...]"). Son instrucciones de
+# redacción, no contenido visual: si llegan a Flux, el modelo las dibuja como
+# texto dentro de la pieza.
+#
+# OJO: esta lista es sólo para decidir si un bloque entre corchetes es un
+# placeholder. "tensión visual" aparece aquí porque el placeholder completo la
+# contiene, pero es prosa legítima en español ("La tensión visual proviene de…")
+# y NUNCA debe borrarse de un prompt real. Para decidir qué texto sobrevive usa
+# _TEMPLATE_LABEL_RE, que es deliberadamente más estrecho.
+_PLACEHOLDER_HINT_RE = re.compile(
+    r"prosa\s+narrativa|descripci[oó]n\s+narrativa"
+    r"|m[ií]nimo\s+\d+\s+palabras|\d+\s*\+\s*palabras"
+    r"|qu[eé]\s+se\s+ve|c[oó]mo\s+(?:est[aá]\s+ilustrado|se\s+ilustra)"
+    r"|d[oó]nde\s+(?:est[aá]n|van)|tensi[oó]n\s+visual",
+    re.IGNORECASE,
+)
+
+# Etiquetas que NUNCA deben sobrevivir al prompt. Deliberadamente estrechas:
+# aquí sólo hay tokens que no son prosa legítima de una descripción real.
+_TEMPLATE_LABEL_RE = re.compile(
+    r"(?:"
+    r"prosa\s+narrativa(?:\s+descriptiva)?"
+    r"|descripci[oó]n\s+narrativa"
+    r"|m[ií]nimo\s+\d+\s+palabras"
+    r"|\d+\s*\+\s*palabras"
+    r")\s*[:]?",
+    re.IGNORECASE,
+)
+
+# Grupo entre corchetes/paréntesis: se descarta ENTERO si contiene el placeholder,
+# porque el LLM copia el bloque completo "[prosa narrativa ...: QUÉ se ve, CÓMO
+# está ilustrado, ...]" y quitar sólo la cabecera deja cola de basura.
+_BRACKETED_BLOCK_RE = re.compile(r"\[[^\[\]]{0,600}\]|\([^\(\)]{0,600}\)")
+
+
+def strip_template_labels(prompt: str) -> str:
+    """Quita las etiquetas de la plantilla que el LLM pudo copiar literal.
+
+    Defense-in-depth: la plantilla ya no las expone, pero un modelo pequeño
+    puede seguir devolviéndolas. Se eliminan para que nunca lleguen a Flux,
+    donde se dibujan como texto dentro de la pieza.
+
+    No toca prosa legítima: "tensión visual" o "descripción" en una descripción
+    real se conservan; sólo se descartan los bloques entre corchetes que
+    contienen un placeholder y los tokens inequívocos ("mínimo 80 palabras").
+    """
+    if not prompt or not isinstance(prompt, str):
+        return prompt
+    if not _TEMPLATE_LABEL_RE.search(prompt):
+        # Camino rápido: sin placeholder inequívoco sólo hay que evaluar los
+        # bloques entre corchetes.
+        if not _BRACKETED_BLOCK_RE.search(prompt):
+            return prompt
+
+    def _drop_if_labeled(m: re.Match) -> str:
+        return " " if _PLACEHOLDER_HINT_RE.search(m.group(0)) else m.group(0)
+
+    out = _BRACKETED_BLOCK_RE.sub(_drop_if_labeled, prompt)
+    out = _TEMPLATE_LABEL_RE.sub(" ", out)
+    out = re.sub(r"[\[\](){}]\s*", " ", out)
+    out = re.sub(r"\s{2,}", " ", out).strip(" ,;:-")
+    return out or prompt
+
+
 def _negative_prompt_warm_ban(tono_dominante: str) -> str:
     """Fragmento de negative_prompt que banea lo cálido/infantil — solo se
     incluye si el tono del libro NO es cálido/humorístico/aventura."""
@@ -1836,8 +1903,9 @@ Responde SOLO con array JSON de {n} objetos, mismo formato que una idea normal:
                 descripcion      = str(i.get("descripcion", "")),
                 elemento_central = str(i.get("elemento_central", "")),
                 paleta           = i.get("paleta", source_idea.paleta) if isinstance(i.get("paleta"), list) else source_idea.paleta,
-                prompt_en        = " ".join(i["prompt_en"]) if isinstance(i.get("prompt_en"), list)
-                                   else str(i.get("prompt_en") or ""),
+                prompt_en        = strip_template_labels(
+                                    " ".join(i["prompt_en"]) if isinstance(i.get("prompt_en"), list)
+                                    else str(i.get("prompt_en") or "")) or source_idea.prompt_en,
                 negative_prompt  = " ".join(i["negative_prompt"]) if isinstance(i.get("negative_prompt"), list)
                                    else str(i.get("negative_prompt") or ""),
                 fuente_narrativa = str(i.get("fuente_narrativa", source_idea.fuente_narrativa)),
@@ -2052,8 +2120,16 @@ Responde SOLO con array JSON de {n} objetos, mismo formato que una idea normal:
                     "- Sin clipart ni stock vector — arte de autor siempre\n"
                     "- CERO firmas de artista, monogramas, garabatos cursivos en una esquina —\n"
                     "  Flux tiende a añadir 'firma de autor' como detalle falso de autenticidad. PROHIBIDO.\n\n"
-                    "Responde SOLO con JSON válido (sin markdown, sin texto extra):\n"
-                    '{"prompt": "[prosa narrativa descriptiva mínimo 80 palabras: QUÉ se ve exactamente, CÓMO está ilustrado con técnica específica, DÓNDE están los elementos en el canvas con proporciones, QUÉ tensión visual tiene el detalle que no cuadra] isolated graphic composition, pure white background, DTG print ready, high contrast, no text no letters no words no numbers",'
+                    "Responde SOLO con JSON válido (sin markdown, sin texto extra).\n"
+                    'El valor de "prompt" va YA ESCRITO, como una descripción real de esta '
+                    'idea. Nunca copies las etiquetas de esta plantilla: si escribís literalmente '
+                    '«prosa narrativa», «mínimo 80 palabras», «QUÉ se ve», «CÓMO», «DÓNDE» o '
+                    '«TENSIÓN» dentro del prompt, esa frase se dibuja en la imagen.\n'
+                    'Usá este formato, sustituyendo el valor de "prompt" por tu descripción:\n'
+                    '{"prompt": "<tu descripción de 80+ palabras sobre ESTA idea, con el sujeto de '
+                    'prompt_en expandido en técnica concreta y composición, terminada en: isolated '
+                    'graphic composition, pure white background, DTG print ready, high contrast, '
+                    'no text no letters no words no numbers",'
                     '"negative_prompt": "text, letters, words, typography, numbers, alphabet, script, handwriting, calligraphy, watermark, caption, label, background scene, environment, landscape, person wearing shirt, model, photograph, '
                     'realistic setting, complex background, colored background, gradient background, ambient lighting, '
                     'decorative stars, inspirational poster style, generic floating symbol, clip art, kitsch, '
@@ -2080,6 +2156,18 @@ Responde SOLO con array JSON de {n} objetos, mismo formato que una idea normal:
             # FIX: coercionar a str por si el LLM devuelve lista
             if isinstance(refined_prompt, list): refined_prompt = " ".join(refined_prompt)
             if isinstance(refined_neg,    list): refined_neg    = " ".join(refined_neg)
+            # Defense-in-depth: nunca dejar pasar etiquetas de la plantilla a Flux
+            _clean_prompt = strip_template_labels(refined_prompt)
+            if _clean_prompt != refined_prompt:
+                L.warn("refine_prompt devolvió etiquetas de plantilla — eliminadas antes de Flux")
+                refined_prompt = _clean_prompt
+            # Si al limpiar sólo quedaba la cola de specs (el LLM copió el
+            # placeholder y no escribió descripción), el prompt refinado es
+            # inservible: se cae al prompt_en de la idea, que sí es utilizable.
+            if len(refined_prompt) < 60 and (idea.prompt_en or ""):
+                L.warn(f"Prompt refinado inservible tras limpieza ({len(refined_prompt)} chars) "
+                       f"— usando idea.prompt_en ({len(idea.prompt_en)} chars)")
+                refined_prompt = idea.prompt_en
             model_rec      = result.get("model_recommendation", model_hint)
             L.ok(f"Prompt refinado: {len(refined_prompt)} chars — modelo recomendado: {model_rec}")
             L.debug(f"Prompt final: {refined_prompt[:200]}...")
