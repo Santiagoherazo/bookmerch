@@ -142,11 +142,23 @@ class TrendsDB:
     def _save(self):
         self._path.write_text(json.dumps(self._db, ensure_ascii=False, indent=2), encoding="utf-8")
 
+    def _fresh(self) -> dict:
+        """Relee el archivo del disco (mismo bug que StyleLearnerDB._fresh).
+
+        skills.py crea un TrendsDB a nivel de módulo y el backend corre con
+        --workers 2, así que cada worker tiene su propia copia en memoria. Una
+        tendencia creada en el worker A era invisible en el B, y `update`/
+        `delete` podían pisar lo que el otro worker acababa de escribir. Todos
+        los lectores y escritores pasan por acá.
+        """
+        self._db = self._load()
+        return self._db
+
     def list(self) -> list:
-        return sorted(self._db.values(), key=lambda x: x.get("commercial_score", 0), reverse=True)
+        return sorted(self._fresh().values(), key=lambda x: x.get("commercial_score", 0), reverse=True)
 
     def get(self, trend_id: str) -> dict | None:
-        return self._db.get(trend_id)
+        return self._fresh().get(trend_id)
 
     def add(self, label: str, prompt_suffix: str, negative_suffix: str = "",
             commercial_score: int = 7, category: str = "custom",
@@ -159,11 +171,15 @@ class TrendsDB:
             "category": category, "tags": tags or [], "builtin": False,
             "created_at": datetime.datetime.now().isoformat(),
         }
-        self._db[tid] = entry
+        db = self._fresh()
+        db[tid] = entry
+        self._db = db
         self._save()
         return entry
 
     def update(self, trend_id: str, **fields) -> dict | None:
+        db = self._fresh()
+        self._db = db
         if trend_id not in self._db:
             return None
         protected = {"id", "builtin", "created_at"}
@@ -183,6 +199,8 @@ class TrendsDB:
 
     def reset_to_builtin(self):
         """Restaura tendencias built-in (conserva las custom)."""
+        db = self._fresh()
+        self._db = db
         for k, v in CURRENT_TRENDS.items():
             self._db[k] = {**v, "id": k, "builtin": True}
         self._save()

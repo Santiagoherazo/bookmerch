@@ -530,53 +530,6 @@ async def update_learned_style(style_id: str, payload: dict):
         raise HTTPException(status_code=404, detail="Estilo no encontrado")
     return {"style": updated, "style_id": style_id}
 
-    minio_objects: dict = style.get("minio_objects", {})
-
-    # Buscar object_name — primero exacto, luego por aliases
-    object_name = minio_objects.get(side)
-    if not object_name:
-        aliases = _SIDE_ALIASES.get(side, [side])
-        for alias in aliases:
-            if alias in minio_objects:
-                object_name = minio_objects[alias]
-                break
-
-    # Último recurso: si el side pedido es "frente" y hay exactamente 1 imagen,
-    # devolvemos esa imagen (compatibilidad con estilos de una sola cara).
-    if not object_name and side in ("frente", "front") and len(minio_objects) == 1:
-        object_name = next(iter(minio_objects.values()))
-
-    if not object_name:
-        import logging
-        logging.getLogger(__name__).warning(
-            f"Imagen '{side}' no encontrada para estilo {style_id}. "
-            f"Claves disponibles: {list(minio_objects.keys())}"
-        )
-        raise HTTPException(
-            status_code=404,
-            detail=f"Imagen '{side}' no encontrada. Lados disponibles: {list(minio_objects.keys())}"
-        )
-
-    img_bytes = get_style_image_bytes(object_name)
-    if img_bytes is None:
-        raise HTTPException(status_code=404, detail="Imagen no disponible en almacenamiento")
-
-    # Detectar content-type por extensión del object_name
-    ext = object_name.rsplit(".", 1)[-1].lower() if "." in object_name else "jpg"
-    content_type = "image/png" if ext == "png" else "image/jpeg"
-
-    # FIX BACKEND 2: Headers CORS + Cache-Control para que Flutter/web pueda
-    # mostrar la imagen sin bloqueos y el browser no confunda frente con reverso.
-    headers = {
-        "Access-Control-Allow-Origin": "*",
-        "Cache-Control": "no-cache, no-store, must-revalidate",
-        "Pragma": "no-cache",
-        "Expires": "0",
-        "X-Style-Side": side,
-    }
-
-    return Response(content=img_bytes, media_type=content_type, headers=headers)
-
 
 @router.delete("/learned-styles/{style_id}")
 def delete_learned_style(style_id: str):

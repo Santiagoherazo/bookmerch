@@ -848,6 +848,7 @@ class RedisPipelineLock(PipelineLockPort):
     """
 
     _KEY = "bookmerch:pipeline:busy"
+    _KEY_PID = "bookmerch:pipeline:busy:pid"
 
     # Lua: liberar solo si el valor actual == owner.
     _RELEASE_LUA = (
@@ -865,15 +866,68 @@ class RedisPipelineLock(PipelineLockPort):
         self._r = _make_async_redis(redis_url)  # async — no bloquea el event loop
         L.ok("RedisPipelineLock listo (async) — lock global de pipeline")
 
-    async def acquire(self, owner: str, ttl: int = 5400) -> bool:
+    async def acquire(self, owner: str, ttl: int = 5400, reap_orphans: bool = True) -> bool:
+        # Antes de rendirse, comprobar si el lock actual es de un worker muerto.
+        if reap_orphans and await self._r.exists(self._KEY):
+            try:
+                await self.reap_if_orphan()
+            except Exception:
+                pass
         ok = bool(await self._r.set(self._KEY, owner, nx=True, ex=ttl))
         if ok:
+            # Registrar el PID dueño para poder distinguir "job en curso" de
+            # "lock huérfano de un worker que ya no existe". Los workers de
+            # uvicorn comparten el namespace del container, así que /proc/<pid>
+            # es verificable desde cualquiera de los dos.
+            try:
+                await self._r.set(self._KEY_PID, str(os.getpid()), ex=ttl)
+            except Exception:
+                pass
             _get_logger().ok(f"Pipeline lock ADQUIRIDO por job={owner} (ttl={ttl}s)")
         else:
             _get_logger().warn(
                 f"Pipeline lock OCUPADO — actual={await self.owner()} — job {owner} rechazado"
             )
         return ok
+
+    async def owner_pid(self) -> Optional[str]:
+        return await self._r.get(self._KEY_PID)
+
+    async def reap_if_orphan(self) -> Optional[str]:
+        """Libera el lock si su dueño es un worker que ya no existe.
+
+        Un SIGKILL (OOM) salta el try/finally, así que el lock queda tomado con
+        el PID de un proceso inexistente. Esperar al TTL convertía un crash de
+        segundos en minutos de "ya hay un análisis en curso". Sólo reapea si el
+        PID no existe en /proc; si existe, el job está vivo y no se toca.
+
+        Devuelve el owner reapeado, o None si no había nada que limpiar.
+        """
+        pid = await self.owner_pid()
+        if not pid:
+            return None
+        try:
+            os.kill(int(pid), 0)
+            return None  # el dueño vive: no tocar
+        except (ValueError, TypeError):
+            pass  # PID no parseable: no se puede afirmar que esté muerto
+        except ProcessLookupError:
+            pass  # el proceso no existe
+        except PermissionError:
+            return None  # existe pero no es nuestro: asumir vivo
+        except OSError:
+            return None
+        actual = await self.owner()
+        if not actual:
+            return None
+        reaped = await self.release(actual)
+        if reaped:
+            _get_logger().warn(
+                f"Pipeline lock HUÉRFANO reapeado (job={actual}, pid={pid} no existe) — "
+                "el worker murió sin ejecutar el release"
+            )
+            return actual
+        return None
 
     async def is_busy(self) -> bool:
         return bool(await self._r.exists(self._KEY))
@@ -884,6 +938,13 @@ class RedisPipelineLock(PipelineLockPort):
     async def release(self, owner: str) -> bool:
         released = bool(await self._r.eval(self._RELEASE_LUA, 1, self._KEY, owner))
         if released:
+            # El PID va con el lock: dejarlo puesto haría que el próximo acquire
+            # se adjudique un owner viejo, y reap_if_orphan() podría leer un
+            # PID desactualizado.
+            try:
+                await self._r.delete(self._KEY_PID)
+            except Exception:
+                pass
             _get_logger().ok(f"Pipeline lock LIBERADO (job={owner})")
         return released
 

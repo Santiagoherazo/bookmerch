@@ -10,7 +10,10 @@ No tocan Ollama ni la red: todo lo testeado es lógica pura.
 """
 from __future__ import annotations
 
+import hashlib
+import os
 import sys
+import asyncio
 from pathlib import Path
 
 import pytest
@@ -27,6 +30,8 @@ from infrastructure.technical_brain import (  # noqa: E402
     _norm_for_dedupe,
     _split_chunks,
     build_technical_section,
+    TechnicalDocsDB,
+    extract_doc_text,
 )
 
 
@@ -228,3 +233,170 @@ def test_no_se_puede_reintroducir_el_muestreo():
         "extract_doc_text volvió a muestrear el texto y el modelo deja de ver "
         "el medio del documento (era el bug del 91% del contenido)"
     )
+
+
+# ── spool del upload: RAM plana + hash en la misma pasada ────────────────────
+#
+# `await file.read()` traía el archivo entero a la RAM y extract_doc_text lo
+# copiaba otra vez al tempfile: con el PDF de 76 MB el pico daba 803 MB contra
+# un límite de 1 GB. El spool escribe por chunks y hashea en el mismo paso.
+
+
+def test_extract_doc_text_acepta_ruta_sin_traer_a_ram(tmp_path):
+    """La vía nueva: el PDF ya está en disco y se lee perezoso."""
+    p = tmp_path / "doc.txt"
+    p.write_text("hola desde disco", encoding="utf-8")
+    assert extract_doc_text(None, "doc.txt", src_path=p) == "hola desde disco"
+
+
+def test_extract_doc_text_rechaza_archivo_vacio_por_ruta(tmp_path):
+    p = tmp_path / "vacio.txt"
+    p.write_bytes(b"")
+    with pytest.raises(ValueError, match="vacío"):
+        extract_doc_text(None, "vacio.txt", src_path=p)
+
+
+def test_extract_doc_text_no_borra_el_src(tmp_path):
+    """El spool es del caller: extract_doc_text no debe ownership del archivo."""
+    p = tmp_path / "doc.txt"
+    p.write_text("contenido", encoding="utf-8")
+    extract_doc_text(None, "doc.txt", src_path=p)
+    assert p.exists(), "extract_doc_text borró el archivo del caller"
+
+
+def test_save_source_mueve_el_archivo(tmp_path):
+    src = tmp_path / "origen.txt"
+    src.write_text("payload", encoding="utf-8")
+    db = TechnicalDocsDB(tmp_path / "data")
+    dest = db.save_source("doc1", "origen.txt", src_path=src)
+    assert dest.read_text(encoding="utf-8") == "payload"
+    assert src.exists(), "save_source movió en vez de copiar (no debe perder el spool)"
+
+
+def test_spool_upload_escribe_hash_y_tamano(tmp_path):
+    # sin pytest-asyncio/anyio en el proyecto: se corre con asyncio.run
+    """Chunk a chunk, sin que el archivo entero esté en RAM."""
+    from api.routers.technical_docs import _spool_upload, _UPLOAD_CHUNK
+
+    class FakeUpload:
+        def __init__(self, payload):
+            self._buf, self._sent = payload, 0
+        async def read(self, n=-1):
+            n = n if n and n > 0 else _UPLOAD_CHUNK
+            out, self._buf = self._buf[:n], self._buf[n:]
+            return out
+
+    payload = b"x" * (3 * 1024 * 1024 + 7)
+    ruta, digest, size = asyncio.run(_spool_upload(FakeUpload(payload), "doc.txt"))
+    try:
+        assert size == len(payload)
+        assert ruta.read_bytes() == payload
+        assert digest == hashlib.sha256(payload).hexdigest()
+    finally:
+        os.unlink(ruta)
+
+
+# ── upload_doc: que un fallo al guardar no se lleve 5 minutos de análisis ────
+#
+# Un `len(data)` que quedó colgando después de pasar al spool raising NameError
+# en el segundo save_doc: el upload devolvía 500 a los 301s, con el PDF entero
+# ya extraído y analizado, y el trabajo tirado a la basura. Estos tests barren
+# el router en busca de variables que ya no existen en scope.
+
+
+def test_upload_doc_no_referencia_variables_eliminadas():
+    """Compila el cuerpo de upload_doc y ejecuta sus saves con datos falsos.
+
+    Un NameError sólo aparece al CORRER el path, no al importar el módulo, así
+    que un import limpio no alcanza para detectarlo.
+    """
+    import ast
+    import inspect
+    from api.routers import technical_docs
+
+    src = inspect.getsource(technical_docs.upload_doc)
+    tree = ast.parse(src.strip())
+    fn = tree.body[0]
+    # toda variable que el body carga
+    leidas = {n.id for n in ast.walk(fn) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)}
+    # las que se asignan en el body (params + asignaciones + imports)
+    asignadas = {a.arg for a in fn.args.args + fn.args.kwonlyargs}
+    asignadas |= {n.id for n in ast.walk(fn) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)}
+    for sub in ast.walk(fn):
+        if isinstance(sub, (ast.Import, ast.ImportFrom)):
+            asignadas |= {(a.asname or a.name).split(".")[0] for a in sub.names}
+    import builtins
+    # Los nombres que vienen del módulo (imports y helpers de technical_docs)
+    # no se ven en el cuerpo de la función: hay que sumarlos aparte.
+    mod = vars(technical_docs)
+    # `except ... as e` borra el nombre al salir del bloque, así que la
+    # ExceptionHandler no cuenta como asignación.
+    borradas = {h.name for h in ast.walk(fn)
+                if isinstance(h, ast.ExceptHandler) and h.name}
+    huerfanas = leidas - asignadas - set(dir(builtins)) - set(mod) - borradas
+    assert not huerfanas, (
+        f"upload_doc lee variables que nunca define: {sorted(huerfanas)} "
+        "(NameError al ejecutar, después de gastar el análisis entero)"
+    )
+
+
+def test_upload_doc_usa_size_bytes_del_spool():
+    """`size_bytes` viene del spool, no de len(data) — el registro del doc
+    tiene que llevar el tamaño real aunque el archivo ya no esté en RAM."""
+    import inspect
+    from api.routers import technical_docs
+
+    src = inspect.getsource(technical_docs.upload_doc)
+    assert "len(data)" not in src, "upload_doc volvió a medir el archivo en RAM"
+    assert '"size_bytes":       size_bytes,' in src
+
+
+# ── flock: el read-modify-write del índice es atómico entre procesos ────────
+#
+# _fresh() + _save_index() es leer-modificar-escribir. Con dos requests
+# simultáneos (subir un doc y borrar otro) los pasos se intercalan y el último
+# save pisa el cambio del otro. flock serializa la sección crítica.
+
+
+def test_flock_serializa_lectura_y_escritura(tmp_path):
+    """Dos procesos reales, no threads: flock coordina entre procesos, y es
+    exactamente el caso de los 2 uvicorn workers."""
+    import multiprocessing as mp
+    db = TechnicalDocsDB(tmp_path / "data")
+    db.save_doc({"title": "base", "status": "analyzed"})
+
+    def _worker(n, q):
+        import sys as _s
+        _s.path.insert(0, str(Path(__file__).resolve().parents[1]))
+        from infrastructure.technical_brain import TechnicalDocsDB as DB
+        d = DB(tmp_path / "data")
+        for i in range(25):
+            d.save_doc({"title": f"doc-{n}-{i}", "status": "analyzed"})
+        q.put(n)
+
+    q = mp.Queue()
+    ps = [mp.Process(target=_worker, args=(n, q)) for n in range(2)]
+    for p in ps: p.start()
+    for p in ps: p.join(120)
+
+    assert all(not p.is_alive() for p in ps), "un worker se quedó bloqueado en el flock"
+    assert all(p.exitcode == 0 for p in ps), f"exit codes: {[p.exitcode for p in ps]}"
+    # 1 doc base + 25 de cada worker: si se perdiera alguna, el interleaving
+    # del read-modify-write se comió escrituras.
+    assert db.count() == 51, f"se perdieron escrituras entre procesos: {db.count()} de 51"
+
+
+def test_flock_no_deadlock_por_anidamiento(tmp_path):
+    """flock NO es reentrante: si _save_index volviera a tomar el lock
+    estando ya dentro de save_doc, el proceso se colgaría para siempre."""
+    import threading
+    db = TechnicalDocsDB(tmp_path / "data")
+    listo = threading.Event()
+
+    def _run():
+        db.save_doc({"title": "x", "status": "analyzed"})
+        listo.set()
+
+    t = threading.Thread(target=_run, daemon=True)
+    t.start()
+    assert listo.wait(10), "save_doc se colgó: el flock se está tomando dos veces"

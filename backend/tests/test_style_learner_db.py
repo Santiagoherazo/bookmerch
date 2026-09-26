@@ -144,3 +144,40 @@ def test_learn_style_no_usa_el_ttl_default_de_90_min():
     assert "pipeline_lock.refresh" in codigo, (
         "falta el heartbeat: sin refresh, un job lento pierde el lock a mitad de camino"
     )
+
+
+# ── TrendsDB: mismo bug de 2 workers que tenía StyleLearnerDB ───────────────
+
+def _mk_trends(tmp_path):
+    from infrastructure.skills import TrendsDB
+    return TrendsDB(tmp_path)
+
+
+def test_trends_add_es_visible_para_otra_instancia(tmp_path):
+    """Replica el patrón real: skills.py construye UN TrendsDB por worker, y
+    el backend corre con --workers 2. UnTrendsDB distinto en el mismo disco
+    tiene que ver lo que el primero escribió."""
+    a, b = _mk_trends(tmp_path), _mk_trends(tmp_path)
+    a.add("Serigrafía", "serigraphy")
+    assert any(t["label"] == "Serigrafía" for t in b.list()), \
+        "una tendencia creada en el worker A es invisible en el worker B"
+
+
+def test_trends_update_y_delete_ven_lo_del_otro_worker(tmp_path):
+    a, b = _mk_trends(tmp_path), _mk_trends(tmp_path)
+    tid = a.add("Holográfico", "holographic", commercial_score=5)["id"]
+    assert b.update(tid, label="Holográfico corregido") is not None, \
+        "b.update() dio None por un id que existe en disco (copia cacheada)"
+    assert b.delete(tid) is True, \
+        "b.delete() dio False por un id que existe en disco (copia cacheada)"
+    assert a.get(tid) is None, "el borrado del worker B no llegó al worker A"
+
+
+def test_trends_no_pisa_concurrencia_entre_workers(tmp_path):
+    """El peor caso: b arranca antes de que a escriba y guarda después.
+    Sin _fresh() el save de b pisa el de a y la tendencia se pierde."""
+    a, b = _mk_trends(tmp_path), _mk_trends(tmp_path)
+    a.add("A", "a")
+    b.add("B", "b")
+    labels = {t["label"] for t in a.list()}
+    assert {"A", "B"} <= labels, f"se perdió una escritura entre workers: {labels}"

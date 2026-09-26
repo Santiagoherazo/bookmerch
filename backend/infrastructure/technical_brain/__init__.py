@@ -25,9 +25,12 @@ from __future__ import annotations
 
 import datetime
 import difflib
+import contextlib
+import fcntl
 import json
 import logging
 import os
+import shutil
 import re
 import unicodedata
 import uuid
@@ -140,17 +143,22 @@ _MERGE_MAX_RULES = 25
 # exacto normalizado, que nunca confunde dos frases distintas.
 _RULE_DEDUPE_SIM = 0.85
 
-def extract_doc_text(data: bytes, filename: str) -> str:
-    """Extrae texto plano de un PDF (pypdf) o TXT/MD (utf-8)."""
+def extract_doc_text(data: bytes | None, filename: str, src_path: Path | None = None) -> str:
+    """Extrae texto plano de un PDF (pypdf) o TXT/MD (utf-8).
+
+    `src_path` permite que el PDF ya esté en disco (como lo deja el spool del
+    router) y se lea perezoso, sin que el caller tenga que traerlo a RAM.
+    """
     suffix = (Path(filename or "").suffix or "").lower()
     if suffix not in ALLOWED_DOC_SUFFIXES:
         raise ValueError(
             f"Extensión '{suffix or '(sin extensión)'}' no soportada "
             f"(solo {', '.join(sorted(ALLOWED_DOC_SUFFIXES))})"
         )
-    if not data:
+    size = src_path.stat().st_size if src_path is not None else (len(data) if data else 0)
+    if not size:
         raise ValueError("El archivo está vacío")
-    if MAX_DOC_BYTES > 0 and len(data) > MAX_DOC_BYTES:
+    if MAX_DOC_BYTES > 0 and size > MAX_DOC_BYTES:
         raise ValueError(f"El archivo excede el límite de {MAX_DOC_BYTES // (1024*1024)} MB")
 
     if suffix == ".pdf":
@@ -162,11 +170,18 @@ def extract_doc_text(data: bytes, filename: str) -> str:
         # container (exit=137). Pasándole un archivo, pypdf lo lee perezoso desde
         # disco y el pico de RAM queda en el texto extraído, no en el PDF.
         tmp_path = None
-        try:
+        if src_path is not None:
+            # Ya está en disco: no hay ni que copiar ni que borrar.
+            tmp_path = str(src_path)
+            del data
+            _owns_tmp = False
+        else:
+            _owns_tmp = True
             with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tmp:
                 tmp.write(data)
                 tmp_path = tmp.name
             del data
+        try:
             reader = PdfReader(tmp_path)
             parts: list[str] = []
             for page in reader.pages:
@@ -178,15 +193,22 @@ def extract_doc_text(data: bytes, filename: str) -> str:
                     parts.append(t.strip())
                 del t
                 # pypdf cachea cada objeto indirecto resuelto y la memoria
-                # crece página a página (medido: 174 MB en 50 páginas, mata el
-                # container a las ~90). Vaciar el caché la deja plana (~122 MB).
+                # crece página a página. Medido sobre el PDF de 305 págs con
+                # 7.265 imágenes: sin limpiar, el proceso muere a las ~90.
+                #
+                # OJO con cómo se mide: ru_maxrss/VmHWM es un máximo histórico y
+                # NUNCA baja, así que "751 MiB" NO es una fuga. El RSS real se
+                # lee de VmRSS y queda plano (~139 MiB) de principio a fin; el
+                # pico viene de una sola página (la 80) que pypdf descomprime a
+                # ~600 MiB y suelta enseguida. O sea: sin crecimiento sostenido,
+                # pero contra un límite de 1 GB el margen es de un solo page.
                 reader.resolved_objects.clear()
             text = "\n\n".join(parts)
             del reader
         except Exception as e:
             raise ValueError(f"PDF inválido o corrupto: {e}")
         finally:
-            if tmp_path:
+            if tmp_path and _owns_tmp:
                 try:
                     os.unlink(tmp_path)
                 except OSError:
@@ -195,10 +217,12 @@ def extract_doc_text(data: bytes, filename: str) -> str:
             raise ValueError("El PDF no tiene texto extraíble (¿está escaneado?)")
     else:
         # TXT / MD — probar utf-8 estricto y degradar a latin-1
+        raw = data if data is not None else (src_path.read_bytes() if src_path else b"")
         try:
-            text = data.decode("utf-8")
+            text = raw.decode("utf-8")
         except UnicodeDecodeError:
-            text = data.decode("latin-1", errors="replace")
+            text = raw.decode("latin-1", errors="replace")
+        del raw
 
     # v73.5 — se devuelve el texto COMPLETO. Antes pasaba por _sample_text(),
     # que se quedaba con el 60% inicial + 40% final: en un libro de 305 págs
@@ -249,13 +273,40 @@ class TechnicalDocsDB:
                 log.warning(f"TechnicalDocsDB: index.json corrupto ({e}) — empezando vacío")
         return {}
 
+    @contextlib.contextmanager
+    def _index_lock(self):
+        """flock sobre el índice: serializa el read-modify-write entre workers.
+
+        `_fresh()` + `_save_index()` es un read-modify-write. Con un solo
+        escritor (y por tanto sin solapamiento) no hacía falta, pero dos
+        requests simultáneos —subir un doc y borrar otro, por ejemplo— pueden
+        intercalarse entre la lectura y la escritura, y el último save pisa el
+        cambio del otro. flock hace la sección crítica atómica entre procesos.
+        """
+        self._dir.mkdir(parents=True, exist_ok=True)
+        lock_path = self._index_path.with_suffix(".lock")
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o644)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
+
     def _save_index(self):
         # v73.5 — self._index es la única fuente de verdad. Antes se mergeaba
         # con el disco ({**disk, **self._index}), lo que resucitaba en cada save
         # los docs que delete_doc acababa de borrar: el borrado se desvanecía y
-        # el doc volvía al listado. technical_docs sólo lo escribe el proceso
-        # del backend (un único escritor), así que el merge no protecía nada.
-        self._index_path.write_text(json.dumps(self._index, ensure_ascii=False, indent=2))
+        # el doc volvía al listado.
+        #
+        # El flock va en los callers (save_doc / delete_doc), NO acá: flock no
+        # es reentrante, y tomarlo en los dos niveles dejaría al segundo
+        # esperando un lock que su propio proceso ya tiene.
+        self._index_path.write_text(
+            json.dumps(self._index, ensure_ascii=False, indent=2)
+        )
 
     def _doc_dir(self, doc_id: str) -> Path:
         d = self._dir / doc_id
@@ -286,15 +337,23 @@ class TechnicalDocsDB:
         # v73.5 — read-modify-write contra disco: si no, este worker pisaría
         # en index.json lo que el otro worker haya escrito/subido hace un
         # segundo (subir y borrar en paralelo se losing cada vez).
-        self._index = self._fresh()
-        self._index[doc_id] = record
-        self._save_index()
+        with self._index_lock():
+            self._index = self._fresh()
+            self._index[doc_id] = record
+            self._save_index()
         return doc_id
 
-    def save_source(self, doc_id: str, filename: str, data: bytes) -> Path:
+    def save_source(self, doc_id: str, filename: str, data: bytes | None = None,
+                    src_path: Path | None = None) -> Path:
         safe_name = Path(filename or "doc").name  # eliminar cualquier path
         p = self._doc_dir(doc_id) / safe_name
-        p.write_bytes(data)
+        if src_path is not None:
+            # Mover el archivo del spool: 76 MB por shutil.copyfileobj, con un
+            # buffer chico, en vez de un read() que los mete enteros en RAM.
+            with open(src_path, "rb") as fin, open(p, "wb") as fout:
+                shutil.copyfileobj(fin, fout, 1024 * 1024)
+        else:
+            p.write_bytes(data or b"")
         return p
 
     # ── lectura ───────────────────────────────────────────────────────────
@@ -341,13 +400,13 @@ class TechnicalDocsDB:
     def delete_doc(self, doc_id: str) -> bool:
         # v73.5 — igual que save_doc: relee antes de borrar, o el worker podría
         # responder 404 por un doc que existe en disco pero no en su copia.
-        self._index = self._fresh()
-        if doc_id not in self._index:
-            return False
-        del self._index[doc_id]
-        self._save_index()
+        with self._index_lock():
+            self._index = self._fresh()
+            if doc_id not in self._index:
+                return False
+            del self._index[doc_id]
+            self._save_index()
         try:
-            import shutil
             shutil.rmtree(self._dir / doc_id, ignore_errors=True)
         except Exception:
             pass

@@ -86,6 +86,7 @@ def _make_lock() -> tuple[RedisPipelineLock, StubAsyncRedis]:
     lk = RedisPipelineLock.__new__(RedisPipelineLock)  # sin Redis real
     lk._r = r
     lk._KEY = RedisPipelineLock._KEY
+    lk._KEY_PID = RedisPipelineLock._KEY_PID
     return lk, r
 
 
@@ -193,3 +194,68 @@ class TestWorkerUse:
         # un ANALYZE nuevo en la cola → no puede tomar el lock → rechazado
         assert _run(lk.acquire(J2, ttl=TTL)) is False
         assert _run(lk.owner()) == J1
+
+
+# ── reap de locks huérfanos: un worker muerto no bloquea hasta el TTL ────────
+#
+# Un SIGKILL (OOM) salta el try/finally del router, así que el lock queda
+# tomado a nombre de un proceso que ya no existe. Medido: learn-style usaba
+# el TTL default de 5400s para un job de ~30s, así que un crash de segundos
+# bloqueaba la subida 83 minutos. reap_if_orphan() comprueba /proc/<pid>.
+
+
+def _pid_vivo() -> int:
+    import os
+    return os.getpid()
+
+
+def test_lock_adquirido_registra_el_pid_dueno():
+    lk, r = _make_lock()
+    _run(lk.acquire("job:a", ttl=300))
+    assert r.data[lk._KEY_PID] == str(_pid_vivo())
+
+
+def test_release_borra_el_pid_dueno():
+    lk, r = _make_lock()
+    _run(lk.acquire("job:a", ttl=300))
+    _run(lk.release("job:a"))
+    assert lk._KEY_PID not in r.data, \
+        "el PID quedó puesto: el próximo acquire se adjudicaría un owner viejo"
+
+
+def test_reap_libera_lock_de_proceso_muerto():
+    lk, r = _make_lock()
+    _run(lk.acquire("job:muerta", ttl=5400))
+    r.data[lk._KEY_PID] = "999999"        # un PID que no existe
+    reaped = _run(lk.reap_if_orphan())
+    assert reaped == "job:muerta", "no reapeó un lock de un worker inexistente"
+    assert lk._KEY not in r.data
+
+
+def test_reap_respeta_un_job_que_sigue_vivo():
+    lk, r = _make_lock()
+    _run(lk.acquire("job:viva", ttl=300))
+    assert _run(lk.reap_if_orphan()) is None, \
+        "reapeó el lock de un worker que SIGUE vivo"
+    assert lk._KEY in r.data, "el lock de un job sano se liberó"
+
+
+def test_acquire_reapea_y_toma_el_lock_de_un_muerto():
+    """El caso que se reportó: el lock de 83 minutos se iba solo al pulsar
+    la acción, sin esperar a que expirara el TTL."""
+    lk, r = _make_lock()
+    _run(lk.acquire("job:muerta", ttl=5400))
+    r.data[lk._KEY_PID] = "999999"
+    ok = _run(lk.acquire("job:nueva", ttl=300))
+    assert ok, "acquire no pudo tomar el lock porque el dueño muerto no fue reapeado"
+    assert r.data[lk._KEY] == "job:nueva"
+
+
+def test_reap_no_rompe_sin_pid_registrado():
+    """Lock viejo (puesto antes de existir _KEY_PID): no hay PID con el cual
+    afirmar que el dueño está muerto, así que no se toca."""
+    lk, r = _make_lock()
+    _run(lk.acquire("job:sin-pid", ttl=300))
+    r.data.pop(lk._KEY_PID, None)
+    assert _run(lk.reap_if_orphan()) is None
+    assert lk._KEY in r.data

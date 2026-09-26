@@ -11,12 +11,14 @@ from __future__ import annotations
 
 import hashlib
 import os
+import tempfile
 from pathlib import Path
 
 from fastapi import APIRouter, HTTPException, UploadFile, File, Form, Response
 from pydantic import BaseModel
 
 from infrastructure.technical_brain import (
+    MAX_DOC_BYTES,
     TechnicalDocsDB,
     analyze_technical_doc,
     extract_doc_text,
@@ -28,6 +30,46 @@ router = APIRouter(prefix="/api/technical-docs", tags=["technical-docs"])
 
 DATA_DIR = Path(os.getenv("DATA_DIR", "/app/uploads"))
 _db = TechnicalDocsDB(DATA_DIR)
+
+_UPLOAD_CHUNK = 1024 * 1024  # 1 MiB
+
+
+async def _spool_upload(file: UploadFile, filename: str) -> tuple[Path, str, int]:
+    """Vuelca el upload a un tempfile por chunks y hashea en el mismo paso.
+
+    `await file.read()` traía el archivo entero a la RAM: con el PDF de 76 MB
+    eso, más la copia que hacía extract_doc_text al tempfile, daba un pico de
+    803 MB contra un límite de 1 GB. Escribiendo por chunks la RAM queda plana
+    y el hash sale sin una segunda pasada. Corta apenas pasa MAX_DOC_BYTES, así
+    que un archivo gigante tampoco se come la memoria antes de rechazarse.
+
+    Devuelve (ruta, sha256, tamaño). El caller es dueño del archivo.
+    """
+    suffix = (Path(filename or "").suffix or "").lower()
+    h = hashlib.sha256()
+    size = 0
+    tmp = tempfile.NamedTemporaryFile(suffix=suffix, delete=False)
+    try:
+        while True:
+            chunk = await file.read(_UPLOAD_CHUNK)
+            if not chunk:
+                break
+            size += len(chunk)
+            if MAX_DOC_BYTES > 0 and size > MAX_DOC_BYTES:
+                raise ValueError(
+                    f"El archivo excede el límite de {MAX_DOC_BYTES // (1024*1024)} MB"
+                )
+            h.update(chunk)
+            tmp.write(chunk)
+    except Exception:
+        tmp.close()
+        try:
+            os.unlink(tmp.name)
+        except OSError:
+            pass
+        raise
+    tmp.close()
+    return Path(tmp.name), h.hexdigest(), size
 
 
 def _strip_doc_for_response(doc) -> dict:
@@ -173,11 +215,11 @@ async def upload_doc(
     - El análisis con Ollama puede tardar hasta ~180s.
     """
     filename = file.filename or "doc"
-    data = await file.read()
-    content_hash = hashlib.sha256(data).hexdigest()
+    spool_path, content_hash, size_bytes = await _spool_upload(file, filename)
 
     existing = _db.get_doc_by_hash(content_hash)
     if existing and existing.get("status") == "analyzed":
+        os.unlink(spool_path)
         return {
             "doc_id": existing["id"],
             "doc":    _strip_doc_for_response(existing),
@@ -187,37 +229,64 @@ async def upload_doc(
     title = title.strip() or Path(filename).stem or "Documento técnico"
 
     try:
-        text = extract_doc_text(data, filename)
+        text = extract_doc_text(None, filename, src_path=spool_path)
     except ValueError as e:
         # Guardar registro con el error para visibilidad en la UI.
         doc_id = _db.save_doc({
             "title":            title,
             "source_filename":  filename,
             "category":         "general",
-            "size_bytes":       len(data),
+            "size_bytes":       size_bytes,
             "status":           "extraction_error",
             "extraction_error": str(e),
             "summary":          "",
             "knowledge":        {},
             "content_hash":     content_hash,
         })
-        _db.save_source(doc_id, filename, data)
+        _db.save_source(doc_id, filename, src_path=spool_path)
+        os.unlink(spool_path)
         raise HTTPException(status_code=400, detail=f"{e} (registrado con id {doc_id})")
 
     doc_id = _db.save_doc({
         "title":            title,
         "source_filename":  filename,
         "category":         "general",
-        "size_bytes":       len(data),
+        "size_bytes":       size_bytes,
         "status":           "extracting",
         "extraction_error": "",
         "summary":          "",
         "knowledge":        {},
         "content_hash":     content_hash,
     })
-    _db.save_source(doc_id, filename, data)
+    # save_source copia el archivo; el spool es del caller y se va después.
+    _db.save_source(doc_id, filename, src_path=spool_path)
+    os.unlink(spool_path)
 
-    knowledge = await analyze_technical_doc(text, title=title)
+    try:
+        knowledge = await analyze_technical_doc(text, title=title)
+    except Exception as e:
+        # Sin esto, una excepción del LLM dejaba el doc clavado en
+        # status='extracting' para siempre: la UI lo muestra como procesando
+        # y no hay forma de reintentarlo desde la lista.
+        text_preview = _build_text_preview(text)
+        _db.save_doc({
+            "id":               doc_id,
+            "title":            title,
+            "source_filename":  filename,
+            "category":         "general",
+            "size_bytes":       size_bytes,
+            "status":           "failed",
+            "extraction_error": f"El análisis falló: {e}"[:500],
+            "summary":          "",
+            "knowledge":        {},
+            "content_hash":     content_hash,
+            "text_preview":     text_preview,
+            "text_chars":       len(text),
+        })
+        raise HTTPException(
+            status_code=502,
+            detail=f"El análisis con el modelo falló: {e}",
+        )
 
     # v73.6 — "ver fuente" no puede servir el PDF crudo: son 76 MB de binario
     # que el browser baja entero y el frontend convierte con res.text(), que
@@ -231,7 +300,7 @@ async def upload_doc(
             "title":            title,
             "source_filename":  filename,
             "category":         knowledge.get("categoria", "general"),
-            "size_bytes":       len(data),
+            "size_bytes":       size_bytes,
             "status":           "analyzed",
             "extraction_error": "",
             "summary":          knowledge.get("summary", ""),
@@ -246,7 +315,7 @@ async def upload_doc(
             "title":            title,
             "source_filename":  filename,
             "category":         "general",
-            "size_bytes":       len(data),
+            "size_bytes":       size_bytes,
             "status":           "failed",
             "extraction_error": "El análisis LLM no devolvió JSON válido",
             "summary":          "",
