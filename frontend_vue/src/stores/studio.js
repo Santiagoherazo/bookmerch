@@ -1,9 +1,21 @@
 import { defineStore } from 'pinia'
-import { api } from '../services/api'
+import { api, humanError } from '../services/api'
 
 const IDEA_KEY = 'bookmerch:idea'
-const DESIGN_ACTIVE = ['queued', 'refining_prompt', 'generating', 'processing', 'awaiting_approval']
-const DESIGN_DONE = ['done', 'awaiting_approval', 'error']
+
+// Las dos listas responden preguntas DISTINTAS, y por eso un estado puede —y a
+// veces debe— estar en una y no en la otra. Tenerlas separadas y nombradas
+// evita el error de meter 'awaiting_approval' en las dos (pasaba: el diseño
+// aparece simultáneamente "en curso" y "terminado", y el panel de sistema
+// reportaba el pipeline ocupado sin que lo estuviera).
+//
+//   DESIGN_TERMINAL → el render terminó de produceirse: pollDesign deja de
+//                     consultar. 'awaiting_approval' SÍ va acá: la imagen ya
+//                     existe, lo único que falta es que un humano la apruebe.
+//   DESIGN_INFLIGHT → hay trabajo real corriendo en la máquina (spinner, pipeline
+//                     ocupado). 'awaiting_approval' NO va acá: no ocupa nada.
+export const DESIGN_INFLIGHT = ['queued', 'refining_prompt', 'generating', 'processing']
+export const DESIGN_TERMINAL = ['done', 'awaiting_approval', 'error']
 
 export function designPhaseLabel(status) {
   const map = {
@@ -199,7 +211,7 @@ export const useStudioStore = defineStore('studio', {
         this.ideas = final.ideas || []
         this.seedingMessage = `Sigue trabajando (${elapsed()}). Podés seguir con la biblioteca.`
         return r
-      } catch (e) { this.error = e.message }
+      } catch (e) { this.error = humanError(e) }
       finally { this.seeding = false }
     },
 
@@ -370,7 +382,7 @@ export const useStudioStore = defineStore('studio', {
           garment_color: opts.garment_color || '1A1A1A',
           trend_key: opts.trend_key || '',
         })
-      } catch (e) { this.error = e.message; throw e }
+      } catch (e) { this.error = humanError(e); throw e }
       finally { this.loading = false }
     },
 
@@ -391,7 +403,7 @@ export const useStudioStore = defineStore('studio', {
           const d = await api.getDesignDetail(designId)
           this.design = d
           const st = d?.status
-          if (DESIGN_DONE.includes(st)) {
+          if (DESIGN_TERMINAL.includes(st)) {
             if (st === 'error') {
               this.designError = d.error || 'El diseño falló en Flux. Revisá el historial.'
             }
@@ -469,7 +481,7 @@ export const useStudioStore = defineStore('studio', {
         }
         this.error = 'Las ideas extra tardan demasiado. Revisá la biblioteca.'
         return r
-      } catch (e) { this.error = e.message }
+      } catch (e) { this.error = humanError(e) }
       finally { this.seeding = false }
     },
 
@@ -502,7 +514,7 @@ export const useStudioStore = defineStore('studio', {
         }
         this.error = 'Las variaciones tardan demasiado. Revisá la biblioteca.'
         return r
-      } catch (e) { this.error = e.message }
+      } catch (e) { this.error = humanError(e) }
       finally { this.seeding = false }
     },
 
@@ -633,11 +645,18 @@ export const useStudioStore = defineStore('studio', {
         await this.loadBackups()
       } catch (e) { this.error = e.message }
     },
+  },
 
-    get hasActiveDesigns() {
-      const jobs = this.jobs
-      if (!jobs || !Array.isArray(jobs) || !jobs.length) return false
-      return jobs.some((j) => DESIGN_ACTIVE.includes(j.status))
-    },
+  // getters va en su PROPIO bloque. Antes `hasActiveDesigns` estaba escrito como
+  // el último método de `actions`, y el store no tenía bloque `getters` en
+  // absoluto: no se instalaba como getterComputed sino como un booleano fijo,
+  // evaluado una vez cuando `jobs` todavía estaba vacío. En pantalla quedaba
+  // congelado en `false` para siempre — el banner "Jobs activos" del Historial
+  // no aparecía nunca y su polling (HistoryView: refresh()) jamás llegó a
+  // disparar. Dos síntomas, una sola causa: no había getters.
+  getters: {
+    hasActiveDesigns: (state) =>
+      Array.isArray(state.jobs) &&
+      state.jobs.some((j) => DESIGN_INFLIGHT.includes(j.status)),
   },
 })

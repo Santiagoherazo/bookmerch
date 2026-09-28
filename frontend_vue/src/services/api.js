@@ -69,6 +69,62 @@ export const API = {
   ideaCounts:   (id) => `${BASE}/v2/ideas/counts?book_id=${encodeURIComponent(id)}`,
 }
 
+// El backend responde con detail de tres formas distintas: string pelado,
+// {message}, o {code, active_id, message} (PIPELINE_BUSY). Antes concatenábamos
+// todo a un string, así que el 409 llegaba a la vista como "HTTP 409: [object
+// Object]" y el frontend no tenía NINGUNA forma de distinguir "el pipeline está
+// ocupado, esperá" de "se rompió algo". Esto tipa el error.
+export class ApiError extends Error {
+  constructor(status, message, code = null, payload = null) {
+    super(message)
+    this.name = 'ApiError'
+    this.status = status
+    this.code = code
+    this.payload = payload
+  }
+  // Hay un análisis/generación en curso. No es un fallo: es una espera.
+  get isPipelineBusy() {
+    return this.status === 409 && this.code === 'PIPELINE_BUSY'
+  }
+}
+
+// Texto para mostrarle a la persona. Para 409 preferimos un mensaje propio:
+// el del backend menciona el id del job y suena a error de sistema.
+export function humanError(e, fallback = 'Algo salió mal. Probá de nuevo.') {
+  if (!e) return fallback
+  if (e instanceof ApiError && e.isPipelineBusy) {
+    return 'Ya hay un análisis o una generación en curso. Esperá a que termine y volvé a intentar.'
+  }
+  const raw = e.message || ''
+  if (raw.startsWith('HTTP ')) {
+    // req() ya extrajo el texto legible; si llegó acá es que no había cuerpo.
+    const detail = raw.replace(/^HTTP \d+:\s*/, '').trim()
+    return detail || fallback
+  }
+  return raw || fallback
+}
+
+function parseErrorBody(status, text) {
+  let msg = (text || '').slice(0, 200)
+  let code = null
+  let payload = null
+  try {
+    const body = JSON.parse(text)
+    const detail = body?.detail
+    if (typeof detail === 'string') {
+      msg = detail
+    } else if (detail && typeof detail === 'object') {
+      payload = detail
+      code = detail.code || null
+      msg = detail.message || detail.detail || detail.msg || msg
+    } else if (body?.message) {
+      msg = body.message
+    }
+  } catch { /* cuerpo no-JSON: nos quedamos con el texto plano recortado */ }
+  if (!msg) msg = `HTTP ${status}`
+  return { msg, code, payload }
+}
+
 async function req(url, opts = {}) {
   const res = await apiFetch(url, {
     headers: { 'Content-Type': 'application/json' },
@@ -77,15 +133,8 @@ async function req(url, opts = {}) {
   if (!res.ok) {
     let text = ''
     try { text = await res.text() } catch { /* noop */ }
-    let msg = text.slice(0, 200)
-    try {
-      const body = JSON.parse(text)
-      const detail = body?.detail
-      if (typeof detail === 'string') msg = detail
-      else if (detail?.message) msg = detail.message
-      else if (detail?.msg) msg = detail.msg
-    } catch { /* noop */ }
-    throw new Error(`HTTP ${res.status}: ${msg}`)
+    const { msg, code, payload } = parseErrorBody(res.status, text)
+    throw new ApiError(res.status, msg, code, payload)
   }
   if (res.status === 204) return null
   return res.json()
@@ -108,13 +157,13 @@ function uploadWithProgress(url, formData, { onProgress, timeoutMs = 0 } = {}) {
       if (e.lengthComputable && onProgress) onProgress(e.loaded, e.total)
     }
     xhr.onload = () => {
-      let body = null
-      try { body = JSON.parse(xhr.responseText) } catch { /* noop */ }
-      if (xhr.status >= 200 && xhr.status < 300) return resolve(body)
-      const detail = body?.detail
-      const msg = typeof detail === 'string' ? detail
-                : detail?.message || xhr.responseText.slice(0, 200)
-      reject(new Error(`HTTP ${xhr.status}: ${msg}`))
+      if (xhr.status >= 200 && xhr.status < 300) {
+        let body = null
+        try { body = JSON.parse(xhr.responseText) } catch { /* noop */ }
+        return resolve(body)
+      }
+      const { msg, code, payload } = parseErrorBody(xhr.status, xhr.responseText)
+      reject(new ApiError(xhr.status, msg, code, payload))
     }
     xhr.onerror   = () => reject(new Error('Error de red al subir el archivo'))
     xhr.ontimeout = () => reject(new Error('La subida excedió el tiempo de espera'))
@@ -145,19 +194,10 @@ export const api = {
     return apiFetch(API.learnStyle(), { method: 'POST', body: formData }).then(async (r) => {
       if (!r.ok) {
         const text = await r.text().catch(() => '')
-        let msg = text.slice(0, 200)
-        try {
-          const parsed = JSON.parse(text)
-          const detail = parsed?.detail ?? parsed?.message ?? parsed
-          if (typeof detail === 'object' && detail !== null) {
-            // v73.5 — FastAPI manda detail como OBJETO {code, active_id, detail}:
-            // extraemos el texto legible en vez de dejar caer "[object Object]".
-            msg = detail.detail || detail.message || detail.code || JSON.stringify(detail)
-          } else if (detail) {
-            msg = String(detail)
-          }
-        } catch { /* noop */ }
-        throw new Error(`HTTP ${r.status}: ${msg}`)
+        // v73.5 — FastAPI manda detail como OBJETO {code, active_id, message}:
+        // el parser común lo desenvuelve y además deja el code disponible.
+        const { msg, code, payload } = parseErrorBody(r.status, text)
+        throw new ApiError(r.status, msg, code, payload)
       }
       return r.json()
     })
