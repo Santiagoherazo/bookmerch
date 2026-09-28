@@ -2,11 +2,11 @@
   <div>
     <header class="mb-2 flex items-baseline justify-between">
       <div>
-        <p class="text-[11px] uppercase tracking-widest text-zinc-500">Ideas para</p>
+        <p class="text-xs uppercase tracking-widest text-zinc-400">Ideas para</p>
         <h1 class="mt-1 text-2xl font-black">{{ store.selectedBook?.titulo }}</h1>
       </div>
       <div class="flex items-center gap-3">
-        <span v-if="headerCounts.total" class="rounded bg-zinc-800/80 px-2 py-1 text-[10px] text-zinc-400" :aria-label="`Feedback del libro: ${headerCounts.like} buenas, ${headerCounts.dislike} malas`">
+        <span v-if="headerCounts.total" class="rounded bg-zinc-800/80 px-2 py-1 text-xs text-zinc-400" :aria-label="`Feedback del libro: ${headerCounts.like} buenas, ${headerCounts.dislike} malas`">
           👍 {{ headerCounts.like }} · 👎 {{ headerCounts.dislike }}
         </span>
         <button class="btn btn-ghost btn-sm" :disabled="store.seeding || store.loading" @click="moreIdeas()">
@@ -15,29 +15,29 @@
         </button>
       </div>
     </header>
-    <p class="mb-6 text-xs text-zinc-500">{{ store.selectedBook?.autor }} · {{ store.selectedBook?.genero }}</p>
+    <p class="mb-6 text-xs text-zinc-400">{{ store.selectedBook?.autor }} · {{ store.selectedBook?.genero }}</p>
     <p v-if="store.error" class="mb-5 rounded-lg bg-red-950/60 px-4 py-3 text-sm text-red-300">{{ store.error }}</p>
 
     <div v-if="store.seeding" class="card mb-5 flex items-center gap-3 px-5 py-3">
       <span class="size-2 animate-pulse rounded-full bg-amber-400"></span>
       <div class="min-w-0 flex-1">
         <p class="text-sm font-semibold text-amber-300">{{ store.seedingMessage }}</p>
-        <p v-if="store.seedingProgress" class="text-[11px] text-zinc-500">{{ store.seedingStatus }} — {{ store.seedingProgress }}%</p>
+        <p v-if="store.seedingProgress" class="text-xs text-zinc-400">{{ store.seedingStatus }} — {{ store.seedingProgress }}%</p>
       </div>
     </div>
 
-    <div v-if="store.loading" class="py-16 text-center text-sm text-zinc-500">Abriendo el estudio…</div>
+    <div v-if="store.loading" class="py-16 text-center text-sm text-zinc-400">Abriendo el estudio…</div>
     <div v-else class="grid grid-cols-1 gap-5 sm:grid-cols-2 lg:grid-cols-3">
       <article v-for="(idea, i) in store.ideas" :key="`${i}-${idea.nombre}`" class="design-tile group cursor-pointer" @click="open(idea)">
         <div class="relative flex aspect-square items-center justify-center overflow-hidden rounded-lg bg-zinc-900 p-5">
           <div class="absolute inset-0 bg-gradient-to-br from-zinc-800 to-black opacity-50"></div>
           <div class="relative z-10 text-center">
-            <span class="mb-2 inline-block rounded bg-zinc-800/90 px-2 py-0.5 text-[10px] uppercase tracking-widest text-amber-300">{{ idea.tipo }}</span>
+            <span class="mb-2 inline-block rounded bg-zinc-800/90 px-2 py-0.5 text-xs uppercase tracking-widest text-amber-300">{{ idea.tipo }}</span>
             <p class="text-sm leading-snug text-zinc-300">{{ idea.elemento_central }}</p>
           </div>
 
           <div class="absolute left-3 top-3 z-20 flex max-w-[calc(100%-6rem)] flex-col items-start gap-1">
-            <span v-if="criteria[i]?.idea_score != null" class="rounded px-2 py-0.5 text-[11px] font-black tracking-wide shadow"
+            <span v-if="criteria[i]?.idea_score != null" class="rounded px-2 py-0.5 text-xs font-black tracking-wide shadow"
               :class="scoreClass(criteria[i].idea_score)"
               :title="scoreTitle(criteria[i])"
               :aria-label="scoreLabel(criteria[i])">{{ scoreText(criteria[i].idea_score) }}</span>
@@ -46,20 +46,20 @@
               :title="paletaTitle(idea)" :aria-label="paletaTitle(idea)">
               <span v-for="c in (idea.paleta||[]).slice(0, 3)" :key="c"
                 class="size-2.5 rounded-full border border-white/20" :style="{ background: c }"></span>
-              <span v-if="(idea.paleta||[]).length > 3" class="text-[9px] text-zinc-400">+{{ (idea.paleta||[]).length - 3 }}</span>
-              <span class="text-[9px] uppercase tracking-widest text-zinc-400">Pantone</span>
+              <span v-if="(idea.paleta||[]).length > 3" class="text-xs text-zinc-400">+{{ (idea.paleta||[]).length - 3 }}</span>
+              <span class="text-xs uppercase tracking-widest text-zinc-400">Pantone</span>
             </span>
 
-            <span v-if="anguloOf(idea, i)" class="max-w-full truncate rounded bg-violet-500/90 px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wider text-white"
+            <span v-if="anguloOf(idea, i)" class="max-w-full truncate rounded bg-violet-500/90 px-1.5 py-0.5 text-xs font-semibold uppercase tracking-wider text-white"
               :title="anguloOf(idea, i)" :aria-label="`Ángulo de la idea: ${anguloOf(idea, i)}`">{{ anguloOf(idea, i) }}</span>
 
-            <span v-if="criteria[i]?.parroting_bloqueado" class="rounded bg-red-500/90 px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-widest text-white"
+            <span v-if="criteria[i]?.parroting_bloqueado" class="rounded bg-red-500/90 px-1.5 py-0.5 text-xs font-bold uppercase tracking-widest text-white"
               title="Idea descartada por parecerse demasiado a otra ya explorada"
               aria-label="Idea repetida: bloqueada por similitud con otra ya explorada">repetida</span>
           </div>
 
-          <span v-if="idea.variacion" class="absolute right-3 top-3 z-20 rounded bg-violet-500/90 px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-widest text-white">Variación</span>
-          <button v-if="!store.seeding" class="absolute bottom-3 right-3 z-20 rounded bg-zinc-800/90 px-2 py-1 text-[10px] uppercase tracking-widest text-zinc-300 hover:text-amber-300"
+          <span v-if="idea.variacion" class="absolute right-3 top-3 z-20 rounded bg-violet-500/90 px-1.5 py-0.5 text-xs font-bold uppercase tracking-widest text-white">Variación</span>
+          <button v-if="!store.seeding" class="absolute bottom-3 right-3 z-20 rounded bg-zinc-800/90 px-2 py-1 text-xs uppercase tracking-widest text-zinc-300 hover:text-amber-300"
             @click.stop="vary(idea, i)">Variaciones ⇄</button>
 
           <div class="absolute bottom-2 left-2 z-20 flex items-center gap-1" @click.stop>
@@ -80,13 +80,14 @@
         <div class="mt-3">
           <h3 class="text-sm font-bold leading-tight">{{ idea.nombre }}</h3>
           <p class="mt-1 line-clamp-2 text-xs leading-relaxed text-zinc-400">{{ idea.descripcion }}</p>
-          <p class="mt-3 text-[10px] text-zinc-600">Abrir en Studio →</p>
+          <p class="mt-3 text-xs text-zinc-400">Abrir en Studio →</p>
         </div>
       </article>
     </div>
-    <p v-if="!store.loading && !store.ideas.length" class="py-12 text-center text-sm text-zinc-600">
-      Este libro todavía no tiene ideas. Generá la primera tanda.
-    </p>
+    <div v-if="!store.loading && !store.ideas.length" class="empty-state">
+      <strong>Este libro todavía no tiene ideas</strong>
+      Volvé a la sección de generación para encargar la primera tanda.
+    </div>
   </div>
 </template>
 <script setup>
@@ -185,7 +186,11 @@ const moreIdeas = async () => {
 }
 const vary = async (idea, i) => {
   const n = window.prompt(`¿Cuántas variaciones de «${idea.nombre}»? (1-5)`, '3')
-  const count = Math.max(1, Math.min(5, parseInt(n, 10) || 3))
+  // Cancelar el prompt devolvía null → parseInt(null) es NaN → NaN || 3 → 3, así
+  // que "Cancelar" encendía la GPU y generaba 3 variaciones de todos modos.
+  if (n === null) return
+  const parsed = parseInt(n, 10)
+  const count = Math.max(1, Math.min(5, Number.isNaN(parsed) ? 3 : parsed))
   try { await store.generateVariations(store.selectedBookId, i, count) }
   catch { /* error ya en store.error */ }
 }
