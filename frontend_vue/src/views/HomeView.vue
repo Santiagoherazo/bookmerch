@@ -9,24 +9,24 @@
     <div class="mb-8 grid gap-5 lg:grid-cols-2">
       <section class="card overflow-hidden">
         <div class="flex items-center justify-between border-b border-zinc-800 px-5 py-3">
-          <span class="text-[10px] uppercase tracking-widest text-amber-300">Estado del sistema</span>
-          <button class="text-xs text-zinc-500 hover:text-zinc-300" @click="refreshSystem()">Refrescar ⟳</button>
+          <span class="text-xs uppercase tracking-widest text-amber-300">Estado del sistema</span>
+          <button class="text-xs text-zinc-400 hover:text-zinc-300" @click="refreshSystem()">Refrescar ⟳</button>
         </div>
         <div class="space-y-3 px-5 py-4" v-if="store.system">
           <!-- v73.4 — KPI modelo activo (clic → popup de stats GPU) -->
-          <div class="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-full border border-amber-400/20 bg-amber-400/5 px-3 py-1.5 text-[11px]"
+          <div class="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-full border border-amber-400/20 bg-amber-400/5 px-3 py-1.5 text-xs"
             :class="{ 'cursor-pointer hover:bg-amber-400/10': true }" title="Ver stats del pipeline (GPU/VRAM/cola)"
             @click="showStats = true">
             <span class="uppercase tracking-widest text-amber-300">Modelo activo:</span>
             <span class="max-w-[16ch] truncate font-semibold text-zinc-100"
               :title="store.system.loadedModel || '—'">{{ store.system.loadedModel || '—' }}</span>
-            <span class="text-zinc-600">·</span>
+            <span class="text-zinc-400">·</span>
             <span class="inline-flex items-center gap-1">
               <span class="size-1.5 rounded-full"
                 :class="store.system.llm?.active_mode === 'local' ? 'bg-emerald-400' : 'bg-violet-400'"></span>
               {{ store.system.llm?.active_mode || '—' }}
             </span>
-            <span class="text-zinc-600">·</span>
+            <span class="text-zinc-400">·</span>
             <span class="text-zinc-400">
               VRAM {{ gb(store.system.vram?.vram_free_mb) }} / {{ gb(store.system.vram?.vram_total_mb) }} GB
             </span>
@@ -57,15 +57,15 @@
               </span>
               <span class="flex gap-1">
                 <button @click="switchMode('local')" :disabled="switching"
-                  class="rounded px-2 py-0.5 text-[10px] uppercase tracking-widest"
+                  class="rounded px-2 py-0.5 text-xs uppercase tracking-widest"
                   :class="store.system.llm?.active_mode === 'local' ? 'bg-amber-400 text-black' : 'bg-zinc-800 text-zinc-400 hover:text-zinc-200'">Local</button>
                 <button @click="switchMode('remote')" :disabled="switching"
-                  class="rounded px-2 py-0.5 text-[10px] uppercase tracking-widest"
+                  class="rounded px-2 py-0.5 text-xs uppercase tracking-widest"
                   :class="store.system.llm?.active_mode === 'remote' ? 'bg-amber-400 text-black' : 'bg-zinc-800 text-zinc-400 hover:text-zinc-200'">Remoto</button>
               </span>
             </span>
           </div>
-          <p class="text-[11px] text-zinc-600">
+          <p class="text-xs text-zinc-400">
             Local (Ollama: {{ store.system.llm?.local?.models?.length || 0 }} modelos) ·
             Remoto (Gemini: {{ store.system.llm?.remote?.online ? 'sí' : 'no' }})
           </p>
@@ -76,15 +76,15 @@
             </span>
           </div>
         </div>
-        <div v-else class="px-5 py-6 text-center text-xs text-zinc-600">—</div>
+        <div v-else class="px-5 py-6 text-center text-xs text-zinc-400">—</div>
       </section>
 
       <section class="card overflow-hidden">
         <div class="flex items-center justify-between border-b border-zinc-800 px-5 py-3">
-          <span class="text-[10px] uppercase tracking-widest text-amber-300">Cola de generación (GPU)</span>
+          <span class="text-xs uppercase tracking-widest text-amber-300">Cola de generación (GPU)</span>
           <div class="flex items-center gap-2">
-            <button class="text-xs text-zinc-500 hover:text-zinc-300" @click="refreshQueue()">Refrescar ⟳</button>
-            <button class="text-xs text-red-400 hover:text-red-300" @click="clearQueue()">Vaciar cola</button>
+            <button class="rounded px-2 py-1 text-xs text-zinc-400 hover:bg-zinc-900 hover:text-zinc-300" @click="refreshQueue()">Refrescar ⟳</button>
+            <button class="rounded px-2 py-1 text-xs text-red-400 hover:bg-red-950/40 hover:text-red-300" @click="clearQueue()">Vaciar cola</button>
           </div>
         </div>
         <div v-if="store.gpuQueue" class="px-5 py-4">
@@ -107,36 +107,37 @@
             <li v-for="job in store.gpuQueue.pending" :key="job.id"
               class="flex items-center justify-between gap-2 py-2">
               <span class="min-w-0 truncate text-zinc-400">{{ displayJob(job) }}</span>
-              <button class="shrink-0 rounded px-1.5 py-0.5 text-[10px] text-red-400 hover:bg-red-950/40" @click="removeJob(job.id)">quitar</button>
+              <button class="shrink-0 rounded px-1.5 py-0.5 text-xs text-red-400 hover:bg-red-950/40" @click="removeJob(job.id)">quitar</button>
             </li>
           </ul>
-          <p v-else class="text-xs text-zinc-600">Cola vacía.</p>
+          <p v-else class="text-xs text-zinc-400">Cola vacía.</p>
         </div>
-        <div v-else class="px-5 py-6 text-center text-xs text-zinc-600">—</div>
+        <div v-else class="px-5 py-6 text-center text-xs text-zinc-400">—</div>
       </section>
     </div>
 
-    <div v-if="store.loading" class="py-16 text-center text-sm text-zinc-500">Cargando biblioteca…</div>
+    <div v-if="store.loading" class="py-16 text-center text-sm text-zinc-400">Cargando biblioteca…</div>
     <div v-else class="grid grid-cols-1 gap-5 sm:grid-cols-2 lg:grid-cols-3">
       <article v-for="book in store.books" :key="book.id" class="design-tile group cursor-pointer" @click="go(book)">
         <div class="relative flex aspect-[3/4] items-center justify-center overflow-hidden rounded-lg bg-zinc-900 p-6">
           <div class="absolute inset-0 bg-gradient-to-br from-zinc-800 via-zinc-900 to-black opacity-60"></div>
           <div class="relative text-center">
-            <span class="mb-3 inline-block rounded-full border border-amber-400/30 bg-amber-400/10 px-3 py-1 text-[10px] uppercase tracking-widest text-amber-300">{{ book.genero }}</span>
+            <span class="mb-3 inline-block rounded-full border border-amber-400/30 bg-amber-400/10 px-3 py-1 text-xs uppercase tracking-widest text-amber-300">{{ book.genero }}</span>
             <h2 class="text-lg font-bold leading-tight">{{ book.titulo }}</h2>
             <p class="mt-1 text-xs text-zinc-400">{{ book.autor }}</p>
           </div>
-          <span class="absolute bottom-3 right-3 text-[10px] text-zinc-500">{{ book.status }}</span>
+          <span class="absolute bottom-3 right-3 text-xs text-zinc-400">{{ book.status }}</span>
         </div>
-        <div class="mt-2 flex items-center justify-between text-xs text-zinc-500">
+        <div class="mt-2 flex items-center justify-between text-xs text-zinc-400">
           <span class="group-hover:text-amber-300">Ver ideas en estudio →</span>
-          <span class="rounded bg-zinc-800 px-2 py-0.5 text-[10px]">{{ book.ideas_count ?? 0 }} ideas</span>
+          <span class="rounded bg-zinc-800 px-2 py-0.5 text-xs">{{ book.ideas_count ?? 0 }} ideas</span>
         </div>
       </article>
     </div>
-    <p v-if="!store.loading && !store.books.length" class="py-12 text-center text-sm text-zinc-600">
-      Todavía no hay libros analizados. Comenzá subiendo el primer PDF.
-    </p>
+    <div v-if="!store.loading && !store.books.length" class="empty-state">
+      <strong>Todavía no hay libros</strong>
+      Subí el primer PDF y el motor va a extraer las ideas de merch.
+    </div>
   </div>
 
   <!-- v73.5 — popup de ESTADÍSTICAS GPU (modelo activo real + proceso en curso + cola). Abre con @click del KPI de la pastilla. -->
@@ -145,10 +146,10 @@
       <div class="absolute inset-0 bg-black/70 backdrop-blur-sm"></div>
       <div class="card relative w-full max-w-md border-zinc-700/60 shadow-2xl">
         <div class="flex items-center justify-between border-b border-zinc-800 px-5 py-3">
-          <span class="text-[10px] uppercase tracking-widest text-amber-300">Stats GPU — en vivo</span>
+          <span class="text-xs uppercase tracking-widest text-amber-300">Stats GPU — en vivo</span>
           <span class="flex items-center gap-2">
-            <button class="text-xs text-zinc-500 hover:text-zinc-300" @click="refreshSystem()">Refrescar ⟳</button>
-            <button class="text-zinc-500 hover:text-zinc-300" @click="showStats = false">✕</button>
+            <button class="text-xs text-zinc-400 hover:text-zinc-300" @click="refreshSystem()">Refrescar ⟳</button>
+            <button class="text-zinc-400 hover:text-zinc-300" @click="showStats = false">✕</button>
           </span>
         </div>
         <div class="space-y-3 px-5 py-4" v-if="store.system">
@@ -176,19 +177,19 @@
               <span class="inline-flex size-1.5 animate-pulse rounded-full" :class="store.gpuQueue?.active ? 'bg-amber-400' : 'bg-zinc-700'"></span>
             </div>
             <!-- v73.5 — Proceso activo con CRONÓMETRO REAL (elapsed desde el 1er tick del active.id) + barra SOLO si el gateway manda progress — nunca % inventado -->
-            <p class="truncate text-sm" :class="store.gpuQueue?.active ? 'text-amber-300' : 'text-zinc-500'">
+            <p class="truncate text-sm" :class="store.gpuQueue?.active ? 'text-amber-300' : 'text-zinc-400'">
               {{ store.gpuQueue?.active ? displayJob(store.gpuQueue.active) : 'Ninguno — cola GW libre' }}
             </p>
             <div v-if="store.gpuQueue?.active" class="space-y-1.5 pt-1">
-              <div class="flex items-center justify-between text-[11px]">
-                <span class="text-zinc-500">En curso desde hace</span>
+              <div class="flex items-center justify-between text-xs">
+                <span class="text-zinc-400">En curso desde hace</span>
                 <span class="tabular-nums font-semibold text-amber-300">{{ elapsed }}</span>
               </div>
               <div v-if="store.gpuQueue.active.progress != null" class="h-1.5 overflow-hidden rounded-full bg-zinc-800">
                 <div class="h-full rounded-full bg-gradient-to-r from-amber-400 to-orange-400"
                   :style="{ width: (store.gpuQueue.active.progress * 100).toFixed(0) + '%' }"></div>
               </div>
-              <div v-else class="flex items-center gap-1.5 text-[10px] text-zinc-500">
+              <div v-else class="flex items-center gap-1.5 text-xs text-zinc-400">
                 <span class="size-1 animate-pulse rounded-full bg-amber-300"></span>
                 Fase {{ store.gpuQueue.active.phase || store.gpuQueue.active.status || 'en curso' }}
                 <span v-if="store.gpuQueue.active.sequence">· seq #{{ store.gpuQueue.active.sequence }}</span>
@@ -198,10 +199,10 @@
           </div>
           <div class="border-t border-zinc-800 pt-3">
             <p class="mb-2 text-xs text-zinc-400">Cola de generación ({{ store.gpuQueue?.pending?.length ?? 0 }} pendientes)</p>
-            <p v-if="store.gpuQueue?.pending?.length" class="space-y-1 text-xs text-zinc-500">
+            <p v-if="store.gpuQueue?.pending?.length" class="space-y-1 text-xs text-zinc-400">
               <span v-for="job in store.gpuQueue.pending" :key="job.id" class="block truncate">{{ displayJob(job) }}</span>
             </p>
-            <p v-else class="text-xs text-zinc-600">Cola vacía.</p>
+            <p v-else class="text-xs text-zinc-400">Cola vacía.</p>
           </div>
         </div>
       </div>

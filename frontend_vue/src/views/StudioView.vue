@@ -2,11 +2,11 @@
   <div class="mx-auto max-w-5xl">
     <header class="mb-8 flex items-baseline justify-between">
       <div>
-        <p class="text-[10px] uppercase tracking-widest text-zinc-500">Estudio de diseño</p>
+        <p class="text-xs uppercase tracking-widest text-zinc-400">Estudio de diseño</p>
         <h1 class="mt-1 text-2xl font-black">{{ store.design?.idea_nombre || store.currentIdea?.tipo || "Studio" }}</h1>
       </div>
       <div class="flex items-center gap-2">
-        <span v-if="!store.design" class="text-xs text-zinc-500">{{ store.currentIdea?.nombre }}</span>
+        <span v-if="!store.design" class="text-xs text-zinc-400">{{ store.currentIdea?.nombre }}</span>
         <span v-else class="inline-flex items-center gap-1.5 text-xs"
           :class="{ 'text-emerald-400': store.design.status === 'done', 'text-amber-300': store.design.status === 'awaiting_approval', 'text-red-400': store.design.status === 'error' }">
           <span class="size-1.5 rounded-full"
@@ -24,8 +24,8 @@
     <section v-if="recentDesigns.length" class="card mb-5 overflow-hidden">
       <div class="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800 px-5 py-3">
         <div>
-          <span class="text-[10px] uppercase tracking-widest text-amber-300">Diseños recientes</span>
-          <p class="mt-1 text-xs text-zinc-500">Hacé clic en una imagen para usarla en el mockup.</p>
+          <span class="text-xs uppercase tracking-widest text-amber-300">Diseños recientes</span>
+          <p class="mt-1 text-xs text-zinc-400">Hacé clic en una imagen para usarla en el mockup.</p>
         </div>
         <button class="elevated-button px-3 py-1.5 text-xs" @click="store.loadJobs()">Actualizar</button>
       </div>
@@ -42,15 +42,15 @@
           @click="selectRecentDesign(job)">
           <img v-if="hasImage(job)" :src="job.image_url" :alt="job.idea_nombre || 'Diseño reciente'"
             class="size-14 shrink-0 rounded-md border border-zinc-700 object-cover" loading="lazy" />
-          <span v-else class="flex size-14 shrink-0 items-center justify-center rounded-md border border-zinc-800 bg-zinc-900 text-center text-[9px] uppercase tracking-widest text-zinc-600">
+          <span v-else class="flex size-14 shrink-0 items-center justify-center rounded-md border border-zinc-800 bg-zinc-900 text-center text-xs uppercase tracking-widest text-zinc-400">
             {{ job.status === 'error' ? 'Falló' : 'Sin img' }}
           </span>
           <span class="min-w-0 flex-1">
             <span class="block truncate text-xs font-semibold text-zinc-200">{{ job.idea_nombre || job.idea_tipo || 'Diseño' }}</span>
-            <span class="mt-1 block truncate text-[10px] text-zinc-500">{{ phaseLabel(job.status) }}</span>
+            <span class="mt-1 block truncate text-xs text-zinc-400">{{ phaseLabel(job.status) }}</span>
           </span>
-          <span v-if="!hasImage(job)" class="shrink-0 text-[10px] text-zinc-500">Sin imagen</span>
-          <span v-else class="shrink-0 text-[10px] text-amber-300">
+          <span v-if="!hasImage(job)" class="shrink-0 text-xs text-zinc-400">Sin imagen</span>
+          <span v-else class="shrink-0 text-xs text-amber-300">
             {{ store.design?.id === job.id ? 'Activo' : 'Usar →' }}
           </span>
         </button>
@@ -59,15 +59,15 @@
 
     <section class="mb-5 grid gap-3 sm:grid-cols-3" v-if="store.currentIdea">
       <div class="card p-4 text-sm">
-        <span class="text-[10px] uppercase tracking-widest text-zinc-500">Elemento central</span>
+        <span class="text-xs uppercase tracking-widest text-zinc-400">Elemento central</span>
         <p class="mt-1 font-semibold text-amber-200">{{ store.currentIdea.elemento_central }}</p>
       </div>
       <div class="card p-4 text-sm">
-        <span class="text-[10px] uppercase tracking-widest text-zinc-500">Composición</span>
+        <span class="text-xs uppercase tracking-widest text-zinc-400">Composición</span>
         <p class="mt-1 font-semibold">{{ store.currentIdea.fuente_narrativa }}</p>
       </div>
       <div class="card p-4 text-sm">
-        <span class="text-[10px] uppercase tracking-widest text-zinc-500">Técnica</span>
+        <span class="text-xs uppercase tracking-widest text-zinc-400">Técnica</span>
         <p class="mt-1 font-semibold">{{ store.currentIdea.tipo }}</p>
       </div>
     </section>
@@ -85,29 +85,29 @@
             style="background-image: repeating-conic-gradient(#fff2 0% 25%, transparent 0% 50%); background-size: 20px 20px;"></div>
         </div>
         <div class="border-t border-zinc-800 px-5 py-4">
-          <span class="text-[10px] uppercase tracking-widest text-zinc-500">Paleta sugerida</span>
+          <span class="text-xs uppercase tracking-widest text-zinc-400">Paleta sugerida</span>
           <p v-if="store.currentIdea.paleta?.length" class="mt-2 flex items-center gap-1">
             <span v-for="c in store.currentIdea.paleta.slice(0, 6)" :key="c"
               class="inline-block size-4 rounded-full border border-white/20 shadow" :style="{ background: c }"></span>
-            <span class="ml-2 text-xs text-zinc-500">{{ store.currentIdea.paleta.length }} colores</span>
+            <span class="ml-2 text-xs text-zinc-400">{{ store.currentIdea.paleta.length }} colores</span>
           </p>
-          <p v-else class="mt-1 text-sm text-zinc-600">Sin paleta asignada</p>
+          <p v-else class="mt-1 text-sm text-zinc-400">Sin paleta asignada</p>
         </div>
       </section>
 
       <section class="space-y-6">
         <div class="card p-5">
-          <span class="text-[10px] uppercase tracking-widest text-amber-300">Descripción narrativa</span>
+          <span class="text-xs uppercase tracking-widest text-amber-300">Descripción narrativa</span>
           <p class="mt-3 text-sm leading-relaxed text-zinc-300">{{ store.currentIdea.descripcion }}</p>
         </div>
 
         <div class="card p-5">
           <div class="flex items-baseline justify-between gap-3">
-            <span class="text-[10px] uppercase tracking-widest text-amber-300">Prompt para Flux</span>
-            <span v-if="store.design?.prompt_used" class="text-[10px] uppercase tracking-widest text-emerald-400">
+            <span class="text-xs uppercase tracking-widest text-amber-300">Prompt para Flux</span>
+            <span v-if="store.design?.prompt_used" class="text-xs uppercase tracking-widest text-emerald-400">
               Refinado — el que se generó la imagen
             </span>
-            <span v-else class="text-[10px] uppercase tracking-widest text-zinc-600">
+            <span v-else class="text-xs uppercase tracking-widest text-zinc-400">
               Borrador — se refina al generar
             </span>
           </div>
@@ -123,7 +123,7 @@
           <p class="mt-3 whitespace-pre-wrap text-xs leading-relaxed text-zinc-300">
             {{ store.design?.prompt_used || store.currentIdea.prompt_en }}
           </p>
-          <p class="mt-4 border-t border-zinc-800 pt-3 text-[11px] text-zinc-500">
+          <p class="mt-4 border-t border-zinc-800 pt-3 text-xs text-zinc-400">
             {{ store.currentIdea.negative_prompt }}
           </p>
         </div>
@@ -145,7 +145,7 @@
     <section v-if="store.design?.id" class="space-y-5">
       <div class="card overflow-hidden">
         <div class="flex items-center justify-between border-b border-zinc-800 px-5 py-3">
-          <span class="text-[10px] uppercase tracking-widest text-amber-300">Resultado del diseño</span>
+          <span class="text-xs uppercase tracking-widest text-amber-300">Resultado del diseño</span>
           <button class="btn btn-ghost btn-sm" @click="goBack()">← Volver a la idea</button>
         </div>
 
@@ -159,11 +159,11 @@
               <div class="h-full rounded-full bg-amber-400 transition-all duration-300 ease-out"
                    :style="{ width: designProgress + '%' }"></div>
             </div>
-            <p class="mt-1 font-mono text-[11px] tabular-nums text-zinc-500">
+            <p class="mt-1 font-mono text-xs tabular-nums text-zinc-400">
               {{ designProgress }}% · {{ designElapsed }}
             </p>
           </div>
-          <p class="text-xs text-zinc-500">El backend encola el trabajo y la imagen aparece sola acá cuando Flux termine.</p>
+          <p class="text-xs text-zinc-400">El backend encola el trabajo y la imagen aparece sola acá cuando Flux termine.</p>
         </div>
 
         <div v-else-if="store.designError" class="px-6 py-12 text-center">
@@ -174,7 +174,7 @@
         <template v-else>
           <div v-if="assets.length" class="flex flex-wrap gap-1 border-b border-zinc-800 px-5 py-3">
             <button v-for="a in assets" :key="a.label" @click="activeTab = a.label"
-              class="rounded-md px-3 py-1 text-[11px] uppercase tracking-widest transition"
+              class="rounded-md px-3 py-1 text-xs uppercase tracking-widest transition"
               :class="activeTab === a.label ? 'bg-amber-400 text-black' : 'text-zinc-400 hover:text-zinc-200'">
               {{ a.label }}
             </button>
@@ -182,12 +182,12 @@
           <div v-if="activeTab === 'Mockup'" class="flex flex-wrap items-center gap-3 border-b border-zinc-800 px-5 py-2">
             <div class="flex flex-wrap gap-1">
               <button @click="setSide('front')" title="Frente — usa el front_art del ComplementPlan (F3 B1)"
-                class="rounded-md px-2 py-0.5 text-[10px] uppercase tracking-widest transition"
+                class="rounded-md px-2 py-0.5 text-xs uppercase tracking-widest transition"
                 :class="mockupOpts.side === 'front' ? 'bg-amber-400 text-black' : 'bg-zinc-900 text-zinc-400 hover:text-zinc-200'">
                 Frente
               </button>
               <button @click="setSide('back')" title="Reverso — arte completo del diseño"
-                class="rounded-md px-2 py-0.5 text-[10px] uppercase tracking-widest transition"
+                class="rounded-md px-2 py-0.5 text-xs uppercase tracking-widest transition"
                 :class="mockupOpts.side === 'back' ? 'bg-amber-400 text-black' : 'bg-zinc-900 text-zinc-400 hover:text-zinc-200'">
                 Reverso
               </button>
@@ -195,7 +195,7 @@
             <div v-if="mockupOpts.side === 'back'" class="flex flex-wrap gap-1">
               <button v-for="pos in allowedPositions" :key="pos.position"
                 @click="setPosition(pos.position)"
-                class="rounded-md px-2 py-0.5 text-[10px] uppercase tracking-widest transition"
+                class="rounded-md px-2 py-0.5 text-xs uppercase tracking-widest transition"
                 :class="mockupOpts.position === pos.position
                   ? 'bg-amber-400 text-black'
                   : 'bg-zinc-900 text-zinc-400 hover:text-zinc-200'"
@@ -203,14 +203,14 @@
                 {{ pos.label }}
               </button>
             </div>
-            <span v-if="store.design?.complement_plan?.front_design" class="max-w-[260px] truncate rounded-full border border-zinc-800 bg-zinc-900 px-2 py-0.5 text-[10px] text-zinc-400" title="Plan de complementos (F3): arte de frente derivado, independiente del reverso">
+            <span v-if="store.design?.complement_plan?.front_design" class="max-w-[260px] truncate rounded-full border border-zinc-800 bg-zinc-900 px-2 py-0.5 text-xs text-zinc-400" title="Plan de complementos (F3): arte de frente derivado, independiente del reverso">
               {{ store.design.complement_plan.front_design.strategy }} ·
               {{ store.design.complement_plan.wordmark?.text ? `wordmark "${store.design.complement_plan.wordmark.text}"` : '' }}
               {{ store.design.complement_plan.seal?.text ? `· sello "${store.design.complement_plan.seal.text}"` : '' }}
             </span>
-            <span class="ml-auto text-[10px] text-zinc-500">{{ selectedZoneInfo }}</span>
+            <span class="ml-auto text-xs text-zinc-400">{{ selectedZoneInfo }}</span>
             <button @click="mockupOpts.mirror = !mockupOpts.mirror; mockupOpts.nonce++"
-              class="rounded-md px-2 py-1 text-[10px] uppercase tracking-widest transition"
+              class="rounded-md px-2 py-1 text-xs uppercase tracking-widest transition"
               :class="mockupOpts.mirror
                 ? 'bg-amber-400 text-black'
                 : 'bg-zinc-900 text-zinc-400 hover:text-zinc-200'"
@@ -249,7 +249,7 @@
             class="block border-t border-zinc-800 px-5 py-3 text-xs font-semibold text-amber-300 hover:text-amber-200">
             Catálogo PDF generado — abrir PDF →
           </a>
-          <p v-if="store.design.storypoints?.length" class="border-t border-zinc-800 px-5 py-4 text-xs text-zinc-500">
+          <p v-if="store.design.storypoints?.length" class="border-t border-zinc-800 px-5 py-4 text-xs text-zinc-400">
             Línea de composición: {{ store.design.storypoints.join(' → ') }}
           </p>
         </template>
@@ -259,11 +259,11 @@
     <div v-if="!store.currentIdea && !store.design && !store.designPolling" class="mt-12 flex flex-col items-center gap-3 text-center">
       <template v-if="!store.books.length">
         <p class="text-sm font-semibold text-zinc-400">Todavía no hay ningún libro cargado.</p>
-        <p class="max-w-sm text-xs text-zinc-500">Subí un libro y el motor extrae ideas de merch. Después volvé acá para diseñar cada idea.</p>
+        <p class="max-w-sm text-xs text-zinc-400">Subí un libro y el motor extrae ideas de merch. Después volvé acá para diseñar cada idea.</p>
         <RouterLink to="/generate" class="btn btn-primary btn-sm mt-1">Subir un libro →</RouterLink>
       </template>
       <template v-else>
-        <p class="text-sm text-zinc-500">No hay una idea seleccionada.</p>
+        <p class="text-sm text-zinc-400">No hay una idea seleccionada.</p>
         <RouterLink to="/" class="btn btn-ghost btn-sm">Ir a la biblioteca →</RouterLink>
       </template>
     </div>
@@ -272,7 +272,7 @@
 
 <script setup>
 import { computed, ref, reactive, onMounted, watch, nextTick, onUnmounted } from "vue"
-import { useStudioStore, designPhaseLabel } from "../stores/studio"
+import { useStudioStore, designPhaseLabel, DESIGN_INFLIGHT } from "../stores/studio"
 import { api } from "../services/api"
 
 const store = useStudioStore()
@@ -281,7 +281,10 @@ const activeTab = ref('Frente')
 const designId = computed(() => store.design?.id)
 const recentDesigns = computed(() => store.jobs.slice(0, 6))
 const hasImage = (job) => Boolean(String(job?.image_url || '').trim())
-const DESIGN_POLLING_STATUSES = ['queued', 'refining_prompt', 'generating', 'processing']
+// Antes vivía como DESIGN_POLLING_STATUSES, una copia local de la misma lista
+// que tenía el store. Dos copias de "qué estados están en vuelo" es
+// exactamente cómo 'awaiting_approval' terminó clasificado como trabajo en
+// curso en el Historial. Ahora sale del store.
 
 // ── Progreso de la generación ─────────────────────────────────────────────
 // El backend expone design.progress, pero en varias fases viene en 0 o null
@@ -389,7 +392,7 @@ const selectRecentDesign = async (job) => {
   if (!hasImage(job)) return
   try {
     const design = await store.viewDesign(job.id)
-    if (DESIGN_POLLING_STATUSES.includes(design?.status)) {
+    if (DESIGN_INFLIGHT.includes(design?.status)) {
       store.pollDesign(job.id)
       return
     }

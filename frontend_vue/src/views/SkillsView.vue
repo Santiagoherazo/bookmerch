@@ -5,7 +5,7 @@
     <p v-if="store.error" class="mb-5 rounded-lg bg-red-950/60 px-4 py-3 text-sm text-red-300">{{ store.error }}</p>
 
     <section class="rounded-xl border border-zinc-800 bg-zinc-900/40 p-5">
-      <h2 class="text-[11px] uppercase tracking-widest text-amber-300">Tendencias detectadas</h2>
+      <h2 class="text-xs uppercase tracking-widest text-amber-300">Tendencias detectadas</h2>
       <div v-if="store.trends.length" class="mt-4 space-y-3">
         <div v-for="t in store.trends" :key="t.id" class="flex items-center gap-4">
           <span class="w-40 truncate text-sm text-zinc-200">{{ t.nombre }}</span>
@@ -15,37 +15,37 @@
           <span class="w-8 text-right text-xs text-zinc-400">{{ t.impacto||50 }}%</span>
         </div>
       </div>
-      <p v-else class="mt-4 text-sm text-zinc-600">Sin tendencias aún.</p>
+      <p v-else class="mt-4 text-sm text-zinc-400">Sin tendencias aún.</p>
     </section>
 
     <section class="mt-6 rounded-xl border border-zinc-800 bg-zinc-900/40 p-5">
-      <h2 class="text-[11px] uppercase tracking-widest text-amber-300">Estilos dominados</h2>
+      <h2 class="text-xs uppercase tracking-widest text-amber-300">Estilos dominados</h2>
       <div v-if="store.skills.length" class="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2">
         <div v-for="s in store.skills" :key="s.id||s.nombre" class="flex items-center justify-between rounded-lg bg-zinc-950/60 px-4 py-3">
           <p class="text-sm font-medium">{{ s.nombre || s.titulo }}</p>
-          <span class="rounded bg-zinc-800 px-2 py-0.5 text-[10px] text-zinc-400">{{ s.nivel||s.proficiency||0 }}/10</span>
+          <span class="rounded bg-zinc-800 px-2 py-0.5 text-xs text-zinc-400">{{ s.nivel||s.proficiency||0 }}/10</span>
         </div>
       </div>
-      <p v-else class="mt-4 text-sm text-zinc-600">Sin skills registradas.</p>
+      <p v-else class="mt-4 text-sm text-zinc-400">Sin skills registradas.</p>
     </section>
 
     <section class="mt-6 rounded-xl border border-zinc-800 bg-zinc-900/40 p-5">
-      <h2 class="text-[11px] uppercase tracking-widest text-amber-300">Entrená al motor — aprende de tus referencias</h2>
+      <h2 class="text-xs uppercase tracking-widest text-amber-300">Entrená al motor — aprende de tus referencias</h2>
       <p class="mt-1 text-sm text-zinc-400">Subí fotos de diseños que te gusten (frente, reverso o hasta 3 referencias). El sistema analiza el estilo, los colores y la composición, y lo aplica en ideas y prompts futuros.</p>
 
       <form class="mt-4 rounded-lg bg-zinc-950/60 p-4" @submit.prevent="doLearnStyle">
         <div class="grid grid-cols-1 gap-4 sm:grid-cols-3">
           <div class="sm:col-span-2">
-            <label class="text-xs text-zinc-500">Nombre del estilo (requerido)</label>
+            <label class="text-xs text-zinc-400">Nombre del estilo (requerido)</label>
             <input
               v-model="lsName"
               required
               placeholder="Ej: Gráfica vintage urbana"
-              class="mt-1 w-full rounded bg-zinc-900 px-3 py-2 text-sm text-zinc-200 placeholder-zinc-600 outline-none ring-amber-400 focus:ring-1"
+              class="mt-1 w-full rounded bg-zinc-900 px-3 py-2 text-sm text-zinc-200 placeholder-zinc-400 outline-none ring-amber-400 focus:ring-1"
             />
           </div>
           <div>
-            <label class="text-xs text-zinc-500">Prenda</label>
+            <label class="text-xs text-zinc-400">Prenda</label>
             <select
               v-model="lsGarment"
               class="mt-1 w-full cursor-pointer rounded bg-zinc-900 px-3 py-2 text-sm text-zinc-200 outline-none ring-amber-400 focus:ring-1"
@@ -57,27 +57,27 @@
 
         <div class="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-3">
           <div>
-            <label class="text-xs text-zinc-500">Frente (opcional)</label>
+            <label class="text-xs text-zinc-400">Frente (opcional)</label>
             <input
               type="file"
               accept=".jpg,.jpeg,.png,.webp"
               class="block w-full cursor-pointer rounded bg-zinc-900 px-3 py-2 text-sm text-zinc-300 file:mr-3 file:cursor-pointer file:rounded file:bg-amber-400 file:px-3 file:py-1 file:text-xs file:font-bold file:text-zinc-900"
               @change="e => lsFront = e.target.files[0] || null"
             />
-            <p class="mt-1 truncate text-[10px] text-zinc-600">{{ lsFront ? lsFront.name : 'Sin archivo' }}</p>
+            <p class="mt-1 truncate text-xs text-zinc-400">{{ lsFront ? lsFront.name : 'Sin archivo' }}</p>
           </div>
           <div>
-            <label class="text-xs text-zinc-500">Reverso (opcional)</label>
+            <label class="text-xs text-zinc-400">Reverso (opcional)</label>
             <input
               type="file"
               accept=".jpg,.jpeg,.png,.webp"
               class="block w-full cursor-pointer rounded bg-zinc-900 px-3 py-2 text-sm text-zinc-300 file:mr-3 file:cursor-pointer file:rounded file:bg-amber-400 file:px-3 file:py-1 file:text-xs file:font-bold file:text-zinc-900"
               @change="e => lsBack = e.target.files[0] || null"
             />
-            <p class="mt-1 truncate text-[10px] text-zinc-600">{{ lsBack ? lsBack.name : 'Sin archivo' }}</p>
+            <p class="mt-1 truncate text-xs text-zinc-400">{{ lsBack ? lsBack.name : 'Sin archivo' }}</p>
           </div>
           <div>
-            <label class="text-xs text-zinc-500">Referencias extra (hasta 3)</label>
+            <label class="text-xs text-zinc-400">Referencias extra (hasta 3)</label>
             <input
               type="file"
               accept=".jpg,.jpeg,.png,.webp"
@@ -85,8 +85,8 @@
               class="block w-full cursor-pointer rounded bg-zinc-900 px-3 py-2 text-sm text-zinc-300 file:mr-3 file:cursor-pointer file:rounded file:bg-amber-400 file:px-3 file:py-1 file:text-xs file:font-bold file:text-zinc-900"
               @change="pickRefs"
             />
-            <p v-if="lsRefs.length" class="mt-1 truncate text-[10px] text-zinc-400">{{ lsRefs.map(f => f.name).join(', ') }}</p>
-            <p v-else class="mt-1 text-[10px] text-zinc-600">Sin archivos</p>
+            <p v-if="lsRefs.length" class="mt-1 truncate text-xs text-zinc-400">{{ lsRefs.map(f => f.name).join(', ') }}</p>
+            <p v-else class="mt-1 text-xs text-zinc-400">Sin archivos</p>
           </div>
         </div>
 
@@ -98,10 +98,10 @@
           {{ lsUploading ? 'Analizando estilo… puede tardar 1–3 min' : 'Aprender este estilo' }}
         </button>
         <p v-if="lsMsg" :class="[lsErr ? 'mt-2 text-xs text-red-400' : 'mt-2 text-xs text-emerald-400']">{{ lsMsg }}</p>
-        <p class="mt-2 text-[10px] text-zinc-600">Máx. 10 MB por imagen (JPG, PNG, WEBP). Se necesitan frente, reverso o al menos una referencia.</p>
+        <p class="mt-2 text-xs text-zinc-400">Máx. 10 MB por imagen (JPG, PNG, WEBP). Se necesitan frente, reverso o al menos una referencia.</p>
       </form>
 
-      <div v-if="lsLoading" class="mt-6 text-sm text-zinc-500">Cargando estilos aprendidos…</div>
+      <div v-if="lsLoading" class="mt-6 text-sm text-zinc-400">Cargando estilos aprendidos…</div>
       <div v-else-if="store.learnedStyles.length" class="mt-6">
         <h3 class="text-sm font-semibold text-zinc-300">Estilos aprendidos ({{ store.learnedStyles.length }})</h3>
         <div class="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2">
@@ -114,26 +114,26 @@
                 @error="onImgError(s)"
                 class="h-20 w-16 rounded border border-zinc-800 bg-zinc-900 object-cover"
               />
-              <div v-else class="flex h-20 w-16 items-center justify-center rounded border border-dashed border-zinc-800 text-center text-[10px] leading-tight text-zinc-600">sin foto</div>
+              <div v-else class="flex h-20 w-16 items-center justify-center rounded border border-dashed border-zinc-800 text-center text-xs leading-tight text-zinc-400">sin foto</div>
             </a>
               <div class="min-w-0 flex-1">
                 <div class="flex items-start justify-between gap-2">
                   <p class="truncate text-sm font-medium">{{ s.name }}</p>
                   <div class="flex shrink-0 items-center gap-2">
                     <!-- v73.6 — EDITAR inline EN VIVO (PUT reactivo: editingId===s.id abre el form debajo; guardar→updateLearnedStyle→reloadLearned() actualiza SOLO esa celda sin recargar página = exactamente el "tiempo real" que pediste. La cancela: editingId=null) -->
-                    <button @click="editingId = s.id" class="text-xs text-zinc-400 hover:underline">editar</button>
-                    <button @click="delLearnedStyle(s)" class="text-xs text-red-400 hover:underline">eliminar</button>
+                    <button @click="editingId = s.id" class="rounded px-2 py-1 text-xs text-zinc-400 hover:bg-zinc-800 hover:underline">editar</button>
+                    <button @click="delLearnedStyle(s)" class="rounded px-2 py-1 text-xs text-red-400 hover:bg-red-950/40 hover:underline">eliminar</button>
                   </div>
                 </div>
-                <p class="mt-0.5 text-[10px] uppercase tracking-wide text-zinc-500">{{ garmentLabel(s.garment_type) }}</p>
-                <p class="mt-1 truncate text-xs text-zinc-500" :title="s.description">{{ s.description }}</p>
+                <p class="mt-0.5 text-xs uppercase tracking-wide text-zinc-400">{{ garmentLabel(s.garment_type) }}</p>
+                <p class="mt-1 truncate text-xs text-zinc-400" :title="s.description">{{ s.description }}</p>
 
                 <!-- form inline (solo el estilo en edición) — v-model sobre s.* del STORE = la lista se recarga sin recargar la página porque :key="s.id" en el v-for re-renderiza SOLO esa celda -->
                 <form v-if="editingId === s.id" class="mt-2 space-y-1.5 rounded border border-amber-400/20 bg-amber-400/5 p-2" @submit.prevent="saveLearnedForm(s)">
                   <input v-model="s.name" class="w-full rounded bg-zinc-900 px-1.5 py-1 text-xs text-zinc-100 outline-none ring-1 ring-zinc-800 focus:ring-amber-400" placeholder="nombre" />
                   <textarea v-model="s.prompt_modifier" rows="2" class="w-full resize-none rounded bg-zinc-900 px-1.5 py-1 text-xs text-zinc-100 outline-none ring-1 ring-zinc-800 focus:ring-amber-400" placeholder="modificador de prompt"></textarea>
                   <div class="flex items-center justify-end gap-2 pt-0.5">
-                    <button type="button" @click="editingId = null" class="text-xs text-zinc-500 hover:underline">cancelar</button>
+                    <button type="button" @click="editingId = null" class="text-xs text-zinc-400 hover:underline">cancelar</button>
                     <button type="submit" class="rounded bg-amber-400 px-2 py-0.5 text-xs font-semibold text-zinc-900 hover:bg-amber-300">Guardar</button>
                   </div>
                 </form>
@@ -145,25 +145,25 @@
                   :style="{ backgroundColor: /^#[0-9a-f]{3,8}$/i.test(c) ? c : '#888' }"
                   :title="c"
                 ></span>
-                <span v-if="refCount(s)" class="ml-auto text-[10px] text-zinc-600">{{ refCount(s) }} ref(s)</span>
+                <span v-if="refCount(s)" class="ml-auto text-xs text-zinc-400">{{ refCount(s) }} ref(s)</span>
               </div>
             </div>
           </div>
         </div>
       </div>
-      <p v-else class="mt-6 text-sm text-zinc-600">Sin estilos aprendidos aún.</p>
+      <p v-else class="mt-6 text-sm text-zinc-400">Sin estilos aprendidos aún.</p>
     </section>
 
     <section class="mt-6 rounded-xl border border-zinc-800 bg-zinc-900/40 p-5">
-      <h2 class="text-[11px] uppercase tracking-widest text-amber-300">Cerebro técnico — documentación de producción</h2>
+      <h2 class="text-xs uppercase tracking-widest text-amber-300">Cerebro técnico — documentación de producción</h2>
       <p class="mt-1 text-sm text-zinc-400">Subí manuales/cursos de estampado, color, prendas o tipografía. El sistema extrae reglas y las aplica como limitaciones técnicas en ideas y prompts.</p>
 
       <form class="mt-4 rounded-lg bg-zinc-950/60 p-4" @submit.prevent="doUpload">
-        <label class="text-xs text-zinc-500">Título (opcional)</label>
+        <label class="text-xs text-zinc-400">Título (opcional)</label>
         <input
           v-model="newTitle"
           placeholder="Manual de DTG 2024"
-          class="mt-1 w-full rounded bg-zinc-900 px-3 py-2 text-sm text-zinc-200 placeholder-zinc-600 outline-none ring-amber-400 focus:ring-1"
+          class="mt-1 w-full rounded bg-zinc-900 px-3 py-2 text-sm text-zinc-200 placeholder-zinc-400 outline-none ring-amber-400 focus:ring-1"
         />
         <input
           type="file"
@@ -204,41 +204,41 @@
               <span class="truncate">{{ d.title }}</span>
               <span
                 v-if="d.duplicateCount > 1"
-                class="shrink-0 rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] font-semibold text-amber-300"
+                class="shrink-0 rounded bg-zinc-800 px-1.5 py-0.5 text-xs font-semibold text-amber-300"
                 :title="`${d.duplicateCount} documentos con el mismo contenido`"
               >×{{ d.duplicateCount }}</span>
             </p>
-            <span :class="`rounded px-2 py-0.5 text-[10px] ${statusClass(d.status)}`">{{ statusLabel(d.status) }}</span>
+            <span :class="`rounded px-2 py-0.5 text-xs ${statusClass(d.status)}`">{{ statusLabel(d.status) }}</span>
           </div>
-          <p class="mt-1 truncate text-xs text-zinc-500">{{ d.summary || d.extraction_error || d.source_filename }}</p>
+          <p class="mt-1 truncate text-xs text-zinc-400">{{ d.summary || d.extraction_error || d.source_filename }}</p>
           <div class="mt-2 flex flex-wrap items-center gap-4 text-xs">
-            <span class="rounded bg-zinc-800 px-2 py-0.5 text-[10px] text-zinc-400">{{ d.category }}</span>
-            <span v-if="d.rules_count" class="text-zinc-500">{{ d.rules_count }} reglas</span>
-            <span v-else class="text-zinc-500">{{ d.source_filename }}</span>
+            <span class="rounded bg-zinc-800 px-2 py-0.5 text-xs text-zinc-400">{{ d.category }}</span>
+            <span v-if="d.rules_count" class="text-zinc-400">{{ d.rules_count }} reglas</span>
+            <span v-else class="text-zinc-400">{{ d.source_filename }}</span>
             <button v-if="d.status === 'analyzed'" class="text-amber-400 hover:underline" @click="toggleAnalysis(d.id)">
               {{ analysisOpen[d.id] ? 'ocultar análisis' : 'ver análisis' }}
             </button>
             <button class="text-amber-400 hover:underline" @click="toggleSource(d.id)">{{ sourceOpen[d.id] ? 'ocultar' : 'ver fuente' }}</button>
-            <button @click="doDelete(d)" class="ml-auto text-red-400 hover:underline">eliminar</button>
+            <button @click="doDelete(d)" class="ml-auto rounded px-2 py-1 text-xs text-red-400 hover:bg-red-950/40 hover:underline">eliminar</button>
           </div>
 
           <!-- v73.5: el análisis se mostraba sólo como un número suelto.
                El usuario esperaba ver qué se ekstrajo del documento. -->
           <div v-if="analysisOpen[d.id]" class="mt-3 space-y-3 rounded-md bg-zinc-950 p-3 text-xs">
-            <p v-if="!d.knowledge" class="text-zinc-500">Sin conocimiento extraído.</p>
+            <p v-if="!d.knowledge" class="text-zinc-400">Sin conocimiento extraído.</p>
             <template v-else>
               <div v-if="d.knowledge.estetica">
-                <p class="text-[10px] uppercase tracking-widest text-zinc-500">Estética</p>
+                <p class="text-xs uppercase tracking-widest text-zinc-400">Estética</p>
                 <p class="mt-0.5 text-zinc-300">{{ d.knowledge.estetica }}</p>
               </div>
               <div v-for="f in designFields(d)" :key="f.label" v-show="f.values.length">
-                <p class="text-[10px] uppercase tracking-widest text-zinc-500">{{ f.label }}</p>
+                <p class="text-xs uppercase tracking-widest text-zinc-400">{{ f.label }}</p>
                 <div class="mt-1 flex flex-wrap gap-1.5">
-                  <span v-for="v in f.values" :key="v" class="rounded bg-zinc-900 px-2 py-0.5 text-[11px] text-zinc-300">{{ v }}</span>
+                  <span v-for="v in f.values" :key="v" class="rounded bg-zinc-900 px-2 py-0.5 text-xs text-zinc-300">{{ v }}</span>
                 </div>
               </div>
               <div v-if="(d.knowledge.rules || []).length">
-                <p class="text-[10px] uppercase tracking-widest text-zinc-500">
+                <p class="text-xs uppercase tracking-widest text-zinc-400">
                   Restricciones de producción ({{ d.knowledge.rules.length }})
                 </p>
                 <ul class="mt-1 list-disc space-y-0.5 pl-4 text-zinc-400">
@@ -246,48 +246,48 @@
                 </ul>
               </div>
               <div v-if="(d.knowledge.prohibitions || []).length">
-                <p class="text-[10px] uppercase tracking-widest text-zinc-500">Prohibiciones</p>
+                <p class="text-xs uppercase tracking-widest text-zinc-400">Prohibiciones</p>
                 <ul class="mt-1 list-disc space-y-0.5 pl-4 text-zinc-400">
                   <li v-for="(p, i) in d.knowledge.prohibitions" :key="i">{{ p }}</li>
                 </ul>
               </div>
             </template>
           </div>
-          <pre v-if="sourceOpen[d.id]" class="mt-3 overflow-x-auto whitespace-pre-wrap rounded-md bg-zinc-950 p-3 text-[11px] leading-relaxed text-zinc-400">{{ sourceText[d.id] || 'Cargando fuente…' }}</pre>
+          <pre v-if="sourceOpen[d.id]" class="mt-3 overflow-x-auto whitespace-pre-wrap rounded-md bg-zinc-950 p-3 text-xs leading-relaxed text-zinc-400">{{ sourceText[d.id] || 'Cargando fuente…' }}</pre>
         </div>
       </div>
-      <p v-else class="mt-4 text-sm text-zinc-600">Sin documentos técnicos subidos.</p>
+      <p v-else class="mt-4 text-sm text-zinc-400">Sin documentos técnicos subidos.</p>
     </section>
 
     <section class="mt-6 rounded-xl border border-zinc-800 bg-zinc-900/40 p-5">
-      <h2 class="text-[11px] uppercase tracking-widest text-amber-300">Docencia — Gemini aprende de tu feedback</h2>
+      <h2 class="text-xs uppercase tracking-widest text-amber-300">Docencia — Gemini aprende de tu feedback</h2>
       <p class="mt-1 text-sm text-zinc-400">Cada aprobación/descarte ajusta el prompt final con ejemplos reales. Estado del fine-tune y del corpus de ejemplos.</p>
 
       <div class="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-3">
         <div class="rounded-lg bg-zinc-950/60 p-4">
-          <p class="text-[10px] uppercase tracking-widest text-zinc-500">Gemini</p>
+          <p class="text-xs uppercase tracking-widest text-zinc-400">Gemini</p>
           <p class="mt-1 text-sm font-bold" :class="store.geminiStats?.gemini_enabled ? 'text-emerald-400' : 'text-red-400'">
             {{ store.geminiStats?.gemini_enabled ? 'habilitado' : 'no habilitado' }}
           </p>
-          <p class="mt-1 text-[11px] text-zinc-500">{{ (store.geminiStats?.total_examples ?? 0) }} ejemplos en el corpus</p>
+          <p class="mt-1 text-xs text-zinc-400">{{ (store.geminiStats?.total_examples ?? 0) }} ejemplos en el corpus</p>
         </div>
         <div class="rounded-lg bg-zinc-950/60 p-4">
-          <p class="text-[10px] uppercase tracking-widest text-zinc-500">Fine-tune</p>
+          <p class="text-xs uppercase tracking-widest text-zinc-400">Fine-tune</p>
           <p class="mt-1 text-sm font-bold" :class="store.finetuneStatus?.ready ? 'text-emerald-400' : 'text-amber-300'">
             {{ store.finetuneStatus?.ready ? 'modelo listo' : 'entrenando / pendiente' }}
           </p>
-          <p class="mt-1 text-[11px] text-zinc-500">
+          <p class="mt-1 text-xs text-zinc-400">
             {{ store.finetuneStatus?.total_examples ?? 0 }}/{{ store.finetuneStatus?.min_required ?? '—' }} ejemplos
             <template v-if="store.finetuneStatus?.model_name"> · {{ store.finetuneStatus.model_name }}</template>
           </p>
-          <p v-if="store.finetuneStatus?.message" class="mt-1 text-[11px] text-zinc-400">{{ store.finetuneStatus.message }}</p>
+          <p v-if="store.finetuneStatus?.message" class="mt-1 text-xs text-zinc-400">{{ store.finetuneStatus.message }}</p>
         </div>
         <div class="rounded-lg bg-zinc-950/60 p-4">
-          <p class="text-[10px] uppercase tracking-widest text-zinc-500">Corpus por categoría</p>
+          <p class="text-xs uppercase tracking-widest text-zinc-400">Corpus por categoría</p>
           <p class="mt-1 text-xs text-zinc-300" v-if="Object.keys(byCategory).length">
             {{ Object.entries(byCategory).map(([k, v]) => `${k.split(':')[0]}:${v}`).join(' · ') }}
           </p>
-          <p v-else class="mt-1 text-xs text-zinc-600">Sin datos.</p>
+          <p v-else class="mt-1 text-xs text-zinc-400">Sin datos.</p>
         </div>
       </div>
 
@@ -296,14 +296,14 @@
         <div v-if="store.geminiExamples.length" class="mt-2 space-y-2">
           <div v-for="ex in store.geminiExamples" :key="ex.id" class="flex items-center gap-3 rounded-lg bg-zinc-950/60 px-3 py-2">
             <div class="min-w-0 flex-1">
-              <p class="truncate text-xs text-zinc-300"><span class="text-zinc-500">{{ ex.category }}</span>{{ ex.genero ? ' · ' + ex.genero : '' }} — {{ ex.tipo || ex.name }}</p>
-              <p class="mt-0.5 truncate text-[11px] text-zinc-600" :title="ex.input_context">{{ ex.input_context }}</p>
+              <p class="truncate text-xs text-zinc-300"><span class="text-zinc-400">{{ ex.category }}</span>{{ ex.genero ? ' · ' + ex.genero : '' }} — {{ ex.tipo || ex.name }}</p>
+              <p class="mt-0.5 truncate text-xs text-zinc-400" :title="ex.input_context">{{ ex.input_context }}</p>
             </div>
-            <span class="shrink-0 text-[10px] text-zinc-600">mejora {{ ex.score_before }} → {{ ex.score_after }}</span>
-            <button @click="delExample(ex)" class="shrink-0 text-xs text-red-400 hover:underline">eliminar</button>
+            <span class="shrink-0 text-xs text-zinc-400">mejora {{ ex.score_before }} → {{ ex.score_after }}</span>
+            <button @click="delExample(ex)" class="shrink-0 rounded px-2 py-1 text-xs text-red-400 hover:bg-red-950/40 hover:underline">eliminar</button>
           </div>
         </div>
-        <p v-else class="mt-2 text-sm text-zinc-600">Sin ejemplos aún — aparecen cuando aprobás piezas.</p>
+        <p v-else class="mt-2 text-sm text-zinc-400">Sin ejemplos aún — aparecen cuando aprobás piezas.</p>
       </div>
     </section>
   </div>
