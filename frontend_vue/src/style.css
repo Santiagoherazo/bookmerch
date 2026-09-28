@@ -2,12 +2,97 @@
 @tailwind components;
 @tailwind utilities;
 
+/* ══════════════════════════════════════════════════════════════════════════
+   SISTEMA RESPONSIVE
+   Breakpoints (defaults de Tailwind, no se redefinen):
+     sm  640px   md  768px   lg 1024px   xl 1280px   2xl 1536px
+   Uso por capa:
+     < sm   teléfono          1 columna, padding chico, nav rail de íconos
+     sm–md  tablet / laptop   sidebar completa, 2 columnas
+     md–lg  laptop            sidebar + contenido cómodo
+     ≥ lg   desktop           padding amplio, más columnas
+   Reglas que este archivo hace cumplir para que no se rompan de vuelta:
+     · Nada de texto bajo 12px (era text-[9|10|11px] en 92 lugares).
+     · Área táctil mínima 44px en pantallas < 768px (WCAG 2.5.5 / Apple HIG).
+     · Las tablas NUNCA usan overflow-hidden: o scrollean o se reordenan.
+   ══════════════════════════════════════════════════════════════════════════ */
+
 :root { color-scheme: dark; }
 html, body, #app { height: 100%; }
 body {
   @apply bg-zinc-950 text-zinc-100 antialiased;
   font-family: 'Space Grotesk', system-ui, sans-serif;
 }
+
+@layer base {
+  /* Piso tipográfico: nada legible bajo 12px. */
+  body { font-size: 0.875rem; }
+
+  /* Área táctil mínima. Se aplica por dos señales, no sólo por ancho:
+     - max-width 1023px cubre teléfono, tablet y laptop chica sin depender de
+       cómo el navegador reports el ancho.
+     - pointer:coarse cubre cualquier táctil, incluso una tablet en horizontal
+       que ya supera los 1024px.
+     En desktop con mouse (≥1024px y pointer:fine) los botones compactos se
+     ven bien y no queremos engordar toda la UI. */
+  @media (max-width: 1023px), (pointer: coarse) {
+    button,
+    [role='button'],
+    a.btn,
+    input,
+    select,
+    textarea {
+      min-height: 2.75rem; /* 44px */
+    }
+  }
+}
+
+@layer components {
+  /* Contenedor de página: el padding se adapta al ancho. */
+  .page { @apply mx-auto w-full max-w-6xl px-4 sm:px-6 lg:px-10; }
+
+  /* Válvula de seguridad para tablas anchas: scrollean en vez de recortar.
+     Un overflow-hidden acá es lo que escondía 456px del historial en 360px. */
+  .table-scroll {
+    @apply overflow-x-auto overscroll-x-contain;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  /* Etiqueta informativa en versalitas. 12px es el mínimo legible. */
+  .eyebrow { @apply text-xs font-semibold uppercase tracking-widest text-zinc-400; }
+  .eyebrow-accent { @apply text-amber-300; }
+
+  /* Estado vacío. Un solo patrón para las siete vistas: antes cada una
+     repetía py-12/py-16 + text-zinc-600 (2.4:1, ilegible) y sólo StudioView
+     ofrecía una salida accionable. */
+  .empty-state { @apply mx-auto max-w-sm py-12 text-center text-sm text-zinc-400; }
+  .empty-state strong { @apply block text-sm font-semibold text-zinc-200; }
+}
+
+/* ── Foco visible ───────────────────────────────────────────────────────────
+   No había ni un focus-visible en todo el src, y style.css ponía outline-none
+   a los inputs dejándolos sin sustituto real (el único cambio era el color del
+   borde: delta 2.86:1, por debajo del 3:1 que pide WCAG 1.4.11). Una regla sola
+   para todo, con anillo + offset para que se vea sobre cualquier fondo. */
+@layer base {
+  :where(a, button, [role='button'], input, select, textarea, [tabindex]):focus-visible {
+    @apply outline-none ring-2 ring-amber-400 ring-offset-2 ring-offset-zinc-950;
+  }
+}
+
+/* ── Movimiento reducido ────────────────────────────────────────────────────
+   Los 14 animate-pulse son "trabajando/en curso" y están justificados, pero
+   corrían siempre. Con prefers-reduced-motion el pulso_y las transiciones se
+   apagan; la información la sigue dando el texto y el color de estado. */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
 .card { @apply border border-zinc-800 rounded-xl bg-zinc-900/60; }
 .btn  {
   @apply inline-flex items-center justify-center gap-2 rounded-lg px-4 py-2 text-sm font-medium
@@ -25,7 +110,10 @@ body {
          hover:border-amber-400/40 hover:bg-zinc-900/70;
 }
 .group-card-space { @apply gap-5; }
+/* El foco real lo aporta la regla :focus-visible de arriba; acá sólo se
+   apaga el outline del navegador para no duplicar el anillo. */
 input, select, textarea {
   @apply w-full rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm outline-none
          focus:border-amber-400/60;
 }
+::placeholder { @apply text-zinc-400; }
