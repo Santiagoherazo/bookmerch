@@ -320,6 +320,16 @@ services:
       # dos operaciones triviales. ComfyUI expone POST /free para descargar sus
       # modelos, así que ahora se usa eso: mismo efecto, sin root. Ver
       # _comfyui_free_memory() en backend/worker/gpu_worker.py.
+      #
+      # ACTUALIZADO 2026-09-27: POST /free NO libera. Medido con los modelos de
+      # Flux cargados: respondió 200 y el RSS quedó en 8.387 -> 8.386 GiB tras
+      # 20 s. El allocator de PyTorch no devuelve la memoria al kernel. Y el
+      # worker NO PUEDE verificarlo desde adentro: /system_stats de ComfyUI sólo
+      # expone vram_*, no ram_*, y con --lowvram la VRAM libre no es un proxy.
+      # Por eso la liberación real se movió al HOST, donde docker es legítimo:
+      #   /usr/local/bin/bookmerch-comfyui-ram-watchdog.sh  (timer cada 60 s)
+      # Mide el RSS de verdad y reinicia comfyui si >6 GiB y está ocioso.
+      # Ver _comfyui_free_memory() en backend/worker/gpu_worker.py.
     environment:
       OLLAMA_LOCAL_URL:    http://ollama:11434
       OLLAMA_LOCAL_TOKEN:  ""

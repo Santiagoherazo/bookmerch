@@ -1779,7 +1779,8 @@ async def handle_generate(job, c) -> None:
         # a root sobre el host para liberar RAM, o sea, un martillo enorme para
         # una operación que ComfyUI hace por HTTP. Ver _comfyui_free_memory.
         if await _comfyui_free_memory():
-            L.ok("ComfyUI liberado — RAM del host liberada (/free)")
+            L.info("ComfyUI: /free enviado (HTTP 200) — liberado NO VERIFICADO desde el "
+                   "contenedor; el watchdog del host lo confirma cada 60 s")
         else:
             L.warn("No se pudo liberar ComfyUI con /free (error)")
 
@@ -1797,6 +1798,15 @@ async def _comfyui_free_memory() -> bool:
 
     No usa el socket, no toca VRAM (eso lo sigue gobernando el orquestador) y es
     idempotente: si no hay nada cargado, el /free es instantáneo y no-op.
+
+    OJO — EL HTTP 200 NO SIGNIFICA QUE SE LIBERÓ (medido 2026-09-27):
+    con los modelos de Flux cargados, POST /free respondió 200 y el RSS del
+    contenedor no se movió: 8.387 GiB -> 8.386 GiB tras 20 s. El allocator de
+    PyTorch en este build (--lowvram) no devuelve la memoria al kernel. Por eso
+    este bool sólo significa "el request se envió", NO "la RAM se liberó", y este
+    módulo nunca debe reportarlo como éxito: la verificación real corre en el
+    host, en el timer `bookmerch-comfyui-ram-watchdog.timer`, que sí puede medir
+    el RSS con docker y reiniciar el contenedor si sigue reteniendo.
     """
     try:
         async with httpx.AsyncClient(timeout=30.0) as c:
@@ -1835,18 +1845,25 @@ async def _ensure_comfyui_freed_before_llm(ctx: str = "") -> None:
 
     Con --lowvram ComfyUI deja ~4.5-7.5 GB de pesos de Flux residentes en el host
     aunque esté ocioso; si encima se carga un modelo de Ollama, el host entra en
-    swap y se congela. Este guard es la protección.
+    swap y se congela.
 
-    Antes: medir RSS por docker.sock y, si superaba el umbral, reiniciar el
-    contenedor. Ahora: llamar `POST /free` (models fuera + gc), que es la acción
-    que se buscaba, sin root sobre el host y sin 30-60s de recarga después.
-    Sin medición previa: /free es idempotente y barato cuando no hay nada
-    cargado, así que no vale la pena condicionar la llamada a un umbral.
+    ANTES: medir RSS por docker.sock y, si superaba el umbral, reiniciar el
+    contenedor. Ahora: `POST /free` (models fuera + gc), que es la acción que se
+    buscaba, sin root sobre el host y sin 30-60s de recarga después.
+
+    PERO /free NO LIBERA (medido): devuelve 200 y el RSS no se mueve. Así que
+    esto ya NO se considera "la protección" — es sólo un intento barato y
+    best-effort. La protección real es el watchdog del host
+    (`bookmerch-comfyui-ram-watchdog.timer`), que mide el RSS de verdad y
+    reinicia el contenedor si sigue reteniendo. Este mensaje dice exactamente
+    eso para que nadie confíe en un "OK" que no significa nada.
     """
     if await _comfyui_free_memory():
-        L.ok(f"ComfyUI liberado de memoria (/free) antes del paso LLM ({ctx})")
+        L.info(f"ComfyUI: /free enviado (200) antes del paso LLM ({ctx}) — NO "
+               f"verificado; la garantía real es el watchdog del host, no esto")
     else:
-        L.warn(f"No se pudo liberar ComfyUI con /free — prosiguiendo (riesgo RAM) ({ctx})")
+        L.warn(f"/free falló antes del paso LLM ({ctx}) — prosiguiendo; "
+               f"cubierto por el watchdog del host")
 
 
 # ══════════════════════════════════════════════════════════════════════════

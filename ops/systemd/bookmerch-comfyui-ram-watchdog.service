@@ -1,0 +1,10 @@
+[Unit]
+Description=BookMerch: libera la RAM que ComfyUI retiene (/free no sirve)
+Documentation=file:///home/santiago/Proyectos/bookmerch
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+Environment=BOOKMERCH_PROJECT_DIR=/home/santiago/Proyectos/bookmerch
+ExecStart=/usr/local/bin/bookmerch-comfyui-ram-watchdog.sh

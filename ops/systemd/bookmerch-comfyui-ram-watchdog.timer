@@ -1,0 +1,12 @@
+[Unit]
+Description=Revisa cada minuto la RAM retenida por ComfyUI
+Documentation=file:///home/santiago/Proyectos/bookmerch
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=60s
+AccuracySec=10s
+Unit=bookmerch-comfyui-ram-watchdog.service
+
+[Install]
+WantedBy=timers.target
