@@ -1640,6 +1640,8 @@ SOBRE EL prompt_en — ESTRUCTURA OBLIGATORIA para Flux:
 [TÉCNICA: crosshatch engraving / risograph grain / medical illustration ink / etc. — específico]
 [SPECS: isolated graphic, pure white background, DTG print ready, high contrast, no background elements]
 Mínimo 70 palabras. Flux necesita instrucciones visuales reales, no descripción de emociones.
+Extensión de referencia (copiá la LONGITUD y densidad, NO el objeto — el objeto tiene que ser de TU libro):
+«Tall anatomical study of a giant sunflower head dominates 70% of the canvas, its petals torn into mechanical gears, risograph grain and eccentric cyan-and-vermilion print. Each petal is dissected into fine brass filaments. Beside it, a small human hand holds a single open seed the size of a fist. Urgent crosshatch engraving, dramatic diagonal lighting. Small golden butterfly perched on one gear tooth in the lower right corner, subtle detail. isolated graphic composition, pure white background, DTG print ready, high contrast, no text»
 
 RESPONDE SOLO con array JSON de exactamente {n} objetos (sin texto extra, sin markdown):
 [
@@ -1674,7 +1676,11 @@ RESPONDE SOLO con array JSON de exactamente {n} objetos (sin texto extra, sin ma
             _ctx_window = 14336 if _seeds_block else 10240
             if _proposer_model:  # FASE 2: 7B no entra con 14336 en la RTX 6GB — cápalo
                 _ctx_window = min(_ctx_window, 8192)
-            _lote1_n    = min(8, _brief_n_target)  # FASE 0: n_ideas cap del brief
+            # v74: lote1 rebajado de 8 a 5 — con 8 ideas por llamada qwen2.5:7b
+            # prioriza cerrar los 8 slots y colapsa prompt_en a ~31 palabras de
+            # mediana (barra del prune: 60). Con menos slots por llamada, el
+            # presupuesto de tokens por idea sube y el prompt_en sale largo.
+            _lote1_n    = min(5, _brief_n_target)  # FASE 0: n_ideas cap del brief
             items_1 = await self._validator.call_with_validation(
                 prompt        = _build_idea_prompt(_lote1_n),
                 expected_type = list,
@@ -1690,28 +1696,39 @@ RESPONDE SOLO con array JSON de exactamente {n} objetos (sin texto extra, sin ma
                 items_1 = []
             L.info(f"Lote 1: {len(items_1)} ideas obtenidas")
 
-            # Lote 2: las restantes del objetivo, excluyendo las ya generadas
-            nombres_1   = [i.get("nombre", "") for i in items_1 if isinstance(i, dict)]
-            needed      = _brief_n_target - len(items_1)
+            # Lote 2 en adelante: las restantes del objetivo, en tandas de máx
+            # 5, excluyendo las ya generadas. v74: antes habia un solo lote 2 con
+            # needed hasta 10; el 7B colapsaba los prompt_en igual que con 8.
+            # Encadenar tandas chicas mantiene el presupuesto de tokens por idea.
+            nombres_vistos = [i.get("nombre", "") for i in items_1 if isinstance(i, dict)]
             items_2: list = []
-            if needed > 0:
+            _max_lote = 5
+            remaining  = _brief_n_target - len(items_1)
+            while remaining > 0:
+                _batch = min(_max_lote, remaining)
                 try:
-                    items_2 = await self._validator.call_with_validation(
-                        prompt        = _build_idea_prompt(needed, exclude_nombres=nombres_1),
+                    _items_2 = await self._validator.call_with_validation(
+                        prompt        = _build_idea_prompt(_batch, exclude_nombres=nombres_vistos),
                         expected_type = list,
-                        max_tokens    = max(2800, needed * 600),
+                        max_tokens    = max(2800, _batch * 600),
                         max_retries   = 2,
-                        retry_suffix  = f"\n\nIMPORTANTE: Responde ÚNICAMENTE con el array JSON de {needed} objetos, sin cortar.",
+                        retry_suffix  = f"\n\nIMPORTANTE: Responde ÚNICAMENTE con el array JSON de {_batch} objetos, sin cortar.",
                         num_ctx       = _ctx_window,
                         temperature   = 0.85,  # FIX BUG-NEW-10: alta temp para creatividad
                         system        = _creative_system,
                         model         = _proposer_model,
                     )
-                    if not isinstance(items_2, list):
-                        items_2 = []
-                    L.info(f"Lote 2: {len(items_2)} ideas obtenidas")
+                    if not isinstance(_items_2, list):
+                        _items_2 = []
+                    items_2 += _items_2
+                    for _i in _items_2:
+                        if isinstance(_i, dict) and _i.get("nombre"):
+                            nombres_vistos.append(str(_i.get("nombre")))
+                    L.info(f"Lote adicional ({_batch}): {len(_items_2)} ideas obtenidas")
                 except Exception as e2:
-                    L.warn(f"Lote 2 falló ({e2}) — continuando con lote 1 solamente")
+                    L.warn(f"Lote adicional falló ({e2}) — continuando con lo obtenido")
+                    break
+                remaining = _brief_n_target - len(items_1) - len(items_2)
 
             items = items_1 + items_2
             # v60: dedup determinista post-parse — el LLM recicla nombres o el mismo

@@ -125,36 +125,60 @@ def _central_overlap(a: str, b: str) -> float:
     return len(ta & tb) / min(len(ta), len(tb))
 
 
-def _prune_analyze_ideas(ideas: list, min_prompt_words: int = 60) -> list:
+def _prune_analyze_ideas(ideas: list, min_prompt_words: int = 60,
+                         existing_ideas: list | None = None) -> list:
     """Dedup (nombre exacto + elemento_central solapado) y barra de prompt mínimo.
 
     Replica el mismo criterio de `_dedupe_ideas` (infra/ollama) pero sobre
     objetos DesignIdea ya parseados, y SIN el guarda de cantidad mínima que
     dejaba pasar duplicados exactos en el analyze. Descarta con aviso en log.
+
+    v74: `existing_ideas` permite dedup contra el HISTÓRICO del libro, no solo
+    contra el lote nuevo — en more-ideas el modelo reciclaba conceptos entre
+    lotes (mismo elemento_central con distinto nombre) y se guardaban dos
+    "Puerta Secreto" conceptualmente iguales. Es el mismo criterio de
+    elemento_central solapado pero mirando la lista de ideas ya persistidas.
     """
     if not ideas:
         return ideas
     aceptadas = []
     vistos_nombres = set()
+    # v74: nombres y centros ya existentes en el libro contra los que dedupear
+    centros_previos: list[str] = []
+    vistos_previos:  set[str]  = set()
+    if existing_ideas:
+        for ok in existing_ideas:
+            on = (getattr(ok, "nombre", "") or "").strip()
+            if on:
+                vistos_previos.add(" ".join(on.lower().split()))
+            oc = (getattr(ok, "elemento_central", "") or "").strip()
+            if oc and len(oc.split()) >= 3:
+                centros_previos.append(oc)
     for idea in ideas:
         nombre = (getattr(idea, "nombre", "") or "").strip()
         clave  = " ".join(nombre.lower().split())
         prompt_len = len((getattr(idea, "prompt_en", "") or "").split())
 
         # 1) Duplicado exacto de nombre normalizado → descartar el segundo+
-        if clave in vistos_nombres:
-            L.warn(f"Prune-EJ7: idea duplicada (nombre igual) descartada → '{nombre}'")
+        if clave in vistos_nombres or (clave and clave in vistos_previos):
+            origen = "lote" if clave in vistos_nombres else "libro"
+            L.warn(f"Prune-EJ7: idea duplicada (nombre igual, {origen}) descartada → '{nombre}'")
             continue
         # 1b) Duplicado por elemento_central muy solapado (mismo concepto,
-        #     nombre distinto) → descartar también
+        #     nombre distinto) → descartar también, contra el lote y el histórico
         centro = (getattr(idea, "elemento_central", "") or "").strip()
         centro_repetido = False
         if len(centro.split()) >= 3:
-            for ok in aceptadas:
-                oc = (getattr(ok, "elemento_central", "") or "").strip()
-                if oc and _central_overlap(centro, oc) >= 0.7:
+            for oc in (oc for ok in aceptadas
+                       if (oc := (getattr(ok, "elemento_central", "") or "").strip())):
+                if _central_overlap(centro, oc) >= 0.7:
                     centro_repetido = True
                     break
+            if not centro_repetido:
+                for oc in centros_previos:
+                    if _central_overlap(centro, oc) >= 0.7:
+                        centro_repetido = True
+                        break
         if centro_repetido:
             L.warn(f"Prune-EJ7: idea duplicada (elemento_central solapado) descartada → '{nombre}'")
             continue
@@ -166,7 +190,7 @@ def _prune_analyze_ideas(ideas: list, min_prompt_words: int = 60) -> list:
             L.warn(f"Prune-EJ7: idea genérica (nombre=su propio tipo) descartada → '{nombre}'")
             continue
 
-        # 3) Prompt corto (<60 palabras) → no cumple la barra de composición
+        # 3) Prompt corto (<min_prompt_words palabras) → no cumple la barra
         if prompt_len < min_prompt_words:
             L.warn(f"Prune-EJ7: prompt corto ({prompt_len} palabras < {min_prompt_words}) "
                    f"descartado → '{nombre}'")
@@ -179,6 +203,19 @@ def _prune_analyze_ideas(ideas: list, min_prompt_words: int = 60) -> list:
         # Ninguna idea pasó la barra (p. ej. modelo local degradado): no devolver
         # el lote al completo con basura de 20 palabras; conservar hasta 4 con el
         # prompt más largo como última red para que la UI no quede vacía.
+        if existing_ideas:
+            # v74: si ya hay ideas en el libro, no repetir el fallback de 4 —
+            # la UI no está vacía, mejor no guardar duplicados/basura. Solo
+            # repescar las 2 de prompt más largo si además no chocan contra
+            # el histórico (red de seguridad mínima).
+            repesca = sorted(
+                (i for i in ideas if not _choca_historico(i, vistos_previos, centros_previos)),
+                key=lambda i: len((getattr(i, "prompt_en", "") or "").split()),
+                reverse=True,
+            )[:2]
+            L.warn(f"Prune-EJ7: ninguna pasó la barra ({len(ideas)} crudas) — "
+                   f"histórico presente, repescando {len(repesca)} sin colisión")
+            return repesca
         mejores = sorted(ideas,
                          key=lambda i: len((getattr(i, "prompt_en", "") or "").split()),
                          reverse=True)[:4]
@@ -190,6 +227,18 @@ def _prune_analyze_ideas(ideas: list, min_prompt_words: int = 60) -> list:
 
     L.info(f"Prune-EJ7: {len(ideas)} ideas crudas → {len(aceptadas)} tras dedup+barra")
     return aceptadas
+
+
+def _choca_historico(idea, vistos_previos: set, centros_previos: list) -> bool:
+    """True si la idea vuelve a chocar contra el histórico del libro."""
+    nombre = (getattr(idea, "nombre", "") or "").strip()
+    clave  = " ".join(nombre.lower().split())
+    if clave and clave in vistos_previos:
+        return True
+    centro = (getattr(idea, "elemento_central", "") or "").strip()
+    if len(centro.split()) < 3:
+        return False
+    return any(_central_overlap(centro, oc) >= 0.7 for oc in centros_previos)
 
 # ── Imports del backend ───────────────────────────────────────────────────
 from container import get_worker_container as get_container
@@ -947,7 +996,15 @@ async def handle_more_ideas(job, c) -> None:
         with L.step("save_more_ideas"):
             # FIX EJ-7 (mejora 2): mismo saneamiento que en ANALYZE — dedup +
             # barra de prompt antes de agregar al libro.
-            new_ideas = _prune_analyze_ideas(new_ideas) if new_ideas else new_ideas
+            # v74: para more-ideas la barra baja de 60 a 40 (el prompt_en de la
+            # semilla no va directo a Flux: pasa por refine_prompt que lo
+            # expande a 80+), y se dedupea contra las ideas YA en el libro,
+            # que era donde el modelo reciclaba conceptos entre lotes.
+            new_ideas = _prune_analyze_ideas(
+                new_ideas,
+                min_prompt_words = 40,
+                existing_ideas   = book.ideas,
+            ) if new_ideas else new_ideas
             c.book_repo.append_ideas(book_id, new_ideas)
             L.ok(f"Ideas adicionales guardadas — total ahora: {len(book.ideas) + len(new_ideas)}")
 
