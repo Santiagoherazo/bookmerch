@@ -33,7 +33,13 @@ from core.ports import LlmPort, ImageGeneratorPort
 # generate_ideas de 1334s (Kamasutra 2026-09-22): el cliente cortaba con
 # ReadTimeout aunque el orquestador seguía trabajando → libro marcado error
 # falsamente. 1800s cubre el peor caso medido con margen.
-_RPC_TIMEOUT_S = 1800.0
+# v75: 1800s se volvió insuficiente — un llm_more_ideas de Tempestades
+# (2026-09-29, deriva del job adacd12c) tardó 1806s < 1800→ReadTimeout
+# falso a 6s del cierre, y otro de Harry (03d7a761) llegó a 2250s antes de
+# cortar. El proposer por slot y la barra 25 hacen lotes más largos, y el
+# read timeout de httpx corta por inactividad, no por total. Techo a 3000s
+# (+33% sobre el peor caso medido).
+_RPC_TIMEOUT_S = 3000.0
 
 # FIX EJ-5 (error DNS 6d474157): el worker habla con el orquestador vía DNS
 # de Docker (127.0.0.11). Cuando ComfyUI/orchestrator se reinician ("restart"

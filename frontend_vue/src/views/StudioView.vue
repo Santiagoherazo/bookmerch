@@ -218,7 +218,12 @@
               ↺ Espejo
             </button>
           </div>
-          <div class="flex aspect-[3/4] max-h-[70vh] items-center justify-center bg-gradient-to-br from-zinc-800 via-zinc-900 to-black p-6">
+          <div v-if="activeTab === '3D'" class="bg-gradient-to-br from-zinc-800 via-zinc-900 to-black p-4">
+            <ShirtViewer3D :front-url="store.design.front_art_url || store.design.image_url"
+              :back-url="store.design.image_url_back || store.design.image_url"
+              :garment="garment" />
+          </div>
+          <div v-else class="flex aspect-[3/4] max-h-[70vh] items-center justify-center bg-gradient-to-br from-zinc-800 via-zinc-900 to-black p-6">
             <img :src="activeAsset?.url" :alt="activeAsset?.label || 'Diseño'"
               class="max-h-full max-w-full rounded-lg border border-white/10 object-contain" loading="lazy" />
           </div>
@@ -271,13 +276,16 @@
 </template>
 
 <script setup>
-import { computed, ref, reactive, onMounted, watch, nextTick, onUnmounted } from "vue"
+import { computed, ref, reactive, onMounted, watch, nextTick, onUnmounted, defineAsyncComponent } from "vue"
 import { useStudioStore, designPhaseLabel, DESIGN_INFLIGHT } from "../stores/studio"
 import { api } from "../services/api"
 
+// three.js pesa ~600 KB — solo se baja cuando el usuario abre la pestaña 3D.
+const ShirtViewer3D = defineAsyncComponent(() => import("./../components/ShirtViewer3D.vue"))
+
 const store = useStudioStore()
 const phaseLabel = (s) => designPhaseLabel(s)
-const activeTab = ref('Frente')
+const activeTab = ref('3D')
 const designId = computed(() => store.design?.id)
 const recentDesigns = computed(() => store.jobs.slice(0, 6))
 const hasImage = (job) => Boolean(String(job?.image_url || '').trim())
@@ -366,6 +374,7 @@ const assets = computed(() => {
   const d = store.design
   if (!d) return []
   return [
+    { label: '3D', url: null },
     { label: 'Frente', url: d.front_art_url || d.image_url },
     { label: 'Reverso', url: d.image_url_back },
     { label: 'Mockup', url: d.id
@@ -381,12 +390,12 @@ const assets = computed(() => {
     { label: 'Print SVG', url: d.print_svg_url },
     { label: 'Asset impresión', url: d.print_asset_url },
     { label: 'Perfil color', url: d.color_profile_svg_url },
-  ].filter((a) => a.url)
+  ].filter((a) => (a.label === '3D') || a.url)
 })
 
 const activeAsset = computed(() => assets.value.find((a) => a.label === activeTab.value) || assets.value[0])
 
-watch(designId, () => { activeTab.value = 'Frente' })
+watch(designId, () => { activeTab.value = '3D' })
 
 const selectRecentDesign = async (job) => {
   if (!hasImage(job)) return
@@ -397,7 +406,7 @@ const selectRecentDesign = async (job) => {
       return
     }
     await nextTick()
-    activeTab.value = 'Mockup'
+    activeTab.value = '3D'
   } catch {}
 }
 

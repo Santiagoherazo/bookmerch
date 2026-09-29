@@ -10,7 +10,7 @@ const VITE_API_KEY = import.meta.env.VITE_API_KEY || ''
 // backend entra en modo estricto (ADMIN_KEY en .env del backend).
 const VITE_ADMIN_KEY = import.meta.env.VITE_ADMIN_KEY || ''
 
-function apiFetch(input, init = {}) {
+export function apiFetch(input, init = {}) {
   const headers = new Headers(init.headers || {})
   if (VITE_API_KEY) headers.set('X-Api-Key', VITE_API_KEY)
   if (VITE_ADMIN_KEY) headers.set('X-Admin-Key', VITE_ADMIN_KEY)

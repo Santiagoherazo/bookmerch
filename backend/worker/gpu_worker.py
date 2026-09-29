@@ -1000,9 +1000,15 @@ async def handle_more_ideas(job, c) -> None:
             # semilla no va directo a Flux: pasa por refine_prompt que lo
             # expande a 80+), y se dedupea contra las ideas YA en el libro,
             # que era donde el modelo reciclaba conceptos entre lotes.
+            # v75: la barra baja de 40 a 25 — en producción el 7B colapsa el
+            # prompt_en a una mediana de ~26 palabras (medido: 421 descartes
+            # por "prompt corto" en more-ideas, pico en 24-32), y el 60% de
+            # esos descartes están en 25-39 palabras: semillas completas que
+            # refine_prompt expande igual a 80+. Bajar la barra rescata ~252
+            # ideas/lote sin coste de tiempo ni relajar el dedup histórico.
             new_ideas = _prune_analyze_ideas(
                 new_ideas,
-                min_prompt_words = 40,
+                min_prompt_words = 25,
                 existing_ideas   = book.ideas,
             ) if new_ideas else new_ideas
             c.book_repo.append_ideas(book_id, new_ideas)

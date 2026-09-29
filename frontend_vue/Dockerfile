@@ -14,6 +14,8 @@ RUN npm ci
 # Código fuente
 COPY index.html vite.config.js tailwind.config.js postcss.config.js ./
 COPY src ./src
+# Assets estáticos (modelos 3D, logos): el viewer los sirve desde /models/...
+COPY public ./public
 
 # EJ-7 seguridad: VITE_API_KEY viaja como build-arg (el build corre DENTRO del
 # contenedor). Vite la expone como import.meta.env.VITE_API_KEY → el bundle la

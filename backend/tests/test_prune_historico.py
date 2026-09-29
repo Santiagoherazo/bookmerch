@@ -12,6 +12,12 @@ v74 — dos cambios acá:
   2. Dedup contra la lista de ideas YA existentes del libro (nombres y
      elemento_central), además del dedup interno del lote.
 
+v75 — la barra de more-ideas vuelve a bajar (40 → 25): en producción el
+  qwen2.5:7b colapsa el prompt_en a ~26 palabras de mediana y la barra de
+  40 descartaba el 60% de los cortos (25-39 palabras, semillas completas
+  que refine_prompt expande igual a 80+). Bajar la barra rescata esas ideas
+  sin coste de tiempo por lote ni relajar el dedup histórico.
+
 Ejecutar (en el container backend):
     python -m pytest tests/test_prune_historico.py -v
 """
@@ -74,9 +80,44 @@ def test_analyze_sigue_rechazando_prompt_de_45_palabras():
     ]
     estricto = _prune_analyze_ideas(list(lote), min_prompt_words=60)
     relajado = _prune_analyze_ideas(list(lote), min_prompt_words=40)
-    assert len(relajado) == 6          # more-ideas: entran todos
-    assert len(estricto) <= 4          # analyze: solo el rescate de ≤4
+    v75      = _prune_analyze_ideas(list(lote), min_prompt_words=25)
+    assert len(v75) == 6             # barra 25: entran todos (v75)
+    assert len(relajado) == 6        # more-ideas: entran todos
+    assert len(estricto) <= 4        # analyze: solo el rescate de ≤4
     assert len(estricto) < len(relajado)
+
+
+def test_more_ideas_v75_lote_de_30_palabras_entra_completo():
+    """v75: la barra baja de 40 a 25 — un lote entero de prompts de ~30
+    palabras (ya expandibles por refine_prompt a 80+) entra COMPLETO como
+    válido, mientras que con barra 40 caía al rescate de ≤2."""
+    OBJ = ["linterna de bronce oxidada con palmeras",
+           "mapa del puerto con tinta sepia", "llave de azabache con cordel",
+           "collar de conchas con herrumbre", "diario de madera con bisagras",
+           "brújula antigua con musgo verde"]
+    lote = [
+        _idea(nombre=f"Idea {i}",
+              elemento_central=OBJ[i],
+              prompt_en=" ".join(["arte"] * 30) + " sinthol. white bg, DTG")
+        for i in range(6)
+    ]
+    v40 = len(_prune_analyze_ideas(list(lote), min_prompt_words=40))
+    v75 = len(_prune_analyze_ideas(list(lote), min_prompt_words=25))
+    assert v75 == 6          # barra 25: los 6 entran como válidos
+    assert v40 < 6           # barra 40: ninguno pasa la barra → rescate de ≤2
+    assert v75 > v40
+
+
+def test_more_ideas_v75_sigue_rechazando_prompt_de_18_palabras():
+    """v75: con barra 25 un prompt de 18 palabras solo cae a la red de
+    rescate si NO colisiona con el histórico; si choca, se descarta igual
+    (la barra menor no relaja el dedup histórico)."""
+    corto = _idea(nombre="Ramo de Papel", prompt_en=" ".join(["arte"] * 18),
+                  elemento_central="ramo de papel plegado con sello antiguo")
+    colisiona = _idea(nombre="Ramo de Papel",
+                      elemento_central="otro objeto distinto y único del libro")
+    assert len(_prune_analyze_ideas([corto], min_prompt_words=25,
+                                    existing_ideas=[colisiona])) == 0
 
 
 # ── 2. Dedup contra el histórico del libro ─────────────────────────────────
