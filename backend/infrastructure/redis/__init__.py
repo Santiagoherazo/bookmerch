@@ -525,6 +525,17 @@ class RedisDesignRepository(DesignRepository):
         self.save(d)
         L.ok(f"Design reverso guardado: id={design_id}  imagen_back={image_url_back}")
 
+    def update_scene(self, design_id: str, scene: dict) -> None:
+        """F2: guarda el SceneGraph mutado. Mergea en compositor_meta preservando
+        las claves de capas/filtros que ya estaban."""
+        d = self.find_by_id(design_id)
+        if not d:
+            return
+        meta = dict(getattr(d, "compositor_meta", None) or {})
+        meta["scene"] = scene
+        d.compositor_meta = meta
+        self.save(d)
+
     def update_result_composed(
         self,
         design_id:       str,

@@ -154,7 +154,8 @@
           <!-- El render en vivo: si el worker ya publicó capas, se ven acá
                mientras sigue componiendo, en vez de una pantalla vacía. -->
           <div v-if="liveLayerCount" class="w-full max-w-[420px]">
-            <SceneCanvas :scene="store.design.scene" side="back" editable />
+            <SceneCanvas :scene="store.design.scene" side="back" editable
+              @mutate="onSceneMutate" />
             <p class="mt-2 text-xs text-zinc-400">
               La IA está componiendo en vivo — {{ liveLayerCount }} capas por ahora.
             </p>
@@ -196,10 +197,11 @@
           </div>
           <div v-else-if="activeTab === 'Escena'" class="flex items-center justify-center bg-gradient-to-br from-zinc-800 via-zinc-900 to-black p-6">
             <div class="w-full max-w-[440px]">
-              <SceneCanvas :scene="store.design.scene" side="back" editable />
+              <SceneCanvas :scene="store.design.scene" side="back" editable
+                @mutate="onSceneMutate" />
               <p class="mt-3 text-center text-xs text-zinc-400">
-                Capas compuestas en vivo — {{ (store.design.scene?.layers || []).length }} elementos.
-                Pasá el cursor para identificarlos.
+                {{ (store.design.scene?.layers || []).length }} capas ·
+                arrastrá una capa para ajustarla.
               </p>
             </div>
           </div>
@@ -343,6 +345,13 @@ const activeAsset = computed(() => assets.value.find((a) => a.label === activeTa
 // la generación en vez de la pantalla vacía con el punto pulsante).
 const liveLayerCount = computed(() =>
   (store.design?.scene?.layers || []).filter((l) => l.side === 'back' || l.side === 'both').length)
+
+// Un arrastre en el canvas llega acá como deltas; el store los manda al servidor
+// y adopta la versión persistida (mismo camino que usará la IA).
+const onSceneMutate = (deltas) => {
+  const id = store.design?.id
+  if (id) store.mutateDesign(id, deltas)
+}
 
 watch(designId, () => { activeTab.value = '3D' })
 

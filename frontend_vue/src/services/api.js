@@ -40,6 +40,7 @@ export const API = {
   moreIdeas:        (id) => `${BASE}/books/${id}/more-ideas`,
   variations:       (id, i) => `${BASE}/books/${id}/ideas/${i}/variations`,
   approveDesign:    (id) => `${BASE}/designs/${encodeURIComponent(id)}/approve`,
+  mutateDesign:     (id) => `${BASE}/designs/${encodeURIComponent(id)}/mutate`,
   deleteDesign:     (id) => `${BASE}/designs/${encodeURIComponent(id)}`,
   mockup:           (id, qs) => `${BASE}/designs/${encodeURIComponent(id)}/mockup${qs || ''}`,
   designPositions:  () => `${BASE}/designs/positions`,
@@ -249,6 +250,8 @@ export const api = {
   generateVariations: (id, ideaIndex, n = 3) =>
     req(API.variations(id, ideaIndex), { method: 'POST', body: JSON.stringify({ idea_index: ideaIndex, n_variations: n }) }),
   approveDesign:   (id) => req(API.approveDesign(id), { method: 'POST' }),
+  // F2: aplica deltas al SceneGraph en vivo (mover/escalar/rotar/texto/color).
+  mutateDesign:    (id, deltas) => req(API.mutateDesign(id), { method: 'POST', body: JSON.stringify({ deltas }) }),
   deleteDesign:    (id) => req(API.deleteDesign(id), { method: 'DELETE' }),
   designMockupUrl: (id, garment = 'tshirt', color = '1A1A1A', extra = {}) => {
     // F3: position/mirror/size/nonce opcionales — el mockup on-demand los aplica.

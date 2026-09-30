@@ -7,7 +7,7 @@ import redis.asyncio as _redis_async
 from fastapi import APIRouter, HTTPException, Depends, Query
 from fastapi.responses import Response
 from typing import Literal, Optional
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from container import get_container, WebContainer as Container
 from api.routers.mockup import (
     F3_POSITIONS,
@@ -390,6 +390,30 @@ async def get_design(design_id: str, c: Container = Depends(get_container)):
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e))
     return _design_response(design)
+
+
+class MutateSceneRequest(BaseModel):
+    deltas: list[dict] = Field(default_factory=list)
+
+
+@router.post("/{design_id}/mutate")
+async def mutate_scene(design_id: str, req: MutateSceneRequest,
+                       c: Container = Depends(get_container)):
+    """F2: aplica mutaciones al SceneGraph en vivo.
+
+    Es el endpoint del copiloto. Lo usa la IA para proponer cambios y la
+    persona para arrastrar una capa en el canvas — mismo camino para los dos,
+    así el grafo del servidor nunca difiere de lo que se ve en pantalla.
+    """
+    try:
+        r = await c.mutate_scene.execute_async(design_id, req.deltas)
+    except ValueError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    return {
+        "design_id": design_id,
+        "scene":     _scene_for_api({"scene": r["scene"]}, design_id),
+        "applied":   r["applied"],
+    }
 
 
 @router.get("/{design_id}/live")

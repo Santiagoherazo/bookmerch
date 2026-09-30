@@ -56,6 +56,7 @@ from infrastructure.orchestrator_client import OrchestratorLlmAdapter, Orchestra
 from core.use_cases import (
     UploadBookUseCase, GetBookUseCase, TriggerAnalysisUseCase,
     CreateDesignUseCase, GetDesignUseCase,
+    MutateSceneUseCase,
     GetGpuStatusUseCase, ClearGpuQueueUseCase,
     GetSetupStatusUseCase, SwitchLlmModeUseCase, GetLlmModeUseCase,
 )
@@ -129,6 +130,7 @@ class WebContainer:
         self.create_design    = CreateDesignUseCase(self.design_repo, self.book_repo, self.job_repo,
                                                 pipeline_lock=self.pipeline_lock)
         self.get_design       = GetDesignUseCase(self.design_repo)
+        self.mutate_scene     = MutateSceneUseCase(self.design_repo, self.live_scene)  # F2
         self.get_gpu_status   = GetGpuStatusUseCase(self.gpu_state, self.job_repo, self.llm, self.flux)
         self.clear_gpu_queue  = ClearGpuQueueUseCase(self.job_repo, self.gpu_state)
         self.get_setup        = GetSetupStatusUseCase(self.setup_state)

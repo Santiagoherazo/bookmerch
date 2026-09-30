@@ -606,6 +606,28 @@ class PostgresDesignRepository(DesignRepository):
     def update_error(self, design_id: str, error: str) -> None:
         _run_sync_worker(self.update_error_async(design_id, error))
 
+    def update_scene(self, design_id: str, scene: dict) -> None:
+        """F2: guarda el SceneGraph mutado. Mergea en compositor_meta preservando
+        las claves de capas/filtros que ya estaban."""
+        _run_sync_worker(self.update_scene_async(design_id, scene))
+
+    async def update_scene_async(self, design_id: str, scene: dict) -> None:
+        async with get_session() as s:
+            cur = await s.execute(
+                select(DesignRow).where(DesignRow.id == design_id)
+            )
+            row = cur.scalar_one_or_none()
+            if not row:
+                return
+            meta = dict(row.compositor_meta or {})
+            meta["scene"] = scene
+            await s.execute(
+                update(DesignRow).where(DesignRow.id == design_id).values(
+                    compositor_meta=meta,
+                )
+            )
+            await s.commit()
+
     def update_result_complement(self, design_id: str, plan: dict, front_art_url: str) -> None:
         _run_sync_worker(self.update_result_complement_async(design_id, plan, front_art_url))
 

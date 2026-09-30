@@ -443,6 +443,22 @@ export const useStudioStore = defineStore('studio', {
       }
     },
 
+    // F2: aplica deltas al grafo y adopta la versión del servidor. La IA y la
+    // persona pasan por acá, así siempre hay una sola verdad.
+    async mutateDesign(designId, deltas) {
+      if (!designId || !deltas?.length) return null
+      try {
+        const r = await api.mutateDesign(designId, deltas)
+        if (r?.scene && this.design?.id === designId) {
+          this.design = { ...this.design, scene: r.scene }
+        }
+        return r
+      } catch (e) {
+        this.designError = humanError(e)
+        return null
+      }
+    },
+
     // F1: escucha la escena en vivo mientras el worker compone. Cada hito
     // (héroe listo, cada extra, plan, compositor) actualiza el canvas sin
     // esperar al render final. La fuente cierra sola al recibir done.
