@@ -136,11 +136,95 @@ function makeCanvasTexture(canvas) {
   return tex
 }
 
+// Aísla el motivo del arte quitándole el fondo uniforme (blanco/gris/claro u
+// oscuro) que rodea al sujeto, y recorta el lienzo al contenido real. Es el
+// mismo problema que en el render 2D (el arte es un rectángulo flotando sobre
+// la prenda): un threshold de blanco puro (≥240) dejaba el fondo casi-blanco
+// (230-239) como un recuadro duro. Flood-fill desde los bordes con tolerancia
+// de color → alpha 0; lo que queda dentro (la flor, los textos del motivo) se
+// mantiene opaco, y el crop al bbox elimina el "efecto caja".
+function isolateSubject(canvas) {
+  const W = canvas.width, H = canvas.height
+  if (W < 4 || H < 4) return canvas
+  const ctx = canvas.getContext('2d')
+  const img = ctx.getImageData(0, 0, W, H)
+  const data = img.data
+
+  // Color de fondo = color más repetido en el perímetro (2px).
+  const edge = new Map()
+  const tally = (x, y) => {
+    const i = (y * W + x) * 4
+    const key = (data[i] << 16) | (data[i + 1] << 8) | data[i + 2]
+    edge.set(key, (edge.get(key) || 0) + 1)
+  }
+  for (let y = 0; y < H; y++) { for (const x of [0, 1, W - 1, W - 2]) if (x < W) tally(x, y) }
+  for (let x = 0; x < W; x++) { for (const y of [0, 1, H - 1, H - 2]) if (y < H) tally(x, y) }
+  let bgKey = 0, bgN = -1
+  for (const [k, n] of edge) if (n > bgN) { bgN = n; bgKey = k }
+  const br = (bgKey >> 16) & 255, bg = (bgKey >> 8) & 255, bbT = bgKey & 255
+
+  const TOL = 38 // tolerancia RGB del fondo (permite gradientes de luz suaves)
+  const tol2 = TOL * TOL
+  const dist2 = (i) => {
+    const dr = data[i] - br, dg = data[i + 1] - bg, db = data[i + 2] - bbT
+    return dr * dr + dg * dg + db * db
+  }
+
+  // Flood fill desde los bordes: píxeles de fondo CONECTADOS → alpha 0. El
+  // blanco interno del motivo (ej. pétalos de la flor) no se toca porque no
+  // está conectado al borde a través de fondo.
+  const visited = new Uint8Array(W * H)
+  const stack = []
+  const push = (i) => { if (!visited[i] && dist2(i) <= tol2) { visited[i] = 1; stack.push(i) } }
+  for (let y = 0; y < H; y++) { push(y * W); push(y * W + W - 1) }
+  for (let x = 0; x < W; x++) { push(x); push((H - 1) * W + x) }
+  while (stack.length) {
+    const i = stack.pop()
+    const x = i % W, y = (i / W) | 0
+    if (x > 0) push(i - 1)
+    if (x < W - 1) push(i + 1)
+    if (y > 0) push(i - W)
+    if (y < H - 1) push(i + W)
+  }
+
+  for (let i = 0; i < data.length; i += 4) {
+    if (visited[i >> 2]) {
+      data[i + 3] = 0
+    } else {
+      data[i + 3] = 255
+    }
+  }
+  ctx.putImageData(img, 0, 0)
+
+  // Bbox del contenido (alpha > 0), con un pequeño margen.
+  let minX = W, minY = H, maxX = -1, maxY = -1
+  for (let y = 0; y < H; y++) {
+    for (let x = 0; x < W; x++) {
+      if (data[(y * W + x) * 4 + 3] > 0) {
+        if (x < minX) minX = x
+        if (x > maxX) maxX = x
+        if (y < minY) minY = y
+        if (y > maxY) maxY = y
+      }
+    }
+  }
+  if (maxX < 0) return canvas // todo era fondo
+
+  const pad = Math.max(2, Math.round(Math.max(W, H) * 0.015))
+  const x0 = Math.max(0, minX - pad), y0 = Math.max(0, minY - pad)
+  const x1 = Math.min(W, maxX + 1 + pad), y1 = Math.min(H, maxY + 1 + pad)
+  const cut = document.createElement('canvas')
+  cut.width = x1 - x0
+  cut.height = y1 - y0
+  cut.getContext('2d').drawImage(canvas, x0, y0, cut.width, cut.height, 0, 0, cut.width, cut.height)
+  return cut
+}
+
 async function loadArtAsCanvas(url, flip) {
   // Las URLs del arte son /api/... y requieren X-Api-Key — las traemos con
-  // apiFetch (añade el header) y procesamos igual que el backend: quitamos el
-  // fondo blanco (threshold 240) para que el decal sea una estampa real, no un
-  // rectángulo blanco.
+  // apiFetch (añade el header) e aislamos el motivo con isolateSubject para que
+  // el decal sea una estampa real (fondo transparente, recortada), no un
+  // rectángulo del render 2D pegado sobre la prenda.
   const res = await apiFetch(url)
   if (!res.ok) throw new Error(`Arte no disponible (${res.status})`)
   const blob = await res.blob()
@@ -153,25 +237,19 @@ async function loadArtAsCanvas(url, flip) {
   ctx.drawImage(bmp, 0, 0)
   bmp.close?.()
 
-  const img = ctx.getImageData(0, 0, canvas.width, canvas.height)
-  const data = img.data
-  for (let i = 0; i < data.length; i += 4) {
-    const r = data[i], g = data[i + 1], b = data[i + 2]
-    if (r >= 240 && g >= 240 && b >= 240) data[i + 3] = 0
-  }
-  ctx.putImageData(img, 0, 0)
+  const isolated = isolateSubject(canvas)
 
   if (flip) {
     const flipped = document.createElement('canvas')
-    flipped.width = canvas.width
-    flipped.height = canvas.height
+    flipped.width = isolated.width
+    flipped.height = isolated.height
     const fctx = flipped.getContext('2d')
     fctx.translate(flipped.width, 0)
     fctx.scale(-1, 1)
-    fctx.drawImage(canvas, 0, 0)
+    fctx.drawImage(isolated, 0, 0)
     return flipped
   }
-  return canvas
+  return isolated
 }
 
 function makeDecalGeo(side, x, y, z, w, h) {
@@ -222,9 +300,18 @@ function rebuildDecals() {
 
   for (const cfg of configs) {
     const [x, y, z] = zoneCenter(cfg.zone)
+    // El arte se recortó al contenido (ya no es 1:1): escalamos dentro de la
+    // zona respetando su aspect real para no deformar el motivo.
+    const aspect = cfg.tex.width / cfg.tex.height
+    let dw = cfg.zone.w, dh = cfg.zone.h
+    if (aspect > 0) {
+      if (cfg.zone.w / cfg.zone.h > aspect) dh = cfg.zone.h
+      else dh = cfg.zone.w / aspect
+      dw = dh * aspect
+    }
     let geo
     try {
-      geo = makeDecalGeo(cfg.side, x, y, z, cfg.zone.w, cfg.zone.h)
+      geo = makeDecalGeo(cfg.side, x, y, z, dw, dh)
     } catch (e) { continue }
     const mat = makeDecalMaterial(makeCanvasTexture(cfg.tex))
     decalsGroup.add(new THREE.Mesh(geo, mat))

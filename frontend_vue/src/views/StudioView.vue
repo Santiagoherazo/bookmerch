@@ -25,7 +25,7 @@
       <div class="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800 px-5 py-3">
         <div>
           <span class="text-xs uppercase tracking-widest text-amber-300">Diseños recientes</span>
-          <p class="mt-1 text-xs text-zinc-400">Hacé clic en una imagen para usarla en el mockup.</p>
+          <p class="mt-1 text-xs text-zinc-400">Hacé clic en una imagen para verla en el 3D.</p>
         </div>
         <button class="elevated-button px-3 py-1.5 text-xs" @click="store.loadJobs()">Actualizar</button>
       </div>
@@ -160,7 +160,7 @@
                    :style="{ width: designProgress + '%' }"></div>
             </div>
             <p class="mt-1 font-mono text-xs tabular-nums text-zinc-400">
-              {{ designProgress }}% · {{ designElapsed }}
+              {{ designProgress }}% · faltan {{ designRemaining }}
             </p>
           </div>
           <p class="text-xs text-zinc-400">El backend encola el trabajo y la imagen aparece sola acá cuando Flux termine.</p>
@@ -179,48 +179,9 @@
               {{ a.label }}
             </button>
           </div>
-          <div v-if="activeTab === 'Mockup'" class="flex flex-wrap items-center gap-3 border-b border-zinc-800 px-5 py-2">
-            <div class="flex flex-wrap gap-1">
-              <button @click="setSide('front')" title="Frente — usa el front_art del ComplementPlan (F3 B1)"
-                class="rounded-md px-2 py-0.5 text-xs uppercase tracking-widest transition"
-                :class="mockupOpts.side === 'front' ? 'bg-amber-400 text-black' : 'bg-zinc-900 text-zinc-400 hover:text-zinc-200'">
-                Frente
-              </button>
-              <button @click="setSide('back')" title="Reverso — arte completo del diseño"
-                class="rounded-md px-2 py-0.5 text-xs uppercase tracking-widest transition"
-                :class="mockupOpts.side === 'back' ? 'bg-amber-400 text-black' : 'bg-zinc-900 text-zinc-400 hover:text-zinc-200'">
-                Reverso
-              </button>
-            </div>
-            <div v-if="mockupOpts.side === 'back'" class="flex flex-wrap gap-1">
-              <button v-for="pos in allowedPositions" :key="pos.position"
-                @click="setPosition(pos.position)"
-                class="rounded-md px-2 py-0.5 text-xs uppercase tracking-widest transition"
-                :class="mockupOpts.position === pos.position
-                  ? 'bg-amber-400 text-black'
-                  : 'bg-zinc-900 text-zinc-400 hover:text-zinc-200'"
-                :title="`${pos.label} — ${pos.width_cm}×${pos.height_cm} cm @ ${pos.ref_from_neck_cm} cm desde cuello`">
-                {{ pos.label }}
-              </button>
-            </div>
-            <span v-if="store.design?.complement_plan?.front_design" class="max-w-[260px] truncate rounded-full border border-zinc-800 bg-zinc-900 px-2 py-0.5 text-xs text-zinc-400" title="Plan de complementos (F3): arte de frente derivado, independiente del reverso">
-              {{ store.design.complement_plan.front_design.strategy }} ·
-              {{ store.design.complement_plan.wordmark?.text ? `wordmark "${store.design.complement_plan.wordmark.text}"` : '' }}
-              {{ store.design.complement_plan.seal?.text ? `· sello "${store.design.complement_plan.seal.text}"` : '' }}
-            </span>
-            <span class="ml-auto text-xs text-zinc-400">{{ selectedZoneInfo }}</span>
-            <button @click="mockupOpts.mirror = !mockupOpts.mirror; mockupOpts.nonce++"
-              class="rounded-md px-2 py-1 text-xs uppercase tracking-widest transition"
-              :class="mockupOpts.mirror
-                ? 'bg-amber-400 text-black'
-                : 'bg-zinc-900 text-zinc-400 hover:text-zinc-200'"
-              :aria-pressed="mockupOpts.mirror" aria-label="Espejo del estampado (flip vertical)">
-              ↺ Espejo
-            </button>
-          </div>
           <div v-if="activeTab === '3D'" class="bg-gradient-to-br from-zinc-800 via-zinc-900 to-black p-4">
             <ShirtViewer3D :front-url="store.design.front_art_url || store.design.image_url"
-              :back-url="store.design.image_url_back || store.design.image_url"
+              :back-url="store.design.image_url"
               :garment="garment" />
           </div>
           <div v-else class="flex aspect-[3/4] max-h-[70vh] items-center justify-center bg-gradient-to-br from-zinc-800 via-zinc-900 to-black p-6">
@@ -276,9 +237,9 @@
 </template>
 
 <script setup>
-import { computed, ref, reactive, onMounted, watch, nextTick, onUnmounted, defineAsyncComponent } from "vue"
+import { computed, ref, onMounted, watch, nextTick, onUnmounted, defineAsyncComponent } from "vue"
 import { useStudioStore, designPhaseLabel, DESIGN_INFLIGHT } from "../stores/studio"
-import { api } from "../services/api"
+import { fmtRemaining } from "../services/format"
 
 // three.js pesa ~600 KB — solo se baja cuando el usuario abre la pestaña 3D.
 const ShirtViewer3D = defineAsyncComponent(() => import("./../components/ShirtViewer3D.vue"))
@@ -298,11 +259,14 @@ const hasImage = (job) => Boolean(String(job?.image_url || '').trim())
 // El backend expone design.progress, pero en varias fases viene en 0 o null
 // durante minutos (espera en cola, swap de VRAM). Una barra clavada en 0% es
 // indistinguible de "colgado", que es justo la sensación que había que eliminar.
-// Por eso: piso no-cero mientras se pollée + reloj de elapsed, para que siempre
-// haya una señal de vida aunque el backend no reporte avance.
+// Por eso: piso no-cero mientras se pollée + cuenta regresiva, para que siempre
+// haya una señal de vida aunque el backend no reporte avance. La cuenta
+// regresiva (no el elapsed) es lo que el usuario pidió: "faltan ~18 min" da
+// contexto de espera; "ya lleva 2 min" no dice si falta poco o mucho.
 const pollStart = ref(Date.now())
 const tick = ref(Date.now())
 let timer = null
+const DESIGN_DEADLINE_MS = 20 * 60 * 1000 // mismo techo que store.pollDesign()
 watch(() => store.designPolling, (on) => {
   if (on) {
     pollStart.value = Date.now()
@@ -320,73 +284,20 @@ const designProgress = computed(() => {
   // que la barra exista y se mueva. El 99 se reserva para el estado real casi listo.
   return store.designPolling ? 8 : 0
 })
-const designElapsed = computed(() => {
+const designRemaining = computed(() => {
   void tick.value //dependency: recalcula cada segundo
-  const s = Math.round((tick.value - pollStart.value) / 1000)
-  return s >= 60 ? `${Math.floor(s / 60)} min ${s % 60}s` : `${s}s`
-})
-
-// ── F3: preview de mockup por posición + espejo ─────────────────────────────
-const mockupOpts = reactive({ position: 'center_chest', mirror: false, side: 'back', nonce: 0 })
-const positionsCatalog = ref([])
-
-onMounted(async () => {
-  try { positionsCatalog.value = (await api.designPositions()).positions || [] } catch { /* si no llega el catálogo, seguimos con defaults */ }
+  return fmtRemaining(pollStart.value + DESIGN_DEADLINE_MS - tick.value)
 })
 
 const garment = computed(() => store.design?.garment_type || store.design?.garment || 'tshirt')
 
-const allowedPositions = computed(() => {
-  if (!positionsCatalog.value.length) return [
-    { position: 'center_chest', label: 'Centro', width_cm: 30, height_cm: 30, ref_from_neck_cm: 8 },
-    { position: 'left_chest', label: 'Pecho izq', width_cm: 8, height_cm: 8, ref_from_neck_cm: 6 },
-    { position: 'full_back', label: 'Espalda', width_cm: 35, height_cm: 45, ref_from_neck_cm: 5 },
-  ]
-  return positionsCatalog.value.filter((p) => (p.allowed_garments || []).includes(garment.value))
-})
-
-const selectedZoneInfo = computed(() => {
-  const p = positionsCatalog.value.find((x) => x.position === mockupOpts.position)
-  if (!p) return ''
-  return `${p.width_cm}×${p.height_cm} cm @ ${p.ref_from_neck_cm} cm del cuello${mockupOpts.mirror ? ' · espejo' : ''}`
-})
-
-const setPosition = (pos) => {
-  mockupOpts.position = pos
-  mockupOpts.nonce++
-}
-
-const setSide = (side) => {
-  if (mockupOpts.side === side) return
-  mockupOpts.side = side
-  mockupOpts.nonce++
-}
-
-watch(garment, () => {
-  const first = allowedPositions.value[0]
-  if (first && !allowedPositions.value.some((p) => p.position === mockupOpts.position)) {
-    mockupOpts.position = first.position
-  }
-  mockupOpts.nonce++
-})
-
+// ── El diseño se ve SOLO en 3D (lo que ves es lo que se estampa); los otros
+// assets son formatos técnicos de impresión, no vistas previas 2D.
 const assets = computed(() => {
   const d = store.design
   if (!d) return []
   return [
     { label: '3D', url: null },
-    { label: 'Frente', url: d.front_art_url || d.image_url },
-    { label: 'Reverso', url: d.image_url_back },
-    { label: 'Mockup', url: d.id
-        ? api.designMockupUrl(d.id, garment.value, '1A1A1A', {
-            position: mockupOpts.position,
-            mirror: mockupOpts.mirror,
-            side: mockupOpts.side,
-            size: 1200,
-            nonce: mockupOpts.nonce,
-          })
-        : '' },
-    { label: 'Compuesto', url: d.composed_url },
     { label: 'Print SVG', url: d.print_svg_url },
     { label: 'Asset impresión', url: d.print_asset_url },
     { label: 'Perfil color', url: d.color_profile_svg_url },

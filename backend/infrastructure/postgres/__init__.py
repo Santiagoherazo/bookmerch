@@ -753,6 +753,20 @@ class PostgresDesignRepository(DesignRepository):
             )
             await s.commit()
 
+    async def update_result_print_asset_async(self, design_id: str, print_asset_url: str) -> None:
+        # vXX con/sin fondo: persistir SOLO print_asset_url sin tocar status ni
+        # progress (mismo patrón que update_result_back_async).
+        async with get_session() as s:
+            await s.execute(
+                update(DesignRow).where(DesignRow.id == design_id).values(
+                    print_asset_url=print_asset_url,
+                )
+            )
+            await s.commit()
+
+    def update_result_print_asset(self, design_id: str, print_asset_url: str) -> None:
+        _run_sync_worker(self.update_result_print_asset_async(design_id, print_asset_url))
+
     async def update_error_async(self, design_id: str, error: str) -> None:
         async with get_session() as s:
             await s.execute(

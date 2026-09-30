@@ -180,8 +180,8 @@ export const useStudioStore = defineStore('studio', {
       // trabajo legítimamente largo tiene que seguir mostrando avance; si de
       // verdad se traba, el backend lo marca como error y lo vemos abajo.
       const deadline = Date.now() + 45 * 60 * 1000
-      const elapsed = () => {
-        const s = Math.round((Date.now() - started) / 1000)
+      const remaining = () => {
+        const s = Math.max(0, Math.round((deadline - Date.now()) / 1000))
         return s >= 60 ? `${Math.floor(s / 60)} min ${s % 60}s` : `${s}s`
       }
       try {
@@ -191,7 +191,7 @@ export const useStudioStore = defineStore('studio', {
           const s = await api.getBookStatus(bid)
           this.seedingStatus = s.status
           this.seedingProgress = s.progress ?? 0
-          this.seedingMessage = `${bookStatusLabel(s.status, s.progress)} · ${elapsed()}`
+          this.seedingMessage = `${bookStatusLabel(s.status, s.progress)} · faltan ~${remaining()}`
           if (s.ideas?.length) {
             this.ideas = s.ideas
             const secs = Math.round((Date.now() - started) / 1000)
@@ -209,7 +209,7 @@ export const useStudioStore = defineStore('studio', {
         }
         const final = await api.getBookStatus(bid)
         this.ideas = final.ideas || []
-        this.seedingMessage = `Sigue trabajando (${elapsed()}). Podés seguir con la biblioteca.`
+        this.seedingMessage = `Sigue trabajando (faltan ~${remaining()}). Podés seguir con la biblioteca.`
         return r
       } catch (e) { this.error = humanError(e) }
       finally { this.seeding = false }
@@ -460,6 +460,10 @@ export const useStudioStore = defineStore('studio', {
       try {
         const r = await api.moreIdeas(bid, opts)
         const deadline = Date.now() + 10 * 60 * 1000
+        const remaining = () => {
+          const s = Math.max(0, Math.round((deadline - Date.now()) / 1000))
+          return s >= 60 ? `${Math.floor(s / 60)} min ${s % 60}s` : `${s}s`
+        }
         const before = this.ideas.length
         while (Date.now() < deadline) {
           await new Promise((res) => setTimeout(res, 5000))
@@ -473,7 +477,7 @@ export const useStudioStore = defineStore('studio', {
             return r
           }
           if (s.ideas?.length) this.ideas = s.ideas
-          this.seedingMessage = bookStatusLabel(s.status, s.progress)
+          this.seedingMessage = `${bookStatusLabel(s.status, s.progress)} · faltan ~${remaining()}`
           if (s.ideas?.length && ['done', 'error', 'failed'].includes(s.status)) {
             this.seedingMessage = `Análisis terminado — ${s.ideas.length} ideas`
             return r
@@ -498,6 +502,10 @@ export const useStudioStore = defineStore('studio', {
       try {
         const r = await api.generateVariations(bid, ideaIndex, n)
         const deadline = Date.now() + 8 * 60 * 1000
+        const remaining = () => {
+          const s = Math.max(0, Math.round((deadline - Date.now()) / 1000))
+          return s >= 60 ? `${Math.floor(s / 60)} min ${s % 60}s` : `${s}s`
+        }
         while (Date.now() < deadline) {
           await new Promise((res) => setTimeout(res, 5000))
           const s = await api.getBookStatus(bid)
@@ -510,7 +518,7 @@ export const useStudioStore = defineStore('studio', {
             this.seedingMessage = `¡${newOnes.length} variaciones listas en ${secs}s!`
             return r
           }
-          this.seedingMessage = bookStatusLabel(s.status, s.progress)
+          this.seedingMessage = `${bookStatusLabel(s.status, s.progress)} · faltan ~${remaining()}`
         }
         this.error = 'Las variaciones tardan demasiado. Revisá la biblioteca.'
         return r

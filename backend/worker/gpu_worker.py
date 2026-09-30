@@ -1784,6 +1784,36 @@ async def handle_generate(job, c) -> None:
             except Exception as e_back:
                 L.warn(f"Compositor MADWAYS falló (no crítico): {e_back} — continuando sin mockup")
 
+        # ── Paso 4-E.5: versión SIN FONDO (PNG transparente) ─────────────
+        # El render crudo (image_url) es la versión "con fondo" para aprobación;
+        # el asset de impresión sin fondo (print_asset_url) se generaba recién
+        # al aprobar. Ahora se genera acá, tras el compositor, para que desde
+        # la generación existan AMBAS versiones (con y sin fondo).
+        with L.step("version_sin_fondo"):
+            try:
+                from core.use_cases.background_removal import remove_background_ai
+                flux_bytes = flux_path.read_bytes()
+                nobg_bytes = await asyncio.get_running_loop().run_in_executor(
+                    None, lambda: remove_background_ai(flux_bytes)
+                )
+                nobg_fname = f"{design_id}/artwork_nobg_{design_id[:12]}.png"
+                (_design_dir / f"artwork_nobg_{design_id[:12]}.png").write_bytes(nobg_bytes)
+                try:
+                    c.storage.save_bytes(nobg_fname, nobg_bytes, content_type="image/png")
+                except Exception:
+                    pass
+                _update_asset = getattr(c.design_repo, "update_result_print_asset", None)
+                if _update_asset and callable(_update_asset):
+                    _update_asset(design_id, nobg_fname)
+                else:
+                    _cur = c.design_repo.find_by_id(design_id) if hasattr(c.design_repo, "find_by_id") else None
+                    _upd_c = getattr(c.design_repo, "update_result_composed", None)
+                    if _upd_c and callable(_upd_c):
+                        _upd_c(design_id, getattr(_cur, "composed_url", "") or "", nobg_fname)
+                L.ok(f"Versión sin fondo OK — {len(nobg_bytes)//1024}KB → {nobg_fname}")
+            except Exception as e_nobg:
+                L.warn(f"Versión sin fondo falló (no crítico): {e_nobg}")
+
         # ── Paso 4-F: asegurar estado AWAITING_APPROVAL (fix auditoría) ────
         # update_result (Paso 3) ya puso AWAITING_APPROVAL/100 tras el render
         # Flux, pero el paso madways_compositor lo pisa con GENERATING/95 →

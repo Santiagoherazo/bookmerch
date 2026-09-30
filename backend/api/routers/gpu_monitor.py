@@ -194,6 +194,9 @@ async def get_queue_status(c: Container = Depends(get_container)):
                     "design_id": d.get("design_id"),
                     "book_id":   d.get("book_id"),
                     "status":    "processing",
+                    # v76: inicio real del job (lo marca dequeue). El frontend
+                    # arma la cuenta regresiva con started_at + deadline del tipo.
+                    "started_at": d.get("started_at") or "",
                 }
                 # Enriquecer con el progreso del design si existe
                 if d.get("design_id"):

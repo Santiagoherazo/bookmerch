@@ -111,6 +111,12 @@ class DesignRepository(ABC):
         color_profile_data:    dict,
     ) -> None: ...
 
+    # vXX con/sin fondo: persistir solo print_asset_url (asset transparente),
+    # sin tocar composed_url ni compositor_meta (a diferencia de
+    # update_result_composed). Lo usa el worker tras generar el PNG sin fondo.
+    def update_result_print_asset(self, design_id: str, print_asset_url: str) -> None: ...
+    async def update_result_print_asset_async(self, design_id: str, print_asset_url: str) -> None: ...
+
 
 class GpuJobRepository(ABC):
     @abstractmethod

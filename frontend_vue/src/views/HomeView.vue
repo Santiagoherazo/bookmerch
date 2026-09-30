@@ -176,14 +176,14 @@
               <span class="text-zinc-400">Proceso en curso</span>
               <span class="inline-flex size-1.5 animate-pulse rounded-full" :class="store.gpuQueue?.active ? 'bg-amber-400' : 'bg-zinc-700'"></span>
             </div>
-            <!-- v73.5 — Proceso activo con CRONÓMETRO REAL (elapsed desde el 1er tick del active.id) + barra SOLO si el gateway manda progress — nunca % inventado -->
+            <!-- v76 — Proceso activo con CUENTA REGRESIVA (faltan ~X min, started_at del job) + barra SOLO si el gateway manda progress — nunca % inventado -->
             <p class="truncate text-sm" :class="store.gpuQueue?.active ? 'text-amber-300' : 'text-zinc-400'">
               {{ store.gpuQueue?.active ? displayJob(store.gpuQueue.active) : 'Ninguno — cola GW libre' }}
             </p>
             <div v-if="store.gpuQueue?.active" class="space-y-1.5 pt-1">
               <div class="flex items-center justify-between text-xs">
-                <span class="text-zinc-400">En curso desde hace</span>
-                <span class="tabular-nums font-semibold text-amber-300">{{ elapsed }}</span>
+                <span class="text-zinc-400">Faltan aprox.</span>
+                <span class="tabular-nums font-semibold text-amber-300">{{ jobRemaining || '…' }}</span>
               </div>
               <div v-if="store.gpuQueue.active.progress != null" class="h-1.5 overflow-hidden rounded-full bg-zinc-800">
                 <div class="h-full rounded-full bg-gradient-to-r from-amber-400 to-orange-400"
@@ -210,7 +210,7 @@
   </Teleport>
 </template>
 <script setup>
-import { onMounted, onUnmounted, ref } from "vue"
+import { computed, onMounted, onUnmounted, ref } from "vue"
 import { useRouter } from "vue-router"
 import { useStudioStore } from "../stores/studio"
 const store = useStudioStore(), router = useRouter()
@@ -224,8 +224,49 @@ const displayJob = (j) => {
   return `#${(j?.sequence ?? '').toString().slice(0, 6) || ''} ${label} — ${desc}`.trim()
 }
 
+// ── Cuenta regresiva del proceso activo ────────────────────────────────────
+// v76: el popup mostraba un cronómetro de "cuánto lleva" (elapsed) y además
+// los helpers time()/elapsed ni siquiera estaban definidos aquí (undefined en
+// pantalla). El usuario pidió que CUALQUIER contador sea regresivo: "faltan
+// ~X min". El deadline real depende del tipo de job y ya vive en el frontend
+// (seedIdeas=45min, generate=20min, moreIdeas=10min, variations=8min), así
+// que se reusa esa misma fuente en vez de inventar otra.
+const JOB_DEADLINE_MS = {
+  analyze:    45 * 60 * 1000,
+  generate:   20 * 60 * 1000,
+  more_ideas: 10 * 60 * 1000,
+  variations:  8 * 60 * 1000,
+}
+const countdown = ref(Date.now())
+let cdTimer = null
+const jobRemaining = computed(() => {
+  void countdown.value //recalcula cada segundo mientras haya timer
+  const active = store.gpuQueue?.active
+  if (!active?.started_at) return ''
+  const started = new Date(active.started_at).getTime()
+  if (Number.isNaN(started)) return ''
+  const deadline = started + (JOB_DEADLINE_MS[active.job_type] ?? 20 * 60 * 1000)
+  const s = Math.max(0, Math.round((deadline - Date.now()) / 1000))
+  return s >= 60 ? `~${Math.floor(s / 60)} min ${s % 60}s` : `${s}s`
+})
+const time = (iso) => {
+  const d = new Date(iso)
+  return Number.isNaN(d.getTime()) ? '' : d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+}
+function startCountdown() {
+  if (cdTimer) clearInterval(cdTimer)
+  cdTimer = setInterval(() => { countdown.value = Date.now() }, 1000)
+}
+
 const refreshSystem = async () => { switching.value = false; await store.loadSystemStatus().catch(() => {}) }
-const refreshQueue = async () => { await store.loadGpuQueue() }
+const refreshQueue = async () => {
+  await store.loadGpuQueue()
+  if (store.gpuQueue?.active?.started_at) {
+    if (!cdTimer) startCountdown()
+  } else if (cdTimer) {
+    clearInterval(cdTimer); cdTimer = null
+  }
+}
 const switchMode = async (mode) => {
   switching.value = true
   try { await store.switchLlmMode(mode) } catch { /* error en store.error */ }
@@ -245,5 +286,5 @@ onMounted(() => {
   refreshQueue()
   timer = setInterval(() => { refreshSystem(); refreshQueue() }, 15000)
 })
-onUnmounted(() => clearInterval(timer))
+onUnmounted(() => { clearInterval(timer); if (cdTimer) clearInterval(cdTimer) })
 </script>

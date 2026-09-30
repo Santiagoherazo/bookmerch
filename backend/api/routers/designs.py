@@ -404,13 +404,31 @@ async def approve_design(design_id: str, c: Container = Depends(get_container)):
         raise HTTPException(status_code=404, detail="Archivo de imagen no encontrado")
 
     img_bytes = src_path.read_bytes()
-    # rembg es CPU-bound y puede tardar 1-3s — no bloquear el event loop
-    print_ready_bytes = await asyncio.to_thread(remove_background_ai, img_bytes)
 
-    print_asset_fname = f"{design_id}/print_ready_{design_id[:12]}.png"
-    print_asset_path = outputs_resolved / print_asset_fname
-    print_asset_path.parent.mkdir(parents=True, exist_ok=True)
-    print_asset_path.write_bytes(print_ready_bytes)
+    # vXX con/sin fondo: si el worker ya generó la versión sin fondo
+    # (print_asset_url), reutilizarla en lugar de volver a segmentar.
+    # El worker corre remove_background_ai tras Flux; acá validamos que el
+    # archivo exista y sea distinto del render crudo (por imagen_url).
+    existing_asset = None
+    if design.print_asset_url:
+        maybe = (outputs_resolved / design.print_asset_url).resolve()
+        if (
+            maybe.is_relative_to(outputs_resolved)
+            and maybe.exists()
+            and design.print_asset_url != design.image_url
+        ):
+            existing_asset = maybe
+
+    if existing_asset is not None:
+        print_ready_bytes = existing_asset.read_bytes()
+        print_asset_fname = design.print_asset_url
+    else:
+        # rembg es CPU-bound y puede tardar 1-3s — no bloquear el event loop
+        print_ready_bytes = await asyncio.to_thread(remove_background_ai, img_bytes)
+        print_asset_fname = f"{design_id}/print_ready_{design_id[:12]}.png"
+        print_asset_path = outputs_resolved / print_asset_fname
+        print_asset_path.parent.mkdir(parents=True, exist_ok=True)
+        print_asset_path.write_bytes(print_ready_bytes)
 
     await c.design_repo.approve_async(design_id, print_asset_url=print_asset_fname)
 

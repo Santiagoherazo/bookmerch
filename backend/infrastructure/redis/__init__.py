@@ -60,6 +60,11 @@ def _get_logger():
 
 # ── Clientes Redis ────────────────────────────────────────────────────────
 
+def _now_iso() -> str:
+    """Marca temporal ISO utc usada para cuentas regresivas (started_at de jobs)."""
+    return datetime.datetime.now(datetime.timezone.utc).isoformat()
+
+
 def _make_async_redis(url: str) -> redis_async.Redis:
     """
     Cliente Redis ASYNC — usado por los puertos que se llaman desde
@@ -560,6 +565,18 @@ class RedisDesignRepository(DesignRepository):
         d.narrative = narrative
         self.save(d)
 
+    def update_result_print_asset(self, design_id: str, print_asset_url: str) -> None:
+        """Persiste SOLO print_asset_url (PNG sin fondo) sin tocar composed_url
+        ni compositor_meta (a diferencia de update_result_composed)."""
+        d = self.find_by_id(design_id)
+        if not d:
+            return
+        d.print_asset_url = print_asset_url
+        self.save(d)
+
+    async def update_result_print_asset_async(self, design_id: str, print_asset_url: str) -> None:
+        self.update_result_print_asset(design_id, print_asset_url)
+
     async def update_result_narrative_async(self, design_id: str, narrative: dict) -> None:
         self.update_result_narrative(design_id, narrative)
 
@@ -649,6 +666,12 @@ class RedisGpuJobRepository(GpuJobRepository):
             return
         d = json.loads(raw)
         d["status"] = status
+        # v76: el inicio del procesamiento se marca una sola vez para que el
+        # frontend pueda mostrar una cuenta regresiva real (deadline = started_at
+        # + deadline del tipo). Sin esto el "Proceso en curso" del Home solo podía
+        # ser un cronómetro de elapsed, que es justo lo que se pidió reemplazar.
+        if status == "processing" and not d.get("started_at"):
+            d["started_at"] = _now_iso()
         if ttl_seconds:
             await self._r.set(f"{self.JOB_PREFIX}{job_id}", json.dumps(d), ex=ttl_seconds)
         else:

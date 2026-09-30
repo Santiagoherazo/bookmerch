@@ -184,7 +184,7 @@
         <div v-if="uploading" class="mt-3">
           <div class="flex items-baseline justify-between text-xs text-zinc-400">
             <span>{{ upDone ? 'Analizando en el servidor (puede tardar ~1–3 min)' : (upPct >= 100 ? 'Subida completa, analizando…' : 'Subiendo archivo') }}</span>
-            <span class="tabular-nums">{{ upPct }}% · {{ upElapsed }}</span>
+            <span class="tabular-nums">{{ upPct }}% · faltan {{ upRemaining }}</span>
           </div>
           <div class="mt-1 h-2 overflow-hidden rounded bg-zinc-800">
             <div
@@ -343,11 +343,12 @@ const upPct = ref(0)
 const upDone = ref(false)
 const upStart = ref(Date.now())
 const tick = ref(Date.now())
+const UPLOAD_DEADLINE_MS = 15 * 60 * 1000 // techo generoso: bytes + extracción texto + LLM del doc técnico
 let timer = null
-const upElapsed = computed(() => {
+const upRemaining = computed(() => {
   void tick.value
-  const s = Math.round((tick.value - upStart.value) / 1000)
-  return s >= 60 ? `${Math.floor(s / 60)} min ${s % 60}s` : `${s}s`
+  const s = Math.max(0, Math.round((upStart.value + UPLOAD_DEADLINE_MS - tick.value) / 1000))
+  return s >= 60 ? `~${Math.floor(s / 60)} min ${s % 60}s` : `${s}s`
 })
 const sourceOpen = ref({})
 const sourceText = ref({})
