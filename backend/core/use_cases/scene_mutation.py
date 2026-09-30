@@ -69,8 +69,12 @@ class MutateSceneUseCase:
         return meta.get("scene")
 
     async def execute_async(self, design_id: str,
-                            deltas: list[dict]) -> dict:
+                            deltas: list[dict],
+                            source: str = "manual") -> dict:
         """Aplica `deltas` (dict con op/payload/reason) al grafo del diseño.
+
+        `source` dice quién decidió ("agente" o "manual") y viaja al canal en
+        vivo para que la persona pueda distinguir de quién es cada cambio.
 
         Devuelve el grafo resultante. Lanza ValueError si el diseño no existe o
         no tiene grafo todavía.
@@ -110,9 +114,24 @@ class MutateSceneUseCase:
         # Persistir ANTES de publicar: el canvas nunca debe ver un estado que el
         # servidor no haya guardado.
         await self._save_scene(design_id, out)
+
+        # Cada delta lleva su motivo al canal, para que el creator vea qué hizo
+        # cada actor y por qué. Sin esto la IA sería una caja negra editable.
+        notes = [
+            {
+                "source": source,
+                "op": d.get("op"),
+                "layer": (d.get("payload") or {}).get("id"),
+                "reason": (d.get("reason") or "").strip()[:180],
+            }
+            for d in applied
+        ]
         try:
+            self._live.publish(design_id, out, status="live", done=False, notes=notes)
+        except TypeError:
+            # Puerto viejo sin `notes`: el copiloto degrada, no rompe.
             self._live.publish(design_id, out, status="live", done=False)
         except Exception as e:
             log.warning("no se pudo publicar la escena mutada: %s", e)
 
-        return {"scene": out, "applied": applied}
+        return {"scene": out, "applied": applied, "notes": notes}

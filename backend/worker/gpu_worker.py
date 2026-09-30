@@ -2127,7 +2127,8 @@ async def handle_generate(job, c) -> None:
                         if not _deltas:
                             L.ok(f"Agente pase {_i + 1}: la composición ya está bien — sin cambios")
                             break
-                        _res = await c.mutate_scene.execute_async(design_id, _deltas)
+                        _res = await c.mutate_scene.execute_async(
+                            design_id, _deltas, source="agente")
                         # Si no refrescáramos scene_json, el publish de cierre
                         # (done=True, más abajo) republicaría el grafo viejo y
                         # el canvas vería los ajustes del agente desaparecer.

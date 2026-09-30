@@ -1064,15 +1064,23 @@ class RedisLiveScenePort:
         return f"bookmerch:live:{design_id}"
 
     def publish(self, design_id: str, scene: Optional[dict],
-                status: str = "", done: bool = False) -> None:
+                status: str = "", done: bool = False,
+                notes: Optional[list] = None) -> None:
         """Publica el estado actual del diseño. `done` marca el cierre para que
-        la SSE sepa que puede terminar."""
+        la SSE sepa que puede terminar.
+
+        `notes` son las decisiones que acabaron de aplicarse (actor, capa y
+        motivo). Viajan con el payload para que la persona vea *por qué* la IA
+        movió algo, no sólo que se movió: sin eso no hay copiloto, hay magia.
+        """
         payload = {
             "scene":  scene,
             "status": status,
             "done":   bool(done),
             "ts":     time.time(),
         }
+        if notes:
+            payload["notes"] = notes
         try:
             self._r.set(self._key(design_id), json.dumps(payload), ex=self.TTL)
         except Exception as e:

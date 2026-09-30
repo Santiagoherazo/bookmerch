@@ -98,6 +98,8 @@ export const useStudioStore = defineStore('studio', {
     design: null,
     designPolling: false,
     designError: '',
+    // F2: bitácora de quién cambió qué y por qué (agente o arrastre manual).
+    agentLog: [],
     error: '',
     // EJ-7: sistema / cola / docencia / knowledge
     system: null,
@@ -452,10 +454,23 @@ export const useStudioStore = defineStore('studio', {
         if (r?.scene && this.design?.id === designId) {
           this.design = { ...this.design, scene: r.scene }
         }
+        // Mismo feed que el SSE: un cambio manual también queda anotado con su
+        // motivo, así se puede ver la secuencia completa de decisiones.
+        if (r?.notes?.length) this._pushAgentNotes(r.notes, designId)
         return r
       } catch (e) {
         this.designError = humanError(e)
         return null
+      }
+    },
+
+    // F2: las notas llegan por SSE (agente) o por la respuesta (arrastre).
+    // Un solo acumulador para las dos, con tope para no crecer sin fin.
+    _pushAgentNotes(notes, designId) {
+      if (this.design?.id !== designId) return
+      for (const n of notes) this.agentLog.push({ ...n, ts: Date.now() / 1000 })
+      if (this.agentLog.length > 30) {
+        this.agentLog.splice(0, this.agentLog.length - 30)
       }
     },
 
@@ -474,6 +489,10 @@ export const useStudioStore = defineStore('studio', {
           if (payload?.scene && this.design?.id === designId) {
             this.design = { ...this.design, scene: payload.scene }
           }
+          // F2: el canal trae el porqué de cada cambio. Un copiloto que mueve
+          // cosas sin explicar no es un copiloto, así que cada nota se muestra
+          // junto al canvas.
+          if (payload?.notes?.length) this._pushAgentNotes(payload.notes, designId)
           if (payload?.done) this.stopLiveScene()
         }
         es.onerror = () => this.stopLiveScene()
@@ -615,7 +634,7 @@ export const useStudioStore = defineStore('studio', {
     },
 
     async viewDesign(designId) {
-      this.error = ''; this.designError = ''
+      this.error = ''; this.designError = ''; this.agentLog = []
       try {
         this.design = await api.getDesignDetail(designId)
         return this.design

@@ -406,13 +406,17 @@ async def mutate_scene(design_id: str, req: MutateSceneRequest,
     así el grafo del servidor nunca difiere de lo que se ve en pantalla.
     """
     try:
-        r = await c.mutate_scene.execute_async(design_id, req.deltas)
+        r = await c.mutate_scene.execute_async(design_id, req.deltas, source="manual")
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e))
     return {
         "design_id": design_id,
         "scene":     _scene_for_api({"scene": r["scene"]}, design_id),
         "applied":   r["applied"],
+        # Las notas vuelven por la respuesta además de ir por SSE: si el
+        # arrastre ocurre con el stream ya cerrado (diseño terminado), el
+        # cliente igual tiene que poder mostrar quién cambió qué y por qué.
+        "notes":     r.get("notes") or [],
     }
 
 

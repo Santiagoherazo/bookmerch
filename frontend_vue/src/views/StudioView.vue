@@ -203,6 +203,20 @@
                 {{ (store.design.scene?.layers || []).length }} capas ·
                 arrastrá una capa para ajustarla.
               </p>
+              <!-- Bitácora del copiloto: la IA y vos escriben en el mismo
+                   grafo, así que tiene que quedar claro quién tocó qué y con
+                   qué motivo. Sin esto el ajuste automático parece un fallo. -->
+              <ul v-if="store.agentLog.length" class="mt-4 space-y-1.5 text-left">
+                <li v-for="(n, i) in store.agentLog.slice().reverse()" :key="i"
+                  class="flex items-start gap-2 rounded border border-white/5 bg-zinc-900/60 px-2.5 py-1.5 text-[11px]">
+                  <span :class="n.source === 'agente' ? 'text-sky-300' : 'text-amber-200'"
+                    class="shrink-0 font-semibold uppercase tracking-wider">
+                    {{ n.source === 'agente' ? 'IA' : 'vos' }}
+                  </span>
+                  <span class="text-zinc-400">{{ n.layer || 'composición' }}</span>
+                  <span class="text-zinc-300">{{ n.reason }}</span>
+                </li>
+              </ul>
             </div>
           </div>
           <div v-else class="flex aspect-[3/4] max-h-[70vh] items-center justify-center bg-gradient-to-br from-zinc-800 via-zinc-900 to-black p-6">
