@@ -1560,6 +1560,52 @@ async def handle_generate(job, c) -> None:
                         except Exception:
                             pass
 
+                # ── Fase 2B: elementos gráficos extra, cada uno con su
+                # propio lienzo Flux, en la misma paleta que el arte central.
+                graphic_assets: list[dict] = []
+                if plan and getattr(plan, "graphic_elements", None):
+                    for _i, _el in enumerate(plan.graphic_elements[:3], start=1):
+                        try:
+                            # El estilo/paleta se inyecta para que el extra no
+                            # salga de otra paleta (ni en gris).
+                            _el_prompt = _el.prompt
+                            if _color_directive:
+                                _el_prompt = f"{_el_prompt} {_color_directive}"
+                            _fname_el = await c.flux.generate(
+                                prompt     = _el_prompt,
+                                negative   = negative,
+                                width      = job.width,
+                                height     = job.height,
+                                design_dir = _design_dir,
+                            )
+                            _el_cand = _Path(_fname_el) if _Path(_fname_el).is_absolute() else _Path(
+                                _outputs_dir, _fname_el
+                            )
+                            if not _el_cand.exists():
+                                continue
+                            # Sin fondo: los extras se pegan sobre el arte, no
+                            # deben traer su propio rectángulo blanco.
+                            from core.use_cases.background_removal import remove_background_ai
+                            _el_bytes = await asyncio.get_running_loop().run_in_executor(
+                                None, lambda _b=_el_cand.read_bytes(): remove_background_ai(_b),
+                            )
+                            _el_name = f"graphic_{_i}_{_el.role.value}_{_did_short_c}.png"
+                            _el_path = _design_dir / _el_name
+                            _el_path.write_bytes(_el_bytes)
+                            try:
+                                c.storage.save_bytes(
+                                    f"{design_id}/{_el_name}", _el_bytes, content_type="image/png",
+                                )
+                            except Exception:
+                                pass
+                            graphic_assets.append({
+                                "role": _el.role.value, "side": _el.side.value,
+                                "scale": _el.scale, "path": str(_el_path),
+                                "filename": _el_name, "caption": _el.caption,
+                            })
+                        except Exception as _ele:
+                            L.warn(f"graphic_elements[{_i}] ({_el.role.value}) falló: {_ele}")
+
                 _update_cp = getattr(c.design_repo, "update_result_complement", None)
                 if _update_cp and callable(_update_cp):
                     _update_cp(
@@ -1573,8 +1619,15 @@ async def handle_generate(job, c) -> None:
                     f"front_art={'yes' if front_art_path else 'no'} "
                     f"wordmark={bool(plan and plan.wordmark and plan.wordmark.text)} "
                     f"seal={bool(plan and plan.seal and plan.seal.text)} "
-                    f"copy={bool(plan and plan.body_copy)}"
+                    f"copy={bool(plan and plan.body_copy)} "
+                    f"graphics={len(graphic_assets)}"
                 )
+                if graphic_assets:
+                    for _ga in graphic_assets:
+                        L.info(
+                            f"  ↳ graphic {_ga['role']} ({_ga['side']}, "
+                            f"scale={_ga['scale']:.2f}) → {_ga['filename']}"
+                        )
             except Exception as e_cp2:
                 L.warn(f"complement_plan falló (no crítico) — reverso usa arte completo: {e_cp2}")
 
@@ -1598,6 +1651,7 @@ async def handle_generate(job, c) -> None:
                             generate_print_asset  = True,
                             learned_style         = learned_style,
                             complement_plan       = plan_for_meta,
+                            graphic_assets        = graphic_assets,
                             side                  = "back",
                         )
                     )

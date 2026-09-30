@@ -105,6 +105,7 @@ class LayerCompositor:
         generate_print_asset: bool = True,
         learned_style: dict | None = None,
         complement_plan: dict | None = None,
+        graphic_assets: list[dict] | None = None,
         side: str = "back",
     ) -> CompositorResult:
 
@@ -184,6 +185,20 @@ class LayerCompositor:
             )
             if comp_layer is not None:
                 layers_applied.append("complements")
+
+        # ── Fase 2B: elementos gráficos extra generados aparte ──────────────
+        # Cada uno es un PNG con alfa ya generado por Flux; el compositor solo
+        # decide dónde va según su role.
+        if graphic_assets:
+            _els_for_side = [
+                _ga for _ga in graphic_assets
+                if str(_ga.get("side", "back")) in (side, "both")
+            ]
+            if _els_for_side:
+                _ga_applied, canvas = self._place_graphic_elements(
+                    canvas, _els_for_side, target_size, blueprint=blueprint,
+                )
+                layers_applied.extend(_ga_applied)
 
         # ── Exportar ───────────────────────────────────────────────────────
         return CompositorResult(
@@ -1516,6 +1531,103 @@ class LayerCompositor:
             draw.line([(px, line_y), (min(px + dash, bb[2]), line_y)],
                       fill=color, width=max(1, int(size * 0.002)))
             px += dash + gap
+
+    # ══════════════════════════════════════════════════════════════════════
+    #  ELEMENTOS GRÁFICOS (Fase 2B) — imágenes extra generadas con Flux
+    # ══════════════════════════════════════════════════════════════════════
+
+    def _place_graphic_elements(
+        self, canvas: Image.Image, elements: list, size: int, blueprint = None,
+    ) -> tuple[list[str], Image.Image]:
+        """
+        Compone los elementos gráficos adicionales que se generaron aparte
+        (emblema, motivo, filete, ornamento) sobre el canvas del arte.
+
+        `elements` es una lista de dicts con:
+            role   : 'badge' | 'motif' | 'border' | 'corner'
+            scale  : fracción del ancho del print zone
+            path   : Path al PNG generado (con alfa)
+
+        Cada rol tiene una posición fija y una escala; el LLM decide QUÉ
+        generar, no dónde. Los elementos llegan ya sin fondo (RGBA).
+
+        Devuelve (roles_aplicados, canvas).
+        """
+        if not elements:
+            return [], canvas
+
+        # Tinta del filete: se deriva del blueprint igual que el texto, para
+        # que el marco tenga contraste real sobre el arte en vez de una tinta
+        # crema que desaparece sobre fondos claros.
+        try:
+            is_dark = blueprint is not None and blueprint.visual_tone in dark_tones
+        except AttributeError:
+            is_dark = True
+        frame_ink = (238, 236, 222, 235) if is_dark else (20, 20, 20, 235)
+
+        # Print zone: deja aire para que los elementos no toquen el borde.
+        margin = int(size * 0.06)
+        zone_w = size - margin * 2
+        applied: list[str] = []
+        result = canvas
+
+        for el in elements:
+            path = el.get("path")
+            if not path:
+                continue
+            p = Path(path)
+            if not p.exists():
+                continue
+
+            role    = str(el.get("role", "badge")).lower()
+            scale   = float(el.get("scale", 0.22) or 0.22)
+            el_size = max(24, int(zone_w * min(max(scale, 0.05), 0.60)))
+
+            if role == "border":
+                # Filete: marco fino alrededor del print zone, con hueco para
+                # el arte central (no se superpone al motivo).
+                applied.append("graphic:border")
+                result = self._draw_border_frame(
+                    result, margin, max(2, int(size * 0.008)), size, frame_ink,
+                )
+                continue
+
+            try:
+                art = Image.open(p).convert("RGBA")
+            except Exception:
+                continue
+
+            art = art.resize((el_size, el_size), Image.LANCZOS)
+
+            # Posiciones por rol (todas dentro del print zone).
+            if role == "motif":
+                x = margin
+                y = margin
+            elif role == "corner":
+                x = size - margin - el_size
+                y = size - margin - el_size
+            else:  # badge — inferior izquierda
+                x = margin
+                y = size - margin - el_size
+
+            layer = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+            layer.paste(art, (x, y), art)
+            result = Image.alpha_composite(result, layer)
+            applied.append(f"graphic:{role}")
+
+        return applied, result
+
+    def _draw_border_frame(
+        self, canvas: Image.Image, margin: int, thickness: int, size: int,
+        ink = (20, 20, 20, 235),
+    ) -> Image.Image:
+        """Dibuja un filete rectangular alrededor del print zone."""
+        layer = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+        draw  = ImageDraw.Draw(layer)
+        x0, y0 = margin, margin
+        x1, y1 = size - margin, size - margin
+        draw.rectangle([x0, y0, x1, y1], outline=tuple(ink), width=thickness)
+        return Image.alpha_composite(canvas, layer)
 
     def _load_font(self, size: int) -> ImageFont.ImageFont:
         return _load_font(_FONT_MONO, size)
