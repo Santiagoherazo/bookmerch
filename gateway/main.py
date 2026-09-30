@@ -179,7 +179,9 @@ async def proxy(path: str, request: Request):
     # SSE: proxy con streaming
     # MED-5 FIX: el rate limit se aplica ANTES de este bloque; progress es un
     # GET costoso y también queda sujeto a rate limiting.
-    if path.endswith("/progress"):
+    # F1: /live también es SSE (escena del diseño en vivo) y necesita el mismo
+    # tratamiento — si no, el proxy bufferea el generator y la conexión cuelga.
+    if path.endswith("/progress") or path.endswith("/live"):
         # rate limiting ya aplicado — continuar con proxy SSE sin timeout
         timeout = httpx.Timeout(None)  # sin timeout para SSE
         # FIX auth-SSE: reenviar el query string (?token=...) — antes se perdía

@@ -1028,3 +1028,55 @@ class RedisPipelineLock(PipelineLockPort):
         _get_logger().warn("Pipeline lock LIMPIADO (force_clear)")
         await self._r.delete(self._KEY)
 
+
+# ── Escena en vivo (F1) ────────────────────────────────────────────────────
+
+class RedisLiveScenePort:
+    """Canal de la escena en vivo para el creador.
+
+    El worker publica el SceneGraph a medida que compone (héroe listo, cada
+    extra colocado, plan cerrado…) y la SSE de GET /designs/{id}/live lo lee
+    para pintar el canvas sin esperar al render final.
+
+    Va en Redis, no en Postgres, porque es escritura frecuente y efímera: no
+    interesa persistir cada frame, sólo que el diseñador vea el diseño tomar
+    forma. El grafo definitivo sí se guarda en compositor_meta->scene.
+    """
+
+    TTL = 60 * 60  # 1 h: margen de sobra para un render, y se autolimpia
+
+    def __init__(self, redis_url: str):
+        self._r  = _make_redis(redis_url)          # sync — publica el worker
+        self._ra = _make_async_redis(redis_url)    # async — lee la SSE
+
+    def _key(self, design_id: str) -> str:
+        return f"bookmerch:live:{design_id}"
+
+    def publish(self, design_id: str, scene: Optional[dict],
+                status: str = "", done: bool = False) -> None:
+        """Publica el estado actual del diseño. `done` marca el cierre para que
+        la SSE sepa que puede terminar."""
+        payload = {
+            "scene":  scene,
+            "status": status,
+            "done":   bool(done),
+            "ts":     time.time(),
+        }
+        try:
+            self._r.set(self._key(design_id), json.dumps(payload), ex=self.TTL)
+        except Exception as e:
+            _get_logger().warn(f"live_scene publish falló: {e}")
+
+    async def read_async(self, design_id: str) -> Optional[dict]:
+        raw = await self._ra.get(self._key(design_id))
+        if not raw:
+            return None
+        try:
+            return json.loads(raw)
+        except Exception:
+            return None
+
+    async def clear_async(self, design_id: str) -> None:
+        await self._ra.delete(self._key(design_id))
+
+

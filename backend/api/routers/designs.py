@@ -392,6 +392,55 @@ async def get_design(design_id: str, c: Container = Depends(get_container)):
     return _design_response(design)
 
 
+@router.get("/{design_id}/live")
+async def design_live(design_id: str, c: Container = Depends(get_container)):
+    """SSE: escena del diseño en vivo, mientras el worker la compone.
+
+    El worker publica el SceneGraph en Redis en cada hito (héroe listo, cada
+    extra colocado, plan cerrado, compositor). Acá se sondea ese canal y se
+    empuja al creador sólo cuando cambia, para que el canvas muestre el diseño
+    tomando forma sin depender del polling a la fila del diseño.
+
+    Termina solo cuando el worker marca `done` (o al agotarse un techo de
+    seguridad, para no dejar conexiones colgadas).
+    """
+    import asyncio
+    import json as _json
+    from fastapi.responses import StreamingResponse
+
+    async def _events():
+        last = None
+        # Techo de seguridad: un render muy lento no debe dejar la conexión
+        # abierta para siempre. El front reabre si sigue interesado.
+        for _ in range(1800):  # 1800 * 1s = 30 min
+            payload = None
+            try:
+                payload = await c.live_scene.read_async(design_id)
+            except Exception:
+                payload = None
+            if payload and payload != last:
+                last = payload
+                # Mismas URLs resolubles que en GET /designs/{id}: el canvas no
+                # tiene que conocer el mapeo de rutas.
+                resolved = _scene_for_api({"scene": payload.get("scene")}, design_id)
+                if resolved is not None:
+                    payload = {**payload, "scene": resolved}
+                yield f"data: {_json.dumps(payload)}\n\n"
+                if payload.get("done"):
+                    break
+            else:
+                # latido para mantener viva la conexión a través de proxies
+                yield ": keep-alive\n\n"
+            await asyncio.sleep(1)
+
+    return StreamingResponse(
+        _events(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "Connection": "keep-alive",
+                 "X-Accel-Buffering": "no"},
+    )
+
+
 @router.post("/{design_id}/approve")
 async def approve_design(design_id: str, c: Container = Depends(get_container)):
     """

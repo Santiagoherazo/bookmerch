@@ -104,6 +104,28 @@ def _scene_fallback(design_id: str, complement_plan: Optional[dict],
         return None
 
 
+def _publish_live_scene(c, design_id: str, complement_plan: Optional[dict],
+                        graphic_assets: Optional[list[dict]],
+                        status: str = "generating", done: bool = False,
+                        scene: Optional[dict] = None) -> None:
+    """Publica la escena actual en Redis para el canvas en vivo.
+
+    Se llama en los hitos del pipeline (héroe listo, cada extra colocado, fin)
+    para que el creador vea el diseño tomar forma SIN esperar al render final.
+    Es best-effort: si Redis falla, el pipeline sigue — nunca debe tumbar un
+    trabajo de varios minutos por un fallo de telemetría.
+    """
+    port = getattr(c, "live_scene", None)
+    if not callable(getattr(port, "publish", None)):
+        return
+    try:
+        payload = scene or _scene_fallback(design_id, complement_plan, graphic_assets)
+        if payload:
+            port.publish(design_id, payload, status=status, done=done)
+    except Exception:
+        pass
+
+
 def _estilizar_titulo(texto: str) -> str:
     palabras = [w for w in texto.split() if w]
     salida = []
@@ -1533,6 +1555,8 @@ async def handle_generate(job, c) -> None:
             elapsed = time.monotonic() - t0
             L.ok(f"Imagen generada en {elapsed:.2f}s — archivo: {fname}")
             c.design_repo.update_progress(design_id, 95)
+            # F1: el héroe ya existe → primer frame de la escena en vivo.
+            _publish_live_scene(c, design_id, None, [], status="generating")
 
         # ── Paso 3: guardar resultado en DB ───────────────────────────────
         with L.step("save_design_result"):
@@ -1683,6 +1707,8 @@ async def handle_generate(job, c) -> None:
                                 "scale": _el.scale, "path": str(_el_path),
                                 "filename": _el_name, "caption": _el.caption,
                             })
+                            # F1: cada extra nuevo aparece en vivo en el canvas.
+                            _publish_live_scene(c, design_id, plan_for_meta, graphic_assets)
                         except Exception as _ele:
                             L.warn(f"graphic_elements[{_i}] ({_el.role.value}) falló: {_ele}")
 
@@ -1708,6 +1734,9 @@ async def handle_generate(job, c) -> None:
                             f"  ↳ graphic {_ga['role']} ({_ga['side']}, "
                             f"scale={_ga['scale']:.2f}) → {_ga['filename']}"
                         )
+                # F1: el plan (texto) ya está decidido → mostrarlo en vivo aunque
+                # no haya extras gráficos.
+                _publish_live_scene(c, design_id, plan_for_meta, graphic_assets)
             except Exception as e_cp2:
                 L.warn(f"complement_plan falló (no crítico) — reverso usa arte completo: {e_cp2}")
                 L.warn(f"complement_plan traceback:\n{traceback.format_exc()}")
@@ -1749,6 +1778,12 @@ async def handle_generate(job, c) -> None:
                         L.ok(
                             f"SceneGraph emitido — {len(scene_json.get('layers', []))} "
                             f"capas listas para el creador"
+                        )
+                        # F1: el grafo definitivo del compositor reemplaza al
+                        # parcial en el canvas en vivo.
+                        _publish_live_scene(
+                            c, design_id, plan_for_meta, graphic_assets,
+                            status="generating", scene=scene_json,
                         )
                 else:
                     L.warn(f"LayerCompositor: archivo no encontrado en {flux_path} (no crítico)")
@@ -2064,8 +2099,20 @@ async def handle_generate(job, c) -> None:
             except Exception as e_aa:
                 L.warn(f"No se pudo marcar aprobación pendiente (no crítico): {e_aa}")
 
+        # F1: cerrar el stream en vivo — el canvas deja de escuchar.
+        _publish_live_scene(
+            c, design_id, plan_for_meta, graphic_assets,
+            status="awaiting_approval", done=True, scene=scene_json,
+        )
+
     except Exception as e:
         L.error(f"ERROR en GENERATE design={design_id}: {type(e).__name__}: {e}", exc=e)
+        # F1: cerrar el stream en vivo con el error, para que el canvas no
+        # quede esperando para siempre.
+        try:
+            _publish_live_scene(c, design_id, None, [], status="error", done=True)
+        except Exception:
+            pass
         # FIX BUG-NEW-7: cancelar ticker antes de marcar error para evitar que
         # un update_progress posterior sobreescriba el status de error en BD.
         _ticker = locals().get("ticker_task")

@@ -34,6 +34,7 @@ from infrastructure.redis import (
     RedisSetupStatePort,
     RedisLlmConfigPort,
     RedisPipelineLock,
+    RedisLiveScenePort,
 )
 
 # ── Infraestructura PostgreSQL (persistencia) ─────────────────────────────
@@ -105,6 +106,7 @@ class WebContainer:
         self.setup_state   = RedisSetupStatePort(redis_url)
         self.llm_config    = _make_llm_config(redis_url)
         self.pipeline_lock = RedisPipelineLock(redis_url)  # v73.3
+        self.live_scene    = RedisLiveScenePort(redis_url)  # F1: escena en vivo
 
         # Adaptadores
         self.llm = OllamaLlmAdapter(self.llm_config)
@@ -166,6 +168,7 @@ class WorkerContainer:
         self.setup_state = RedisSetupStatePort(redis_url)
         self.llm_config  = _make_llm_config(redis_url)
         self.pipeline_lock = RedisPipelineLock(redis_url)  # v73.3
+        self.live_scene  = RedisLiveScenePort(redis_url)   # F1: escena en vivo
 
         # Adaptadores con GPU — hablan con el orquestador, no con Ollama/
         # ComfyUI directo. El orquestador es el único proceso que gestiona

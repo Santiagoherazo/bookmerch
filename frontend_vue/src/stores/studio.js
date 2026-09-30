@@ -4,6 +4,11 @@ import { fmtEta, estimateRemainingMs } from '../services/format'
 
 const IDEA_KEY = 'bookmerch:idea'
 
+// Conexión SSE de la escena en vivo (F1). Vive FUERA del state a propósito:
+// un EventSource no es serializable y no tiene nada que hacer en el store
+// reactivo; sólo necesitamos una referencia para poder cerrarlo.
+let _liveEs = null
+
 // Las dos listas responden preguntas DISTINTAS, y por eso un estado puede —y a
 // veces debe— estar en una y no en la otra. Tenerlas separadas y nombradas
 // evita el error de meter 'awaiting_approval' en las dos (pasaba: el diseño
@@ -409,7 +414,12 @@ export const useStudioStore = defineStore('studio', {
       try {
         while (Date.now() - started < timeoutMs) {
           const d = await api.getDesignDetail(designId)
-          this.design = d
+          // La escena en vivo (SSE) puede haber puesto capas que el detalle
+          // todavía no tiene persistidas (se guardan al final). No las pisamos
+          // con un null: preservamos lo que ya mostró el canvas hasta que el
+          // grafo definitivo llegue a la fila del diseño.
+          const prevScene = this.design?.id === d?.id ? this.design.scene : null
+          this.design = (d?.scene || !prevScene) ? d : { ...d, scene: prevScene }
           const st = d?.status
           if (DESIGN_TERMINAL.includes(st)) {
             if (st === 'error') {
@@ -418,6 +428,7 @@ export const useStudioStore = defineStore('studio', {
             if (st === 'done' || st === 'awaiting_approval') {
               await this.loadJobs().catch(() => {})
             }
+            this.stopLiveScene()
             return d
           }
           await new Promise((r) => setTimeout(r, interval))
@@ -429,6 +440,34 @@ export const useStudioStore = defineStore('studio', {
         return null
       } finally {
         this.designPolling = false
+      }
+    },
+
+    // F1: escucha la escena en vivo mientras el worker compone. Cada hito
+    // (héroe listo, cada extra, plan, compositor) actualiza el canvas sin
+    // esperar al render final. La fuente cierra sola al recibir done.
+    startLiveScene(designId) {
+      this.stopLiveScene()
+      if (!designId || typeof EventSource === 'undefined') return
+      try {
+        const es = new EventSource(`/api/designs/${encodeURIComponent(designId)}/live`)
+        _liveEs = es
+        es.onmessage = (ev) => {
+          let payload
+          try { payload = JSON.parse(ev.data) } catch { return }
+          if (payload?.scene && this.design?.id === designId) {
+            this.design = { ...this.design, scene: payload.scene }
+          }
+          if (payload?.done) this.stopLiveScene()
+        }
+        es.onerror = () => this.stopLiveScene()
+      } catch { /* EventSource no disponible: el polling sigue funcionando solo */ }
+    },
+
+    stopLiveScene() {
+      if (_liveEs) {
+        try { _liveEs.close() } catch { /* noop */ }
+        _liveEs = null
       }
     },
 

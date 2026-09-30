@@ -149,9 +149,20 @@
           <button class="btn btn-ghost btn-sm" @click="goBack()">← Volver a la idea</button>
         </div>
 
-        <div v-if="store.designPolling" class="flex flex-col items-center gap-3 px-6 py-12 text-center">
-          <span class="size-2 animate-pulse rounded-full bg-amber-400"></span>
+        <div v-if="store.designPolling" class="flex flex-col items-center gap-4 px-6 py-10 text-center">
           <p class="text-sm font-semibold text-amber-300">{{ phaseLabel(store.design?.status || 'queued') }}</p>
+          <!-- El render en vivo: si el worker ya publicó capas, se ven acá
+               mientras sigue componiendo, en vez de una pantalla vacía. -->
+          <div v-if="liveLayerCount" class="w-full max-w-[420px]">
+            <SceneCanvas :scene="store.design.scene" side="back" editable />
+            <p class="mt-2 text-xs text-zinc-400">
+              La IA está componiendo en vivo — {{ liveLayerCount }} capas por ahora.
+            </p>
+          </div>
+          <div v-else class="flex flex-col items-center gap-3">
+            <span class="size-2 animate-pulse rounded-full bg-amber-400"></span>
+            <p class="text-xs text-zinc-400">Encolando el primer trazo…</p>
+          </div>
           <!-- Barra de la generación: antes el progreso era sólo el texto
                "Progreso: 45%", sin ninguna señal visual de avance. -->
           <div class="w-full max-w-xs">
@@ -163,7 +174,6 @@
               {{ designProgress }}% · faltan {{ designRemaining }}
             </p>
           </div>
-          <p class="text-xs text-zinc-400">El backend encola el trabajo y la imagen aparece sola acá cuando Flux termine.</p>
         </div>
 
         <div v-else-if="store.designError" class="px-6 py-12 text-center">
@@ -285,7 +295,7 @@ watch(() => store.designPolling, (on) => {
     clearInterval(timer); timer = null
   }
 })
-onUnmounted(() => { if (timer) clearInterval(timer) })
+onUnmounted(() => { if (timer) clearInterval(timer); store.stopLiveScene() })
 
 const designProgress = computed(() => {
   const raw = Number(store.design?.progress ?? 0)
@@ -329,6 +339,11 @@ const assets = computed(() => {
 
 const activeAsset = computed(() => assets.value.find((a) => a.label === activeTab.value) || assets.value[0])
 
+// Cuántas capas tiene ya la escena en vivo (para decidir si mostrarla durante
+// la generación en vez de la pantalla vacía con el punto pulsante).
+const liveLayerCount = computed(() =>
+  (store.design?.scene?.layers || []).filter((l) => l.side === 'back' || l.side === 'both').length)
+
 watch(designId, () => { activeTab.value = '3D' })
 
 const selectRecentDesign = async (job) => {
@@ -337,6 +352,7 @@ const selectRecentDesign = async (job) => {
     const design = await store.viewDesign(job.id)
     if (DESIGN_INFLIGHT.includes(design?.status)) {
       store.pollDesign(job.id)
+      store.startLiveScene(job.id)
       return
     }
     await nextTick()
@@ -349,7 +365,10 @@ const generate = async () => {
     const r = await store.generateArt()
     if (store.error) return
     store.design = r
-    if (r?.design_id && r.status !== 'error') store.pollDesign(r.design_id)
+    if (r?.design_id && r.status !== 'error') {
+      store.pollDesign(r.design_id)
+      store.startLiveScene(r.design_id)
+    }
   } catch { /* error ya está en store.error */ }
 }
 
@@ -379,6 +398,7 @@ const closeResult = () => {
 // idea y el botón «Generar» queden a la vista (antes el usuario quedaba
 // atrapado sin forma de generar otro diseño).
 const goBack = () => {
+  store.stopLiveScene()
   store.closeDesign()
   window.scrollTo({ top: 0, behavior: 'smooth' })
 }
