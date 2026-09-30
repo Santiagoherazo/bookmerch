@@ -1,5 +1,6 @@
 import { defineStore } from 'pinia'
 import { api, humanError } from '../services/api'
+import { fmtEta, estimateRemainingMs } from '../services/format'
 
 const IDEA_KEY = 'bookmerch:idea'
 
@@ -41,6 +42,13 @@ export function bookStatusLabel(status, progress) {
   }
   const base = map[status] || status || '…'
   return progress != null ? `${base} (${progress}%)` : base
+}
+
+// ETA estimada a partir del progreso real; null si aún no hay dato. Acá el
+// deadline fijo era engañoso ("faltan ~45 min" cuando el job tarda 3) — el
+// backend reporta progress por etapas, así que esto refleja mejor la realidad.
+export function etaLabel(ms) {
+  return fmtEta(ms)
 }
 
 function readPendingIdea() {
@@ -179,7 +187,7 @@ export const useStudioStore = defineStore('studio', {
       // congelaba en 65% para siempre, que se ve idéntico a "se colgó". Un
       // trabajo legítimamente largo tiene que seguir mostrando avance; si de
       // verdad se traba, el backend lo marca como error y lo vemos abajo.
-      const deadline = Date.now() + 45 * 60 * 1000
+      const deadline = Date.now() + 45 * 60 * 1000 // techo de seguridad (no se muestra)
       const remaining = () => {
         const s = Math.max(0, Math.round((deadline - Date.now()) / 1000))
         return s >= 60 ? `${Math.floor(s / 60)} min ${s % 60}s` : `${s}s`
@@ -191,7 +199,7 @@ export const useStudioStore = defineStore('studio', {
           const s = await api.getBookStatus(bid)
           this.seedingStatus = s.status
           this.seedingProgress = s.progress ?? 0
-          this.seedingMessage = `${bookStatusLabel(s.status, s.progress)} · faltan ~${remaining()}`
+          this.seedingMessage = `${bookStatusLabel(s.status, s.progress)} · faltan ${etaLabel(estimateRemainingMs(s.progress, Date.now() - started)) || `~${remaining()}`}`
           if (s.ideas?.length) {
             this.ideas = s.ideas
             const secs = Math.round((Date.now() - started) / 1000)
@@ -209,7 +217,7 @@ export const useStudioStore = defineStore('studio', {
         }
         const final = await api.getBookStatus(bid)
         this.ideas = final.ideas || []
-        this.seedingMessage = `Sigue trabajando (faltan ~${remaining()}). Podés seguir con la biblioteca.`
+        this.seedingMessage = `Sigue trabajando (faltan ${etaLabel(estimateRemainingMs(final.progress, Date.now() - started)) || `~${remaining()}`}). Podés seguir con la biblioteca.`
         return r
       } catch (e) { this.error = humanError(e) }
       finally { this.seeding = false }
@@ -477,7 +485,7 @@ export const useStudioStore = defineStore('studio', {
             return r
           }
           if (s.ideas?.length) this.ideas = s.ideas
-          this.seedingMessage = `${bookStatusLabel(s.status, s.progress)} · faltan ~${remaining()}`
+          this.seedingMessage = `${bookStatusLabel(s.status, s.progress)} · faltan ${etaLabel(estimateRemainingMs(s.progress, Date.now() - started)) || `~${remaining()}`}`
           if (s.ideas?.length && ['done', 'error', 'failed'].includes(s.status)) {
             this.seedingMessage = `Análisis terminado — ${s.ideas.length} ideas`
             return r
@@ -518,7 +526,7 @@ export const useStudioStore = defineStore('studio', {
             this.seedingMessage = `¡${newOnes.length} variaciones listas en ${secs}s!`
             return r
           }
-          this.seedingMessage = `${bookStatusLabel(s.status, s.progress)} · faltan ~${remaining()}`
+          this.seedingMessage = `${bookStatusLabel(s.status, s.progress)} · faltan ${etaLabel(estimateRemainingMs(s.progress, Date.now() - started)) || `~${remaining()}`}`
         }
         this.error = 'Las variaciones tardan demasiado. Revisá la biblioteca.'
         return r

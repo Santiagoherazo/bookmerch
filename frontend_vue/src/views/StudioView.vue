@@ -180,8 +180,8 @@
             </button>
           </div>
           <div v-if="activeTab === '3D'" class="bg-gradient-to-br from-zinc-800 via-zinc-900 to-black p-4">
-            <ShirtViewer3D :front-url="store.design.front_art_url || store.design.image_url"
-              :back-url="store.design.image_url"
+            <ShirtViewer3D :front-url="store.design.front_art_url || store.design.print_asset_url || store.design.image_url"
+              :back-url="store.design.print_asset_url || store.design.image_url"
               :garment="garment" />
           </div>
           <div v-else class="flex aspect-[3/4] max-h-[70vh] items-center justify-center bg-gradient-to-br from-zinc-800 via-zinc-900 to-black p-6">
@@ -239,7 +239,7 @@
 <script setup>
 import { computed, ref, onMounted, watch, nextTick, onUnmounted, defineAsyncComponent } from "vue"
 import { useStudioStore, designPhaseLabel, DESIGN_INFLIGHT } from "../stores/studio"
-import { fmtRemaining } from "../services/format"
+import { fmtRemaining, fmtEta, estimateRemainingMs } from "../services/format"
 
 // three.js pesa ~600 KB — solo se baja cuando el usuario abre la pestaña 3D.
 const ShirtViewer3D = defineAsyncComponent(() => import("./../components/ShirtViewer3D.vue"))
@@ -266,7 +266,6 @@ const hasImage = (job) => Boolean(String(job?.image_url || '').trim())
 const pollStart = ref(Date.now())
 const tick = ref(Date.now())
 let timer = null
-const DESIGN_DEADLINE_MS = 20 * 60 * 1000 // mismo techo que store.pollDesign()
 watch(() => store.designPolling, (on) => {
   if (on) {
     pollStart.value = Date.now()
@@ -284,9 +283,19 @@ const designProgress = computed(() => {
   // que la barra exista y se mueva. El 99 se reserva para el estado real casi listo.
   return store.designPolling ? 8 : 0
 })
+// ETA realista: estima a partir del progreso que reporta el backend y el
+// tiempo ya transcurrido (remaining = elapsed*(100-p)/p). Si el flujo está en
+// cola/swap de VRAM y aún no hay progreso (>0), estima 1-2 min en vez del
+// deadline fijo de 20 min que era engañoso.
 const designRemaining = computed(() => {
-  void tick.value //dependency: recalcula cada segundo
-  return fmtRemaining(pollStart.value + DESIGN_DEADLINE_MS - tick.value)
+  void tick.value // dependency: recalcula cada segundo
+  const p = Number(store.design?.progress ?? 0)
+  const elapsed = tick.value - pollStart.value
+  const eta = estimateRemainingMs(p, elapsed)
+  if (eta != null) return fmtEta(eta) || '…'
+  // Sin progreso aún (en cola o swap VRAM): como el pipeline de Flux real
+  // suele tardar ~2-4 min, mostramos una ETA corta y decreciente.
+  return fmtRemaining(pollStart.value + 4 * 60 * 1000 - tick.value)
 })
 
 const garment = computed(() => store.design?.garment_type || store.design?.garment || 'tshirt')

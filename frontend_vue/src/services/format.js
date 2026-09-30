@@ -21,3 +21,24 @@ export function fmtRemaining(ms) {
   }
   return `~${m} min ${s}s`
 }
+
+// ETA realista a partir del progreso del backend (0-100) y el tiempo que ya
+// pasó: remaining = elapsed*(100-progress)/progress. Devuelve null cuando el
+// backend aún no reportó progreso (progress<=0). El progreso de los jobs sube
+// por etapas (no lineal), así que es una aproximación, pero refleja la
+// duración real del proceso, no un deadline arbitrario.
+export function estimateRemainingMs(progress, elapsedMs) {
+  const p = Number(progress) || 0
+  if (p <= 0 || !Number.isFinite(elapsedMs) || elapsedMs <= 0) return null
+  const ratio = (100 - Math.min(100, p)) / Math.min(100, p)
+  return Math.max(0, Math.round(elapsedMs * ratio))
+}
+
+// Compacta un ETA: "~4 min" / "~35s" / null cuando no hay dato.
+export function fmtEta(ms) {
+  if (ms == null) return null
+  const s = Math.max(0, Math.round(ms / 1000))
+  if (s <= 0) return null
+  if (s >= 60) return `~${Math.round(s / 60)} min`
+  return `~${s}s`
+}

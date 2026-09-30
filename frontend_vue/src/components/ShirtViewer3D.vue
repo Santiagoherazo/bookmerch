@@ -222,9 +222,10 @@ function isolateSubject(canvas) {
 
 async function loadArtAsCanvas(url, flip) {
   // Las URLs del arte son /api/... y requieren X-Api-Key — las traemos con
-  // apiFetch (añade el header) e aislamos el motivo con isolateSubject para que
-  // el decal sea una estampa real (fondo transparente, recortada), no un
-  // rectángulo del render 2D pegado sobre la prenda.
+  // apiFetch. Si la imagen ya es transparente (print_asset_url: PNG RGBA que
+  // generó remove_background_ai) se usa tal cual; si es un render con fondo,
+  // aislamos el motivo con isolateSubject para que el decal sea una estampa
+  // real (fondo transparente, recortada), no un rectángulo pegado a la prenda.
   const res = await apiFetch(url)
   if (!res.ok) throw new Error(`Arte no disponible (${res.status})`)
   const blob = await res.blob()
@@ -237,19 +238,73 @@ async function loadArtAsCanvas(url, flip) {
   ctx.drawImage(bmp, 0, 0)
   bmp.close?.()
 
-  const isolated = isolateSubject(canvas)
+  let prepared
+  if (canvasAlreadyTransparent(canvas)) {
+    prepared = cropContent(canvas) // ya sin fondo: solo recortar al bbox real
+  } else {
+    prepared = isolateSubject(canvas)
+  }
 
   if (flip) {
     const flipped = document.createElement('canvas')
-    flipped.width = isolated.width
-    flipped.height = isolated.height
+    flipped.width = prepared.width
+    flipped.height = prepared.height
     const fctx = flipped.getContext('2d')
     fctx.translate(flipped.width, 0)
     fctx.scale(-1, 1)
-    fctx.drawImage(isolated, 0, 0)
+    fctx.drawImage(prepared, 0, 0)
     return flipped
   }
-  return isolated
+  return prepared
+}
+
+// ¿El canvas ya tiene transparencia real (PNG RGBA sin fondo, ej. el que
+// genera remove_background_ai)? Sampleamos el borde perimetral: si hay píxeles
+// con alpha<240 la imagen ya vino recortada y no hay que volver a aislar.
+function canvasAlreadyTransparent(canvas) {
+  const W = canvas.width, H = canvas.height
+  if (W < 4 || H < 4) return false
+  const ctx = canvas.getContext('2d')
+  const data = ctx.getImageData(0, 0, W, H).data
+  let probes = 0, transparent = 0
+  const probe = (x, y) => {
+    probes++
+    if (data[(y * W + x) * 4 + 3] < 240) transparent++
+  }
+  const step = Math.max(1, Math.round(Math.min(W, H) / 32))
+  for (let y = 0; y < H; y += step) { probe(0, y); probe(W - 1, y) }
+  for (let x = 0; x < W; x += step) { probe(x, 0); probe(x, H - 1) }
+  return probes > 0 && transparent / probes > 0.15
+}
+
+// Recorta el canvas al bbox del contenido (alpha>0) con un margen, sin tocar
+// los canales. Útil para un PNG que ya viene sin fondo (ahorra memoria y
+// centra el motivo en el decal).
+function cropContent(canvas) {
+  const W = canvas.width, H = canvas.height
+  if (W < 4 || H < 4) return canvas
+  const ctx = canvas.getContext('2d')
+  const data = ctx.getImageData(0, 0, W, H).data
+  let minX = W, minY = H, maxX = -1, maxY = -1
+  for (let y = 0; y < H; y++) {
+    for (let x = 0; x < W; x++) {
+      if (data[(y * W + x) * 4 + 3] > 8) {
+        if (x < minX) minX = x
+        if (x > maxX) maxX = x
+        if (y < minY) minY = y
+        if (y > maxY) maxY = y
+      }
+    }
+  }
+  if (maxX < 0) return canvas // todo transparente
+  const pad = Math.max(2, Math.round(Math.max(W, H) * 0.015))
+  const x0 = Math.max(0, minX - pad), y0 = Math.max(0, minY - pad)
+  const x1 = Math.min(W, maxX + 1 + pad), y1 = Math.min(H, maxY + 1 + pad)
+  const cut = document.createElement('canvas')
+  cut.width = x1 - x0
+  cut.height = y1 - y0
+  cut.getContext('2d').drawImage(canvas, x0, y0, cut.width, cut.height, 0, 0, cut.width, cut.height)
+  return cut
 }
 
 function makeDecalGeo(side, x, y, z, w, h) {

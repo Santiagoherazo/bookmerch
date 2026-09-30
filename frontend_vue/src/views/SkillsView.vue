@@ -312,6 +312,7 @@
 import { onMounted, ref, computed } from "vue"
 import { useStudioStore } from "../stores/studio"
 import { api } from "../services/api"
+import { fmtEta, estimateRemainingMs } from "../services/format"
 const store = useStudioStore()
 const byCategory = computed(() => store.geminiStats?.by_category || {})
 
@@ -343,11 +344,20 @@ const upPct = ref(0)
 const upDone = ref(false)
 const upStart = ref(Date.now())
 const tick = ref(Date.now())
-const UPLOAD_DEADLINE_MS = 15 * 60 * 1000 // techo generoso: bytes + extracción texto + LLM del doc técnico
+const UPLOAD_DEADLINE_MS = 15 * 60 * 1000 // techo de seguridad (no se muestra)
 let timer = null
 const upRemaining = computed(() => {
   void tick.value
-  const s = Math.max(0, Math.round((upStart.value + UPLOAD_DEADLINE_MS - tick.value) / 1000))
+  // ETA realista: subida de bytes + extracción de texto + LLM del doc técnico.
+  // Estimamos a partir del % ya subido y el tiempo transcurrido cuando hay
+  // datos; si el backend no manda progreso aún, corta cuenta con techo ~5 min.
+  const elapsed = tick.value - upStart.value
+  const pct = Number(upPct.value ?? 0)
+  if (pct > 0 && elapsed > 0) {
+    const eta = estimateRemainingMs(pct, elapsed)
+    if (eta != null) { const f = fmtEta(eta); if (f) return f }
+  }
+  const s = Math.max(0, Math.round((upStart.value + 5 * 60 * 1000 - tick.value) / 1000))
   return s >= 60 ? `~${Math.floor(s / 60)} min ${s % 60}s` : `${s}s`
 })
 const sourceOpen = ref({})
