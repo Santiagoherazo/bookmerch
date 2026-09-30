@@ -208,6 +208,17 @@ async def proxy(path: str, request: Request):
     # plana, que es lo mismo que se persigue del lado del backend con el spool.
     body = request.stream()
 
+    # FIX vXX-SKILLS-IMG: NO pasar content=request.stream() en GET.
+    # Para un GET, request.stream() es un async generator vacío, y al pasarlo
+    # como content=httpx envía la request al backend con Transfer-Encoding:
+    # chunked. El backend (uvicorn) responde bien a eso cuando vienen de HTTP/1.1
+    # directo, pero cuando reenvía desde el nginx del frontend (que habla HTTP/1.0)
+    # la respuesta se corta a mitad del body: "peer closed connection without
+    # sending complete message body (received N bytes, expected M)". Las imágenes
+    # de estilos de /api/skills/styles/.../image/{side} daban 502 siempre de forma
+    # reproducible en la vista "Aprender diseños", solo fallando tras nginx. Con
+    # content=None en métodos sin body (GET/HEAD/OPTIONS) el corte desaparece.
+
     timeout   = _get_timeout(path)
     url       = f"{BACKEND_URL}/{path}"
     params    = dict(request.query_params)
@@ -235,7 +246,7 @@ async def proxy(path: str, request: Request):
             resp = await client.request(
                 method=request.method,
                 url=url,
-                content=body,
+                content=None if request.method == "GET" else body,
                 headers=headers,
                 params=params,
             )
@@ -276,5 +287,6 @@ async def proxy(path: str, request: Request):
     except httpx.ConnectError:
         raise HTTPException(status_code=503, detail="Backend no disponible")
     except Exception as e:
-        log.error(f"Gateway error: {e}")
+        import traceback as _tb
+        log.error(f"Gateway error: {e}\n{_tb.format_exc()}")
         raise HTTPException(status_code=502, detail="Error de gateway")

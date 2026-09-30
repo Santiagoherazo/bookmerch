@@ -106,16 +106,25 @@
         <h3 class="text-sm font-semibold text-zinc-300">Estilos aprendidos ({{ store.learnedStyles.length }})</h3>
         <div class="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2">
           <div v-for="s in store.learnedStyles" :key="s.id" class="flex gap-3 rounded-lg bg-zinc-950/60 p-3">
-            <a :href="stylePreviewUrl(s) || undefined" target="_blank" class="shrink-0" :title="stylePreviewUrl(s) ? 'Ver imagen original' : 'Sin imagen disponible'">
-              <img
-                v-if="stylePreviewUrl(s) && !lsBroken[s.id]"
-                :src="stylePreviewUrl(s)"
-                alt="preview del estilo"
-                @error="onImgError(s)"
-                class="h-20 w-16 rounded border border-zinc-800 bg-zinc-900 object-cover"
-              />
+            <div class="shrink-0">
+              <div v-if="okSkipPreviews(s).length" class="flex gap-1.5">
+                <a
+                  v-for="(u, ui) in okSkipPreviews(s)"
+                  :key="ui"
+                  :href="u"
+                  target="_blank"
+                  :title="u"
+                >
+                  <img
+                    :src="u"
+                    alt="preview del estilo"
+                    @error="onImgError(s, $event)"
+                    :class="['rounded border border-zinc-800 bg-zinc-900 object-cover', okSkipPreviews(s).length > 1 ? 'h-16 w-12' : 'h-20 w-16']"
+                  />
+                </a>
+              </div>
               <div v-else class="flex h-20 w-16 items-center justify-center rounded border border-dashed border-zinc-800 text-center text-xs leading-tight text-zinc-400">sin foto</div>
-            </a>
+            </div>
               <div class="min-w-0 flex-1">
                 <div class="flex items-start justify-between gap-2">
                   <p class="truncate text-sm font-medium">{{ s.name }}</p>
@@ -439,23 +448,43 @@ function pickRefs(e) {
   lsRefs.value = Array.from(e.target.files || []).slice(0, 3)
 }
 
-function stylePreviewUrl(s) {
+const STYLE_SIDE_ORDER = ["frente", "reverso", "ref1", "ref2", "ref3"]
+
+function stylePreviewUrls(s) {
   const sides = s.sides || []
-  if (sides.includes("frente")) return `/api/skills/styles/${s.id}/image/frente`
-  if (sides.includes("ref1")) return `/api/skills/styles/${s.id}/image/ref1`
   const objs = s.minio_objects || {}
-  const keys = Object.keys(objs)
-  const fallbacks = ["frente", "reverso", "ref1", "ref2", "ref3"]
-  for (const k of fallbacks) if (objs[k]) return `/api/skills/styles/${s.id}/image/${k}`
-  if (keys.length) return `/api/skills/styles/${s.id}/image/${keys[0]}`
-  return null
+  const found = []
+  for (const k of STYLE_SIDE_ORDER) {
+    if (sides.includes(k) || objs[k]) found.push(k)
+  }
+  for (const k of Object.keys(objs)) {
+    if (!STYLE_SIDE_ORDER.includes(k) && !found.includes(k)) found.push(k)
+  }
+  return found.map(k => `/api/skills/styles/${s.id}/image/${k}`)
+}
+
+function okSkipPreviews(s) {
+  return stylePreviewUrls(s).filter(u => !lsBroken[`${s.id}:${u}`])
+}
+
+function stylePreviewUrl(s) {
+  const urls = stylePreviewUrls(s)
+  return urls.length ? urls[0] : null
 }
 
 function refCount(s) {
   return s.reference_count || (s.sides && s.sides.length) || Object.keys(s.minio_objects || {}).length || 0
 }
 
-function onImgError(s) { lsBroken.value = { ...lsBroken.value, [s.id]: true } }
+function onImgError(s, e) {
+  const u = e && e.target && e.target.src
+  if (u) {
+    const key = `${s.id}:${u}`
+    lsBroken.value = { ...lsBroken.value, [key]: true }
+  } else {
+    lsBroken.value = { ...lsBroken.value, [s.id]: true }
+  }
+}
 
 async function reloadLearned() {
   lsLoading.value = true
