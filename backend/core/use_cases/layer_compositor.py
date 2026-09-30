@@ -104,6 +104,8 @@ class LayerCompositor:
         target_size: int = 1024,
         generate_print_asset: bool = True,
         learned_style: dict | None = None,
+        complement_plan: dict | None = None,
+        side: str = "back",
     ) -> CompositorResult:
 
         layers_applied  = []
@@ -170,6 +172,18 @@ class LayerCompositor:
             data_block_img, canvas = self._render_data_block(canvas, blueprint, target_size)
             if data_block_img:
                 layers_applied.append("data_block")
+
+        # ── Complementos del ComplementPlan (Fase 2A) ─────────────────────
+        # wordmark / seal / body_copy los decide el LLM en plan_complements()
+        # DESPUÉS de ver el render; hasta ahora se planificaban y se
+        # descartaban. Se renderizan aquí con fuentes reales (Pillow) — nunca
+        # se le pide a Flux que "imagine" texto porque sale ilegible.
+        if complement_plan:
+            comp_layer, canvas = self._render_complements(
+                canvas, complement_plan, blueprint, target_size, side=side,
+            )
+            if comp_layer is not None:
+                layers_applied.append("complements")
 
         # ── Exportar ───────────────────────────────────────────────────────
         return CompositorResult(
@@ -1298,6 +1312,210 @@ class LayerCompositor:
             min(size, cur_y + 4),
         )
         return db_layer.crop(crop_box), result_canvas
+
+    # ══════════════════════════════════════════════════════════════════════
+    #  COMPLEMENTOS (Fase 2A) — wordmark / seal / body_copy
+    # ══════════════════════════════════════════════════════════════════════
+
+    def _render_complements(
+        self, canvas: Image.Image, plan: dict, blueprint, size: int,
+        side: str = "back",
+    ) -> tuple[Optional[Image.Image], Image.Image]:
+        """
+        Renderiza los complementos que el LLM decidió en plan_complements().
+
+        - wordmark   : titular corto del diseño (text + subtext), con
+                       tratamiento 'clean' | 'graffiti_drip' | 'embroidery' | 'brush'
+        - seal       : firma de la pieza, 'stamp' (recuadro) | 'label' (texto)
+        - body_copy  : 2-3 frases editoriales (opcional)
+
+        Distribución: un bloque tipográfico centrado arriba — wordmark, debajo
+        el copy y el sello cerrando el bloque. El pie del canvas lo deja el
+        DataBlock editorial (título/autor), así los complementos no compiten
+        con él. Se respeta `side`: en el frente el wordmark se miniaturiza
+        (include_on_front_mini) porque ahí manda el motivo principal, y el
+        copy editorial solo se imprime en el reverso.
+
+        Devuelve (capa RGBA recortada, canvas compuesto) — (None, canvas) si
+        el plan no traía nada renderizable.
+        """
+        if not plan:
+            return None, canvas
+
+        wordmark = plan.get("wordmark") or None
+        seal     = plan.get("seal") or None
+        body     = plan.get("body_copy") or None
+
+        if not (wordmark or seal or body):
+            return None, canvas
+
+        is_front  = side == "front"
+        wm_side   = str((wordmark or {}).get("side", "back")).lower()
+        seal_side = str((seal or {}).get("side", "both")).lower()
+        wm_here   = wm_side in ("back", "both") if is_front else wm_side in ("back", "both")
+        seal_here = seal_side in ("both", "front" if is_front else "back")
+        copy_here = not is_front  # el copy editorial vive en el reverso
+
+        # Si el elemento no toca este lado, se omite.
+        if is_front and not wm_side in ("front", "both"):
+            wm_here = False
+        if not is_front and not wm_side in ("back", "both"):
+            wm_here = False
+
+        if not (wm_here or seal_here or copy_here):
+            return None, canvas
+
+        # ── Paleta: hereda el tono del blueprint para no pelear con el arte ──
+        from core.domain.design_blueprint import VisualTone
+        dark_tones = {VisualTone.DARK_HEAVY, VisualTone.CHAOTIC, VisualTone.EPIC}
+        try:
+            is_dark = blueprint is not None and blueprint.visual_tone in dark_tones
+        except AttributeError:
+            is_dark = True
+        ink      = (238, 236, 222, 235) if is_dark else (20, 20, 20, 235)
+        ink_soft = (198, 196, 186, 210) if is_dark else (70, 70, 70, 205)
+        accent   = (232, 92, 47, 230) if is_dark else (176, 42, 20, 230)
+
+        layer = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+        draw  = ImageDraw.Draw(layer)
+        cx    = size // 2
+
+        # Escalas: el frente va más chico porque el motivo manda ahí.
+        base = 0.088 if not is_front else 0.052
+        font_wm     = _load_font(_FONT_DISPLAY, max(int(size * base), 16))
+        font_wm_sub = _load_font(_FONT_BODY,    max(int(size * base * 0.34), 12))
+        font_seal   = _load_font(_FONT_MONO,    max(int(size * (0.030 if not is_front else 0.022)), 11))
+        font_copy   = _load_font(_FONT_BODY,    max(int(size * 0.022), 11))
+
+        treatment = str((wordmark or {}).get("style_treatment", "clean")).lower()
+        y = int(size * (0.10 if not is_front else 0.09))
+
+        # ── WORDMARK ───────────────────────────────────────────────────────
+        if wm_here and wordmark:
+            text = str(wordmark.get("text", "")).strip()
+            if text:
+                bb = draw.textbbox((0, 0), text, font=font_wm)
+                tw, th = bb[2] - bb[0], bb[3] - bb[1]
+                tx = cx - tw // 2 - bb[0]
+                ty = y - bb[1]
+
+                if treatment == "graffiti_drip":
+                    self._draw_graffiti_wordmark(draw, text, font_wm, (tx, ty), accent, size)
+                elif treatment == "brush":
+                    self._draw_brush_wordmark(draw, text, font_wm, (tx, ty), ink, size)
+                else:
+                    draw.text((tx, ty), text, font=font_wm, fill=ink)
+                    if treatment == "embroidery":
+                        self._draw_embroidery_stitches(draw, text, font_wm, (tx, ty), ink_soft, size)
+
+                y += th + int(size * 0.012)
+
+                sub = str(wordmark.get("subtext", "")).strip()
+                if sub:
+                    sbb = draw.textbbox((0, 0), sub, font=font_wm_sub)
+                    draw.text(
+                        (cx - (sbb[2] - sbb[0]) // 2 - sbb[0], y - sbb[1]),
+                        sub, font=font_wm_sub, fill=ink_soft,
+                    )
+                    y += (sbb[3] - sbb[1]) + int(size * 0.016)
+                else:
+                    y += int(size * 0.010)
+
+        # ── BODY COPY ──────────────────────────────────────────────────────
+        if copy_here and body:
+            copy_text = str(body).strip()
+            if copy_text:
+                for raw_line in copy_text.split("\n")[:3]:
+                    line = raw_line.strip()
+                    if not line:
+                        y += int(size * 0.008)
+                        continue
+                    lbb = draw.textbbox((0, 0), line, font=font_copy)
+                    draw.text(
+                        (cx - (lbb[2] - lbb[0]) // 2 - lbb[0], y - lbb[1]),
+                        line, font=font_copy, fill=ink_soft,
+                    )
+                    y += (lbb[3] - lbb[1]) + int(size * 0.010)
+                y += int(size * 0.012)
+
+        # ── SEAL ───────────────────────────────────────────────────────────
+        if seal_here and seal:
+            seal_text = str(seal.get("text", "")).strip()
+            if seal_text:
+                sbb = draw.textbbox((0, 0), seal_text, font=font_seal)
+                sw, sh = sbb[2] - sbb[0], sbb[3] - sbb[1]
+                pad_x = max(int(size * 0.016), 8)
+                pad_y = max(int(size * 0.009), 5)
+                box_w = sw + pad_x * 2
+                box_h = sh + pad_y * 2
+                sx = cx - box_w // 2
+                # El sello cierra el bloque tipográfico (wordmark → copy → sello).
+                # El pie del canvas lo ocupa el DataBlock editorial (título y
+                # autor), así que el sello no compite por esa zona.
+                sy = y
+
+                seal_style = str(seal.get("style", "stamp")).lower()
+                if seal_style == "label":
+                    draw.text(
+                        (sx + pad_x, sy + pad_y - sbb[1]),
+                        seal_text, font=font_seal, fill=ink_soft,
+                    )
+                else:  # stamp: recuadro con borde
+                    draw.rectangle(
+                        [sx, sy, sx + box_w, sy + box_h],
+                        outline=accent, width=max(2, int(size * 0.0035)),
+                    )
+                    draw.text(
+                        (sx + pad_x, sy + pad_y - sbb[1]),
+                        seal_text, font=font_seal, fill=accent,
+                    )
+
+        result_canvas = Image.alpha_composite(canvas, layer)
+        crop_box = layer.getbbox()
+        if not crop_box:
+            return None, result_canvas
+        return layer.crop(crop_box), result_canvas
+
+    # ── Tratamientos tipográficos del wordmark ─────────────────────────────
+
+    def _draw_graffiti_wordmark(
+        self, draw, text: str, font, pos: tuple[int, int], color, size: int,
+    ) -> None:
+        """Wordmark con chorreones bajo las letras."""
+        x, y = pos
+        draw.text(pos, text, font=font, fill=color)
+        rng = random.Random(hash(text) & 0xFFFFFFFF)
+        for i in range(max(2, len(text) // 2)):
+            dx = x + int(size * 0.02) + rng.randint(0, max(int(size * 0.30), 10))
+            dy = y + int(size * 0.055) + rng.randint(0, int(size * 0.010))
+            length = int(size * (0.012 + rng.random() * 0.030))
+            width = max(2, int(size * 0.004))
+            draw.line([(dx, dy), (dx, dy + length)], fill=color, width=width)
+
+    def _draw_brush_wordmark(
+        self, draw, text: str, font, pos: tuple[int, int], color, size: int,
+    ) -> None:
+        """Wordmark 'brush': doble pasada desplazada como eco de pincel."""
+        x, y = pos
+        off = max(2, int(size * 0.006))
+        draw.text((x + off, y + off), text, font=font,
+                  fill=(color[0], color[1], color[2], max(color[3] - 110, 0)))
+        draw.text(pos, text, font=font, fill=color)
+
+    def _draw_embroidery_stitches(
+        self, draw, text: str, font, pos: tuple[int, int], color, size: int,
+    ) -> None:
+        """Wordmark 'embroidery': puntadas punteadas por debajo del texto."""
+        x, y = pos
+        bb = draw.textbbox(pos, text, font=font)
+        line_y = bb[3] + max(3, int(size * 0.008))
+        dash = max(4, int(size * 0.012))
+        gap = max(3, int(size * 0.007))
+        px = bb[0]
+        while px < bb[2]:
+            draw.line([(px, line_y), (min(px + dash, bb[2]), line_y)],
+                      fill=color, width=max(1, int(size * 0.002)))
+            px += dash + gap
 
     def _load_font(self, size: int) -> ImageFont.ImageFont:
         return _load_font(_FONT_MONO, size)

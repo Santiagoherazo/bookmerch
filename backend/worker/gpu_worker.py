@@ -1198,6 +1198,9 @@ async def handle_generate(job, c) -> None:
             # el bloque LayerCompositor (Paso 4-A) pueda usarlo sin NameError cuando
             # design.idea es None y el bloque if design.idea: no se ejecuta.
             learned_style = None
+            # Igual que learned_style: la usa el refine y también el paso 4-A.5
+            # (motivo del frente), que corre fuera del if design.idea.
+            _color_directive = ""
 
             if design.idea:
                 L.info("Refinando prompt con Ollama...")
@@ -1399,8 +1402,8 @@ async def handle_generate(job, c) -> None:
             # FIX grayscale: la directiva de color del estilo aprendido se
             # inyecta al FINAL del prompt (Flux da más peso a los tokens
             # finales) para que su paleta viva prevalezca sobre el sufijo del
-            # bloque literario.
-            _color_directive = ""
+            # bloque literario. (_color_directive se inicializó fuera del
+            # if design.idea para que el paso 4-A.5 también pueda usarla.)
             try:
                 from core.use_cases.style_matcher import build_color_directive
                 _color_directive = build_color_directive(learned_style)
@@ -1482,6 +1485,99 @@ async def handle_generate(job, c) -> None:
             c.design_repo.update_progress(design_id, 100)
             L.ok(f"Resultado guardado en DB — design_id={design_id} imagen={fname}")
 
+        # ── Paso 4-A.5: ComplementPlan (Fase 2) ──────────────────────────
+        # Va ANTES del compositor: el LLM ve el render ya generado y decide
+        # wordmark / seal / body_copy / estrategia del frente, y el compositor
+        # necesita ese plan para renderizar los complementos como capas. Antes
+        # el plan se calculaba en 4-D.5 (después del compositor), así que los
+        # complementos se planificaban y se descartaban.
+        front_art_path = None
+        plan_for_meta = None
+        with L.step("complement_plan"):
+            try:
+                _did_short_c = design_id[:12]
+                flux_cp_path = _Path(fname) if _Path(fname).is_absolute() else _Path(
+                    _outputs_dir, fname
+                )
+                _garment_cp = design.garment.value if design.garment else "tshirt"
+                plan = None
+                if flux_cp_path.exists():
+                    plan = await c.llm.plan_complements(
+                        render_image    = flux_cp_path.read_bytes(),
+                        garment         = _garment_cp,
+                        style           = design.style.value,
+                        analysis        = analysis,
+                        idea            = design.idea,
+                        diptych_hint    = blueprint.narrative_diptych.to_prompt_directive()
+                                         if (blueprint and getattr(blueprint, "narrative_diptych", None)) else "",
+                        typography_hint = blueprint.typography.to_prompt_directive()
+                                         if (blueprint and getattr(blueprint, "typography", None)) else "",
+                    )
+                plan_for_meta = plan.to_dict() if plan else None
+
+                # Arte independiente del frente según el plan (CROP / GENERATE / fallback)
+                if plan and plan.front_design and plan.front_design.strategy.value != "none":
+                    from core.use_cases.front_art import crop_front_art
+
+                    if plan.front_design.strategy.value == "generate" and plan.front_design.generate_hint:
+                        try:
+                            # El motivo del frente hereda la directiva de color del
+                            # estilo para no salir de otra paleta (o en gris).
+                            _front_prompt = plan.front_design.generate_hint
+                            if _color_directive:
+                                _front_prompt = f"{_front_prompt} {_color_directive}"
+                            _fname_front = await c.flux.generate(
+                                prompt     = _front_prompt,
+                                negative   = negative,
+                                width      = job.width,
+                                height     = job.height,
+                                design_dir = _design_dir,
+                            )
+                            _front_cand = _Path(_fname_front) if _Path(_fname_front).is_absolute() else _Path(
+                                _outputs_dir, _fname_front
+                            )
+                            if _front_cand.exists():
+                                front_art_path = _front_cand
+                        except Exception as _genf:
+                            L.warn(f"complement_plan: GENERATE falló ({_genf}) — degradando a CROP")
+
+                    if not front_art_path:
+                        _front_bytes = await asyncio.get_running_loop().run_in_executor(
+                            None,
+                            lambda: crop_front_art(
+                                flux_bytes = flux_cp_path.read_bytes(),
+                                crop_hint  = plan.front_design.crop_hint or "",
+                            ),
+                        )
+                        front_art_path = _design_dir / f"front_art_{_did_short_c}.png"
+                        front_art_path.write_bytes(_front_bytes)
+                        try:
+                            c.storage.save_bytes(
+                                f"{design_id}/front_art_{_did_short_c}.png",
+                                _front_bytes,
+                                content_type="image/png",
+                            )
+                        except Exception:
+                            pass
+
+                _update_cp = getattr(c.design_repo, "update_result_complement", None)
+                if _update_cp and callable(_update_cp):
+                    _update_cp(
+                        design_id,
+                        plan_for_meta or {},
+                        f"{design_id}/front_art_{_did_short_c}.png" if front_art_path else "",
+                    )
+                L.ok(
+                    f"ComplementPlan OK — front_strategy="
+                    f"{plan.front_design.strategy.value if plan and plan.front_design else 'none'} "
+                    f"front_art={'yes' if front_art_path else 'no'} "
+                    f"wordmark={bool(plan and plan.wordmark and plan.wordmark.text)} "
+                    f"seal={bool(plan and plan.seal and plan.seal.text)} "
+                    f"copy={bool(plan and plan.body_copy)}"
+                )
+            except Exception as e_cp2:
+                L.warn(f"complement_plan falló (no crítico) — reverso usa arte completo: {e_cp2}")
+
         # ── Paso 4-A: LayerCompositor — 4 capas + filtros de producción ───
         compositor_result = None
         with L.step("layer_compositor"):
@@ -1501,6 +1597,8 @@ async def handle_generate(job, c) -> None:
                             target_size           = job.width,
                             generate_print_asset  = True,
                             learned_style         = learned_style,
+                            complement_plan       = plan_for_meta,
+                            side                  = "back",
                         )
                     )
                     L.ok(
@@ -1672,86 +1770,6 @@ async def handle_generate(job, c) -> None:
                     )
             except Exception as e_svg:
                 L.warn(f"PrintSVG falló (no crítico): {e_svg}")
-
-        # ── Paso 4-D.5: ComplementPlan — reverso independiente (F3 B1) ────
-        front_art_path = None
-        plan_for_meta = None
-        with L.step("complement_plan"):
-            try:
-                _did_short_c = design_id[:12]
-                flux_cp_path = _Path(fname) if _Path(fname).is_absolute() else _Path(
-                    _outputs_dir, fname
-                )
-                _garment_cp = design.garment.value if design.garment else "tshirt"
-                plan = None
-                if flux_cp_path.exists():
-                    plan = await c.llm.plan_complements(
-                        render_image    = flux_cp_path.read_bytes(),
-                        garment         = _garment_cp,
-                        style           = design.style.value,
-                        analysis        = analysis,
-                        idea            = design.idea,
-                        diptych_hint    = blueprint.narrative_diptych.to_prompt_directive()
-                                         if (blueprint and getattr(blueprint, "narrative_diptych", None)) else "",
-                        typography_hint = blueprint.typography.to_prompt_directive()
-                                         if (blueprint and getattr(blueprint, "typography", None)) else "",
-                    )
-                plan_for_meta = plan.to_dict() if plan else None
-
-                # Arte independiente del frente según el plan (CROP / GENERATE / fallback)
-                if plan and plan.front_design and plan.front_design.strategy.value != "none":
-                    from core.use_cases.front_art import crop_front_art
-
-                    if plan.front_design.strategy.value == "generate" and plan.front_design.generate_hint:
-                        try:
-                            _fname_front = await c.flux.generate(
-                                prompt     = plan.front_design.generate_hint,
-                                negative   = negative,
-                                width      = job.width,
-                                height     = job.height,
-                                design_dir = _design_dir,
-                            )
-                            _front_cand = _Path(_fname_front) if _Path(_fname_front).is_absolute() else _Path(
-                                _outputs_dir, _fname_front
-                            )
-                            if _front_cand.exists():
-                                front_art_path = _front_cand
-                        except Exception as _genf:
-                            L.warn(f"complement_plan: GENERATE falló ({_genf}) — degradando a CROP")
-
-                    if not front_art_path:
-                        _front_bytes = await asyncio.get_running_loop().run_in_executor(
-                            None,
-                            lambda: crop_front_art(
-                                flux_bytes = flux_cp_path.read_bytes(),
-                                crop_hint  = plan.front_design.crop_hint or "",
-                            ),
-                        )
-                        front_art_path = _design_dir / f"front_art_{_did_short_c}.png"
-                        front_art_path.write_bytes(_front_bytes)
-                        try:
-                            c.storage.save_bytes(
-                                f"{design_id}/front_art_{_did_short_c}.png",
-                                _front_bytes,
-                                content_type="image/png",
-                            )
-                        except Exception:
-                            pass
-
-                _update_cp = getattr(c.design_repo, "update_result_complement", None)
-                if _update_cp and callable(_update_cp):
-                    _update_cp(
-                        design_id,
-                        plan_for_meta or {},
-                        f"{design_id}/front_art_{_did_short_c}.png" if front_art_path else "",
-                    )
-                L.ok(
-                    f"ComplementPlan OK — front_strategy="
-                    f"{plan.front_design.strategy.value if plan and plan.front_design else 'none'} "
-                    f"front_art={'yes' if front_art_path else 'no'}"
-                )
-            except Exception as e_cp2:
-                L.warn(f"complement_plan falló (no crítico) — reverso usa arte completo: {e_cp2}")
 
         # ── Paso 4-E: compositor MADWAYS — mockup real sobre prenda ─────
         with L.step("madways_compositor"):
