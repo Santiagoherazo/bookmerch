@@ -284,32 +284,40 @@ _BLOCK_DEFAULT_FILTERS: dict[LiteraryBlock, ProductionFilters] = {
 
 
 # ── Configuración de Prompt Prefix/Suffix por bloque ─────────────────────────
+#
+# FIX grayscale: estos prefix/suffix fijan TÉCNICA y COMPOSICIÓN, nunca un
+# esquema de color. Antes cada bloque imponía una paleta (A: "high contrast
+# black and white", B: "2-color visual", C: "dark atmospheric", D: "muted
+# tones", E: "limited color") y esa imposingPhrase viajaba al final del
+# prompt, pisando la paleta del estilo aprendido: todas las imágenes salían
+# grises. El color ahora lo decide el estilo aprendido (ver
+# style_matcher.build_color_directive) y, sin estilo, la idea.
 
 _BLOCK_PROMPT_CONFIG: dict[LiteraryBlock, dict] = {
     LiteraryBlock.A_SCIENCES: {
         "prefix": "precise technical illustration, clean diagram composition, scientific blueprint,",
-        "suffix": "centered single subject, high contrast black and white, minimal background, screen print ready, bold clear linework, no gradients, no text,",
+        "suffix": "centered single subject, sharp focal contrast, minimal background, screen print ready, bold clear linework, no text,",
         "negative": ["photorealistic", "3d render", "blurry", "watercolor", "busy background", "multiple subjects"],
     },
     LiteraryBlock.B_PHILOSOPHY: {
         "prefix": "bold propaganda poster composition, single iconic central figure, constructivist art, powerful silhouette,",
-        "suffix": "stark high contrast, 2-color visual, strong focal point, centered composition, DTG ready, no gradients, no text,",
-        "negative": ["cute", "cartoonish", "pastel", "watercolor", "photorealistic", "multiple elements", "busy"],
+        "suffix": "stark high contrast, strong focal point, centered composition, DTG ready, no text,",
+        "negative": ["cute", "cartoonish", "watercolor", "photorealistic", "multiple elements", "busy"],
     },
     LiteraryBlock.C_FICTION: {
-        "prefix": "dramatic dark etching, single dominant subject centered, woodblock print aesthetic, chiaroscuro lighting,",
-        "suffix": "bold ink illustration, dark atmospheric background, clear subject silhouette, black background compatible, DTG ready, no text, no fine gradients,",
-        "negative": ["watercolor", "pastel", "cute", "children illustration", "3d render", "multiple subjects scattered"],
+        "prefix": "dramatic etching, single dominant subject centered, woodblock print aesthetic, chiaroscuro lighting,",
+        "suffix": "bold ink illustration, atmospheric depth, clear subject silhouette, background compatible, DTG ready, no text,",
+        "negative": ["watercolor", "cute", "children illustration", "3d render", "multiple subjects scattered"],
     },
     LiteraryBlock.D_ROMANCE: {
         "prefix": "elegant lyrical illustration, single delicate centered motif, fine linework, botanical style,",
-        "suffix": "soft refined composition, clean minimal background, centered subject, muted tones, print-on-demand ready, no text,",
-        "negative": ["gore", "dark", "violent", "photorealistic", "mechanical", "busy", "multiple subjects"],
+        "suffix": "soft refined composition, clean minimal background, centered subject, print-on-demand ready, no text,",
+        "negative": ["gore", "violent", "photorealistic", "mechanical", "busy", "multiple subjects"],
     },
     LiteraryBlock.E_SPECIAL: {
         "prefix": "archival editorial illustration, single classic centered figure or symbol, vintage engraving style,",
-        "suffix": "aged refined composition, clean isolated subject, limited color, classic typography feel, DTG ready, no text,",
-        "negative": ["modern", "digital art", "neon", "cyberpunk", "photorealistic", "cluttered"],
+        "suffix": "aged refined composition, clean isolated subject, classic typography feel, DTG ready, no text,",
+        "negative": ["modern", "photorealistic", "cluttered"],
     },
 }
 

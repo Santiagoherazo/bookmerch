@@ -60,22 +60,30 @@ def blueprint_from_job_field(raw: Optional[str]) -> Optional[DesignBlueprint]:
 def enrich_prompt_with_blueprint(
     base_prompt: str,
     blueprint: Optional[DesignBlueprint],
+    color_directive: str = "",
 ) -> str:
     """
     Enriquece el prompt final de Flux con el prefijo y sufijo del blueprint.
     Llamar en gpu_worker.py justo antes de pasar el prompt a ComfyUI.
 
     Si no hay blueprint (libros procesados antes del v39), devuelve el prompt sin cambios.
+
+    color_directive (FIX grayscale): directiva de color derivada del estilo
+    aprendido. Se coloca AL FINAL del prompt porque en Flux los tokens finales
+    tienen más peso — así la paleta viva del estilo prevalece sobre cualquier
+    directiva de color genérica del bloque literario.
     """
-    if not blueprint:
+    if not blueprint and not color_directive:
         return base_prompt
 
     parts = []
-    if blueprint.prompt_prefix:
+    if blueprint and blueprint.prompt_prefix:
         parts.append(blueprint.prompt_prefix)
     parts.append(base_prompt)
-    if blueprint.prompt_suffix:
+    if blueprint and blueprint.prompt_suffix:
         parts.append(blueprint.prompt_suffix)
+    if color_directive:
+        parts.append(color_directive)
 
     return " ".join(p.strip().rstrip(",") for p in parts if p.strip())
 

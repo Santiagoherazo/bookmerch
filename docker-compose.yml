@@ -355,6 +355,8 @@ services:
       LOG_DIR:             /logs
       GPU_MODE:            ${GPU_MODE:-auto}
       PYTHONUNBUFFERED:    "1"
+      # No escribir __pycache__ sobre ./backend (mount) — evita caches de root.
+      PYTHONDONTWRITEBYTECODE: "1"
       OUTPUTS_DIR:         /app/outputs
       MINIO_ENDPOINT:      minio:9000
       MINIO_ACCESS_KEY:    ${MINIO_ACCESS_KEY:-bookmerch}
@@ -431,6 +433,8 @@ services:
       LOG_DIR:             /logs
       GPU_MODE:            ${GPU_MODE:-auto}
       PYTHONUNBUFFERED:    "1"
+      # No escribir __pycache__ sobre ./backend (mount) — evita caches de root.
+      PYTHONDONTWRITEBYTECODE: "1"
       MINIO_ENDPOINT:      minio:9000
       MINIO_ACCESS_KEY:    ${MINIO_ACCESS_KEY:-bookmerch}
       MINIO_SECRET_KEY:    ${MINIO_SECRET_KEY:-bookmerch123}

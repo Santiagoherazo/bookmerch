@@ -1224,6 +1224,54 @@ async def handle_generate(job, c) -> None:
                             L.warn(f"Estilo aprendido {design.learned_style_id} no encontrado en DB")
                     except Exception as e:
                         L.warn(f"No se pudo cargar estilo aprendido: {e}")
+                else:
+                    # ── AUTO-SELECCIÓN de estilo aprendido (Fase 1) ────────
+                    # El Studio (StudioView) nunca pasa learned_style_id, así que
+                    # el pipeline elige el mejor estilo aprendido según la idea y
+                    # el análisis del libro. Fallback: seguir sin estilo.
+                    try:
+                        from pathlib import Path
+                        from infrastructure.skills import StyleLearnerDB
+                        from core.use_cases.style_matcher import select_best_style
+                        data_dir = Path(os.getenv("DATA_DIR", "/app/uploads"))
+                        _style_db = StyleLearnerDB(data_dir)
+                        _styles = _style_db.list_styles()
+                        _idea_dict = {
+                            "nombre":           design.idea.nombre,
+                            "tipo":             design.idea.tipo,
+                            "descripcion":      design.idea.descripcion,
+                            "elemento_central": design.idea.elemento_central,
+                            "composicion":      getattr(design.idea, "composicion", ""),
+                            "prompt_en":        design.idea.prompt_en,
+                            "paleta":           design.idea.paleta,
+                        }
+                        _analysis_dict = None
+                        if analysis:
+                            _analysis_dict = {
+                                "genero":             getattr(analysis, "genero", ""),
+                                "mood":               getattr(analysis, "mood", ""),
+                                "tono_dominante":     getattr(analysis, "tono_dominante", ""),
+                                "temas":              getattr(analysis, "temas", []),
+                                "simbolos":           getattr(analysis, "simbolos", []),
+                                "imagenes_iconicas":  getattr(analysis, "imagenes_iconicas", []),
+                                "personajes":         getattr(analysis, "personajes", []),
+                                "paleta_sugerida":    getattr(analysis, "paleta_sugerida", []),
+                            }
+                        learned_style = select_best_style(
+                            _styles,
+                            idea=_idea_dict,
+                            analysis=_analysis_dict,
+                            garment=design.garment.value,
+                        )
+                        if learned_style:
+                            L.info(
+                                f"Estilo aprendido AUTO-SELECCIONADO: "
+                                f"{learned_style.get('name')} (id={learned_style.get('id')})"
+                            )
+                        else:
+                            L.info("Sin match de estilo aprendido — generando sin estilo de referencia")
+                    except Exception as _as_err:
+                        L.warn(f"Auto-selección de estilo aprendido falló (no crítico): {_as_err}")
 
                 c.design_repo.update_progress(design_id, 20)
                 # v58: buscar técnicas de Flux en internet justo antes de refinar.
@@ -1348,12 +1396,28 @@ async def handle_generate(job, c) -> None:
                     prompt = raw_prompt
 
             # FIX BUG-NEW-3: enriquecer prompt/negative con datos del blueprint
+            # FIX grayscale: la directiva de color del estilo aprendido se
+            # inyecta al FINAL del prompt (Flux da más peso a los tokens
+            # finales) para que su paleta viva prevalezca sobre el sufijo del
+            # bloque literario.
+            _color_directive = ""
+            try:
+                from core.use_cases.style_matcher import build_color_directive
+                _color_directive = build_color_directive(learned_style)
+            except Exception as _cd_err:
+                L.debug(f"build_color_directive no disponible: {_cd_err}")
+
             if blueprint:
-                prompt   = enrich_prompt_with_blueprint(prompt, blueprint)
+                prompt   = enrich_prompt_with_blueprint(prompt, blueprint, _color_directive)
                 negative = enrich_negative_with_blueprint(negative, blueprint)
+                if _color_directive:
+                    L.info(f"Directiva de color del estilo inyectada: {_color_directive[:90]}")
                 L.debug(f"  prompt enriquecido con blueprint:    {prompt!r:.150}")
                 L.debug(f"  negative enriquecido con blueprint:  {negative!r:.80}")
             else:
+                if _color_directive:
+                    prompt = f"{prompt.strip()} {_color_directive}"
+                    L.info(f"Directiva de color del estilo inyectada (sin blueprint): {_color_directive[:90]}")
                 # FIX BUG-4 v44: NO sobreescribir prompt con raw_prompt aquí.
                 # Cuando no hay blueprint pero sí hubo refinamiento exitoso de Ollama,
                 # prompt ya contiene el valor refinado y no debe pisarse.
