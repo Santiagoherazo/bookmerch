@@ -569,10 +569,12 @@ class PostgresDesignRepository(DesignRepository):
         print_asset_url: str,
         layers_applied:  Optional[list] = None,
         filters_applied: Optional[list] = None,
+        scene:           Optional[dict] = None,
     ) -> None:
         _run_sync_worker(self.update_result_composed_async(
             design_id, composed_url, print_asset_url,
             list(layers_applied or []), list(filters_applied or []),
+            scene,
         ))
 
     async def update_result_composed_async(
@@ -582,16 +584,21 @@ class PostgresDesignRepository(DesignRepository):
         print_asset_url: str,
         layers_applied:  Optional[list] = None,
         filters_applied: Optional[list] = None,
+        scene:           Optional[dict] = None,
     ) -> None:
         async with get_session() as s:
+            _meta = {
+                "layers_applied":  list(layers_applied or []),
+                "filters_applied": list(filters_applied or []),
+            }
+            # F0: SceneGraph — lo que leerá el creador para el render en vivo.
+            if scene:
+                _meta["scene"] = scene
             await s.execute(
                 update(DesignRow).where(DesignRow.id == design_id).values(
                     composed_url    = composed_url,
                     print_asset_url = print_asset_url,
-                    compositor_meta = {
-                        "layers_applied":  list(layers_applied or []),
-                        "filters_applied": list(filters_applied or []),
-                    },
+                    compositor_meta = _meta,
                 )
             )
             await s.commit()

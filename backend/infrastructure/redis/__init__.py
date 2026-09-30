@@ -532,6 +532,7 @@ class RedisDesignRepository(DesignRepository):
         print_asset_url: str,
         layers_applied:  Optional[list] = None,
         filters_applied: Optional[list] = None,
+        scene:           Optional[dict] = None,
     ) -> None:
         d = self.find_by_id(design_id)
         if not d:
@@ -542,6 +543,10 @@ class RedisDesignRepository(DesignRepository):
             "layers_applied":  list(layers_applied  or []),
             "filters_applied": list(filters_applied or []),
         }
+        # F0: el SceneGraph viaja acá para que el creador pueda mostrar las
+        # capas y la IA pueda mutarlas en vivo. El PNG queda como un export.
+        if scene:
+            d.compositor_meta["scene"] = scene
         self.save(d)
 
     def update_error(self, design_id: str, error: str) -> None:

@@ -78,6 +78,32 @@ _ISOLATED_SUBJECT = (
 )
 
 
+def _scene_fallback(design_id: str, complement_plan: Optional[dict],
+                    graphic_assets: Optional[list[dict]]) -> Optional[dict]:
+    """SceneGraph mínimo cuando LayerCompositor no llegó a correr.
+
+    El creador necesita capas SIEMPRE para poder mostrar algo y para que la
+    IA tenga sobre qué trabajar. Antes de F0, un fallo del compositor dejaba
+    la pantalla vacía sin salida; ahora al menos hay un grafo con el arte y
+    los extras colocados con la misma geometría que se pintarían.
+    """
+    try:
+        from core.use_cases.layer_compositor import LayerCompositor as _LC
+        _short = str(design_id)[:12]
+        _lc = _LC.__new__(_LC)
+        _sc = _lc.build_scene(
+            target_size     = 1024,
+            complement_plan = complement_plan,
+            graphic_assets  = graphic_assets,
+            hero_url        = f"artwork_{_short}.png",
+            front_url       = f"front_art_{_short}.png",
+            side            = "back",
+        )
+        return _sc.to_dict()
+    except Exception:
+        return None
+
+
 def _estilizar_titulo(texto: str) -> str:
     palabras = [w for w in texto.split() if w]
     salida = []
@@ -1688,6 +1714,7 @@ async def handle_generate(job, c) -> None:
 
         # ── Paso 4-A: LayerCompositor — 4 capas + filtros de producción ───
         compositor_result = None
+        scene_json: Optional[dict] = None
         with L.step("layer_compositor"):
             try:
                 # FIX BUG-NEW-15: LayerCompositor ya importado en el módulo (línea 41), no reimportar aquí
@@ -1714,6 +1741,15 @@ async def handle_generate(job, c) -> None:
                         f"LayerCompositor OK — capas: {compositor_result.layers_applied} "
                         f"filtros: {compositor_result.filters_applied}"
                     )
+                    # F0: el grafo del diseño viaja a la DB dentro de
+                    # compositor_meta. Es lo que va a leer el creador para
+                    # mostrar las capas y lo que la IA va a mutar en vivo.
+                    if compositor_result.scene_json:
+                        scene_json = compositor_result.scene_json
+                        L.ok(
+                            f"SceneGraph emitido — {len(scene_json.get('layers', []))} "
+                            f"capas listas para el creador"
+                        )
                 else:
                     L.warn(f"LayerCompositor: archivo no encontrado en {flux_path} (no crítico)")
             except Exception as e_comp:
@@ -1966,6 +2002,13 @@ async def handle_generate(job, c) -> None:
                         print_asset_url = fname,
                         layers_applied  = ["garment_template", "artwork", "text_madways", "vignette"],
                         filters_applied = ["remove_white_bg", "blend_mode", "madways_vignette"],
+                        # F0: el grafo ya emitido por LayerCompositor. Si el
+                        # compositor no corrió (flujo sin madways), el grafo se
+                        # construye igual desde los assets para que el creador
+                        # nunca se quede sin capas que mostrar.
+                        scene = scene_json or _scene_fallback(
+                            design_id, plan_for_meta, graphic_assets
+                        ),
                     )
 
                 L.ok(

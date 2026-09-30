@@ -36,6 +36,10 @@ from pathlib import Path
 from typing import Optional
 from dataclasses import dataclass
 
+from core.domain.scene import (
+    SceneGraph, Layer, LayerKind, TextAlign, Transform,
+)
+
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter, ImageEnhance, ImageFont, ImageChops
 
@@ -56,6 +60,10 @@ class CompositorResult:
     data_block_png:   Optional[bytes] = None
     layers_applied:   list[str] = None
     filters_applied:  list[str] = None
+    # F0: el grafo del diseño. Es lo que el creador va a mostrar y sobre lo que
+    # la IA va a trabajar en vivo. El PNG de arriba pasa a ser un export.
+    scene:            "SceneGraph | None" = None
+    scene_json:       Optional[dict] = None
 
     def __post_init__(self):
         if self.layers_applied  is None: self.layers_applied  = []
@@ -201,12 +209,25 @@ class LayerCompositor:
                 layers_applied.extend(_ga_applied)
 
         # ── Exportar ───────────────────────────────────────────────────────
+        # F0: construir el grafo ANTES de exportar. La URL del hero se deriva
+        # del mismo archivo que se acaba de leer, así que grafo y PNG
+        # describen exactamente la misma escena.
+        scene = self.build_scene(
+            target_size      = target_size,
+            complement_plan  = complement_plan,
+            graphic_assets   = graphic_assets,
+            hero_url         = Path(flux_image_path).name,
+            side             = side,
+        )
+
         return CompositorResult(
             print_asset_png  = self._to_png_bytes(print_asset),
             composed_png     = self._to_png_bytes(canvas),
             data_block_png   = self._to_png_bytes(data_block_img) if data_block_img else None,
             layers_applied   = layers_applied,
             filters_applied  = filters_applied,
+            scene            = scene,
+            scene_json       = scene.to_dict(),
         )
 
     # ══════════════════════════════════════════════════════════════════════
@@ -1536,6 +1557,137 @@ class LayerCompositor:
     #  ELEMENTOS GRÁFICOS (Fase 2B) — imágenes extra generadas con Flux
     # ══════════════════════════════════════════════════════════════════════
 
+    @staticmethod
+    def graphic_geometry(role: str, scale: float, size: int
+                         ) -> tuple[int, int, int, int]:
+        """Posición y tamaño de un elemento gráfico extra, en píxeles.
+
+        Devuelve (margin, x, y, el_size).
+
+        Esta es la ÚNICA fuente de verdad de la geometría de los extras: la
+        usan tanto el pintado (_place_graphic_elements) como la construcción
+        del SceneGraph (build_scene). Si viviera en dos sitios, el grafo y el
+        PNG podrían discrepar y habría dos verdades — que es exactamente el
+        problema que el grafo viene a eliminar.
+        """
+        margin  = int(size * 0.06)
+        zone_w  = size - margin * 2
+        s       = float(scale or 0.22)
+        el_size = max(24, int(zone_w * min(max(s, 0.05), 0.60)))
+
+        role = (role or "badge").lower()
+        if role == "motif":                       # superior izquierda
+            x, y = margin, margin
+        elif role == "corner":                    # inferior derecha
+            x, y = size - margin - el_size, size - margin - el_size
+        else:                                     # badge — inferior izquierda
+            x, y = margin, size - margin - el_size
+        return margin, x, y, el_size
+
+    def build_scene(self, target_size: int, complement_plan: Optional[dict] = None,
+                    graphic_assets: Optional[list[dict]] = None,
+                    front_art_path: Optional[str] = None,
+                    hero_url: Optional[str] = None,
+                    front_url: Optional[str] = None,
+                    side: str = "back") -> "SceneGraph":
+        """Construye el SceneGraph del diseño ya compuesto.
+
+        Es la fase F0: el grafo pasa a ser la fuente de verdad y el PNG a ser
+        un export. Este método NO pinta nada — solo describe lo que el
+        compositor ya dibuja, para que el creador pueda mostrarlo, moverlo y
+        dejar que la IA lo modifique en vivo.
+
+        La geometría de los extras sale de graphic_geometry(), la MISMA que usa
+        el pintado, así que grafo y PNG no pueden divergir.
+        """
+        g = SceneGraph(canvas=target_size)
+        z = 0
+
+        if hero_url:
+            g.layers.append(Layer(
+                id="hero", kind=LayerKind.IMAGE, name="arte central",
+                asset_url=hero_url, natural_size=(target_size, target_size),
+                transform=Transform(0.5, 0.5, 1.0), z=z, side=side,
+            ))
+            z += 1
+
+        # Texto: el LLM lo decidió y el compositor lo pintó con fuentes reales.
+        # Aquí queda declarado con su geometría nominal para que la IA pueda
+        # moverlo y el usuario arrastrarlo sin pasar por un re-render.
+        if complement_plan:
+            ink = self._text_ink_for(blueprint=None)
+            for key, kind_name, lname in (
+                ("wordmark",   "wordmark", "titular"),
+                ("seal",       "seal",     "sello"),
+                ("body_copy",  "body",     "copy"),
+            ):
+                spec = complement_plan.get(key)
+                if not spec:
+                    continue
+                txt = spec.get("text") if isinstance(spec, dict) else None
+                if not txt:
+                    continue
+                st = (spec.get("side") or "back") if isinstance(spec, dict) else "back"
+                g.layers.append(Layer(
+                    id=key, kind=LayerKind.TEXT, name=lname, text=txt,
+                    font_path=spec.get("font_path") if isinstance(spec, dict) else None,
+                    font_size=0.09 if key != "body_copy" else 0.045,
+                    align=TextAlign.CENTER, fill=ink, z=z, side=st,
+                    transform=self._nominal_transform_for_text(key, target_size),
+                    meta={"realizado_por_compositor": True},
+                ))
+                z += 1
+
+        # Extras: posición y tamaño idénticos a los que se pintaron.
+        for i, ga in enumerate(graphic_assets or [], start=1):
+            path = ga.get("path") or ga.get("filename")
+            role = str(ga.get("role", "badge")).lower()
+            scale = float(ga.get("scale", 0.22) or 0.22)
+            st = str(ga.get("side", "back"))
+            url = ga.get("filename") or (Path(path).name if path else None)
+            _, px, py, el_size = self.graphic_geometry(role, scale, target_size)
+            g.layers.append(Layer(
+                id=f"graphic_{i}_{role}", kind=LayerKind.IMAGE,
+                name=f"{role} extra", asset_url=url,
+                natural_size=(el_size, el_size),
+                transform=Transform(
+                    x=(px + el_size / 2) / target_size,
+                    y=(py + el_size / 2) / target_size,
+                    scale=1.0,
+                ),
+                z=z, side=st, meta={"caption": ga.get("caption", "")},
+            ))
+            z += 1
+
+        if front_art_path and side == "back" and front_url:
+            g.layers.append(Layer(
+                id="front_art", kind=LayerKind.IMAGE, name="frente",
+                asset_url=front_url, natural_size=(target_size, target_size),
+                transform=Transform(0.5, 0.5, 1.0), z=z, side="front",
+            ))
+
+        g._renumber()
+        return g
+
+    @staticmethod
+    def _nominal_transform_for_text(key: str, size: int) -> Transform:
+        """Posición nominal del texto. El compositor la refina con su propia
+        lógica de tratamientos (clean/graffiti/brush/...); aquí se declara la
+        base para que exista una capa movible desde el primer frame."""
+        if key == "wordmark":
+            return Transform(0.5, 0.80, 1.0)
+        if key == "seal":
+            return Transform(0.24, 0.24, 1.0)
+        return Transform(0.5, 0.90, 1.0)
+
+    @staticmethod
+    def _text_ink_for(blueprint) -> tuple[int, int, int, int]:
+        """Tinta por defecto para el texto. El compositor usa un criterio más
+        fino (derivado del visual_tone del blueprint); sin blueprint disponible
+        en esta fase se usa la tinta clara, que es la más segura sobre arte
+        oscuro."""
+        return (238, 236, 222, 255)
+
     def _place_graphic_elements(
         self, canvas: Image.Image, elements: list, size: int, blueprint = None,
     ) -> tuple[list[str], Image.Image]:
@@ -1583,7 +1735,8 @@ class LayerCompositor:
 
             role    = str(el.get("role", "badge")).lower()
             scale   = float(el.get("scale", 0.22) or 0.22)
-            el_size = max(24, int(zone_w * min(max(scale, 0.05), 0.60)))
+            # Geometría compartida con el SceneGraph (ver graphic_geometry).
+            _gm, x, y, el_size = self.graphic_geometry(role, scale, size)
 
             if role == "border":
                 # Filete: marco fino alrededor del print zone, con hueco para
@@ -1600,17 +1753,6 @@ class LayerCompositor:
                 continue
 
             art = art.resize((el_size, el_size), Image.LANCZOS)
-
-            # Posiciones por rol (todas dentro del print zone).
-            if role == "motif":
-                x = margin
-                y = margin
-            elif role == "corner":
-                x = size - margin - el_size
-                y = size - margin - el_size
-            else:  # badge — inferior izquierda
-                x = margin
-                y = size - margin - el_size
 
             layer = Image.new("RGBA", (size, size), (0, 0, 0, 0))
             layer.paste(art, (x, y), art)
