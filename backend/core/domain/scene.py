@@ -1,0 +1,285 @@
+"""
+F0 — SceneGraph: la representación intermedia del diseño.
+
+Por qué existe esto
+-------------------
+Hoy el diseño es un PNG plano "horneado" por el compositor. Mover o agrandar
+un elemento implica reejecutar todo el render (~8 min). Eso hace imposible
+cualquier experiencia en vivo: no es un problema de streaming, es que no hay
+una capa que se pueda mover en O(1).
+
+El SceneGraph es esa capa que faltaba. Pasa a ser la fuente de verdad y el
+PNG deja de ser el diseño para ser apenas un export. Tres consumidores
+comparten el mismo modelo:
+
+  1. El agente de diseño, que emite mutaciones (mover/escalar/rotar/
+     cambiar texto/cambiar color/añadir o quitar capa).
+  2. El canvas del creador, que las aplica a 60 fps.
+  3. El exportador Pillow, que rasteriza el grafo a PNG/mockup/print.
+
+Invariante de paridad
+---------------------
+`render()` debe producir un PNG idéntico al que produce hoy el compositor
+por la vía vieja. Si no hay paridad, el resto de las fases es fiction: habría
+dos verdades. Por eso el renderer se valida contra el compositor existente
+antes de tocar nada del pipeline en producción.
+
+Unidades
+--------
+Todas las coordenadas y tamaños son NORMALIZADOS (0..1) respecto al lienzo,
+independientemente de los píxeles que se exporten. Así el mismo grafo se
+renderiza igual en un canvas de 400 px, en un PNG de 1024 px y en la textura
+del visor 3D, sin reescalar coordenadas a mano en cada consumidor.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, field, asdict
+from enum import Enum
+from typing import Any, Optional
+
+
+class LayerKind(str, Enum):
+    IMAGE = "image"   # artwork, front_art, graphic_* — siempre RGBA
+    TEXT  = "text"    # wordmark, sello, body copy — fuente real, nunca Flux
+
+
+class BlendMode(str, Enum):
+    NORMAL = "normal"
+    MULTIPLY = "multiply"
+    SCREEN  = "screen"
+    OVERLAY = "overlay"
+
+
+class TextAlign(str, Enum):
+    LEFT   = "left"
+    CENTER = "center"
+    RIGHT  = "right"
+
+
+@dataclass
+class Transform:
+    """Transformación 2D de una capa, en unidades normalizadas.
+
+    x, y      centro de la capa, 0..1 respecto al lienzo.
+    scale     factor relativo al tamaño natural de la capa (1 = natural).
+    rotation  grados, sentido antihorario, alrededor del centro.
+    opacity   0..1.
+    """
+    x:        float = 0.5
+    y:        float = 0.5
+    scale:    float = 1.0
+    rotation: float = 0.0
+    opacity:  float = 1.0
+
+    def clamped(self) -> "Transform":
+        return Transform(
+            x       = min(1.5, max(-0.5, self.x)),
+            y       = min(1.5, max(-0.5, self.y)),
+            scale   = min(4.0, max(0.02, self.scale)),
+            rotation= self.rotation % 360.0,
+            opacity = min(1.0, max(0.0, self.opacity)),
+        )
+
+
+@dataclass
+class Layer:
+    """Un nodo del grafo. Es autocontenido: lleva su propia geometría.
+
+    Guardar la geometría DENTRO de la capa (en vez de un diccionario
+    paralelo) es lo que hace que un delta sea una operación trivial: el
+    agente mueve una capa sin tocar ninguna otra.
+    """
+    id:    str
+    kind:  LayerKind
+    name:  str = ""
+
+    # IMAGE
+    asset_url: Optional[str] = None      # ruta relativa bajo outputs/
+    natural_size: Optional[tuple[int, int]] = None
+
+    # TEXT
+    text:       str = ""
+    font_path:  Optional[str] = None
+    font_size:  float = 0.08              # altura en fracción del lienzo
+    tracking:   float = 0.0               # espaciado extra entre letras
+    line_height:float = 1.15
+    align:      TextAlign = TextAlign.CENTER
+    fill:       tuple[int, int, int, int] = (20, 20, 20, 255)
+
+    transform:  Transform = field(default_factory=Transform)
+    z:          int = 0                   # orden de pintado, mayor = encima
+    blend:      BlendMode = BlendMode.NORMAL
+    visible:    bool = True
+    locked:     bool = False
+    side:       str = "back"              # front | back | both
+    meta:       dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict:
+        d = asdict(self)
+        d["kind"]  = self.kind.value
+        d["blend"] = self.blend.value
+        d["align"] = self.align.value
+        return d
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "Layer":
+        d = dict(d)
+        d.pop("natural_size", None) if d.get("natural_size") is None else None
+        t = d.pop("transform", None) or {}
+        kind = LayerKind(d.pop("kind", "image"))
+        blend = BlendMode(d.pop("blend", "normal"))
+        align = TextAlign(d.pop("align", "center"))
+        fill = tuple(d.pop("fill", (20, 20, 20, 255)))
+        return cls(
+            kind=kind, blend=blend, align=align, fill=fill,  # type: ignore[arg-type]
+            transform=Transform(**t) if isinstance(t, dict) else Transform(**t),
+            **d,
+        )
+
+    # ── Geometría derivada ────────────────────────────────────────────
+    def size_at(self, canvas: int) -> tuple[int, int]:
+        """Tamaño en píxeles de la capa para un lienzo de `canvas` px."""
+        if self.kind is LayerKind.IMAGE:
+            w, h = self.natural_size or (canvas, canvas)
+        else:
+            # El texto se mide por su alto; el ancho sale del texto real.
+            h = max(1, int(self.font_size * canvas * self.transform.scale))
+            w = max(1, int(h * 0.6 * max(1, len(self.text.strip() or "M"))))
+        return (max(1, int(w * self.transform.scale)),
+                max(1, int(h * self.transform.scale)))
+
+    def center_px(self, canvas: int) -> tuple[float, float]:
+        return (self.transform.x * canvas, self.transform.y * canvas)
+
+
+# ── Deltas: lo que el agente emite ─────────────────────────────────────
+
+class DeltaOp(str, Enum):
+    ADD_LAYER    = "add_layer"
+    UPDATE_LAYER = "update_layer"
+    REMOVE_LAYER = "remove_layer"
+    REORDER      = "reorder"
+    NOTE         = "note"      # narración: lo que la IA dice mientras trabaja
+
+
+@dataclass
+class Delta:
+    """Una mutación del grafo. Es la unidad que viaja por el stream.
+
+    Deliberadamente pequeña y plana: el cliente la aplica sin interpretarla,
+    y el exportador la aplica igual. Así lo que se ve en pantalla y lo que se
+    exporta no pueden divergir.
+    """
+    op:   DeltaOp
+    payload: dict[str, Any] = field(default_factory=dict)
+    reason: str = ""      # por qué lo hizo — se muestra en el creador
+
+    def to_dict(self) -> dict:
+        return {"op": self.op.value, "payload": self.payload, "reason": self.reason}
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "Delta":
+        return cls(op=DeltaOp(d["op"]), payload=d.get("payload") or {},
+                   reason=d.get("reason", ""))
+
+
+@dataclass
+class SceneGraph:
+    layers: list[Layer] = field(default_factory=list)
+    canvas: int = 1024
+
+    # ── Consultas ─────────────────────────────────────────────────────
+    def by_id(self, layer_id: str) -> Optional[Layer]:
+        for l in self.layers:
+            if l.id == layer_id:
+                return l
+        return None
+
+    def ordered(self) -> list[Layer]:
+        """Capas en orden de pintado (estable dentro del mismo z)."""
+        return sorted(self.layers, key=lambda l: l.z)
+
+    def visible(self, side: str | None = None) -> list[Layer]:
+        out = [l for l in self.ordered() if l.visible]
+        if side:
+            out = [l for l in out if l.side in (side, "both")]
+        return out
+
+    def bbox(self) -> tuple[float, float, float, float]:
+        """Caja envolvente normalizada de las capas visibles."""
+        if not self.layers:
+            return (0.0, 0.0, 1.0, 1.0)
+        xs, ys, xe, ye = [], [], [], []
+        for l in self.visible():
+            w, h = l.size_at(self.canvas)
+            cx, cy = l.center_px(self.canvas)
+            hw, hh = w / 2, h / 2
+            if l.transform.rotation:
+                rad = math.radians(l.transform.rotation)
+                hw, hh = abs(hw * math.cos(rad)) + abs(hh * math.sin(rad)), \
+                         abs(hw * math.sin(rad)) + abs(hh * math.cos(rad))
+            xs.append(cx - hw); xe.append(cx + hw)
+            ys.append(cy - hh); ye.append(cy + hh)
+        c = self.canvas
+        return (min(xs) / c, min(ys) / c, max(xe) / c, max(ye) / c)
+
+    def overlaps(self, a: str, b: str) -> bool:
+        """¿Las dos capas se solapan? Base del control de composición del agente."""
+        la, lb = self.by_id(a), self.by_id(b)
+        if not la or not lb:
+            return False
+        ax0, ay0, ax1, ay1 = self._layer_box(la)
+        bx0, by0, bx1, by1 = self._layer_box(lb)
+        return not (ax1 <= bx0 or bx1 <= ax0 or ay1 <= by0 or by1 <= ay0)
+
+    def _layer_box(self, l: Layer) -> tuple[float, float, float, float]:
+        w, h = l.size_at(self.canvas)
+        cx, cy = l.center_px(self.canvas)
+        return (cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2)
+
+    # ── Mutaciones ────────────────────────────────────────────────────
+    def apply(self, delta: Delta) -> "SceneGraph":
+        """Aplica un delta in-place y devuelve self (encadenable)."""
+        p = delta.payload
+        if delta.op is DeltaOp.ADD_LAYER:
+            self.layers.append(Layer.from_dict(p["layer"]))
+        elif delta.op is DeltaOp.UPDATE_LAYER:
+            l = self.by_id(p["id"])
+            if l:
+                for k, v in p.get("set", {}).items():
+                    if k == "transform" and isinstance(v, dict):
+                        t = l.transform
+                        l.transform = Transform(
+                            **{**t.__dict__, **v}
+                        ).clamped()
+                    elif hasattr(l, k):
+                        setattr(l, k, v)
+        elif delta.op is DeltaOp.REMOVE_LAYER:
+            self.layers = [l for l in self.layers if l.id != p["id"]]
+        elif delta.op is DeltaOp.REORDER:
+            ids = p.get("order") or []
+            rank = {lid: i for i, lid in enumerate(ids)}
+            for l in self.layers:
+                l.z = rank.get(l.id, l.z)
+        self._renumber()
+        return self
+
+    def apply_all(self, deltas: list[Delta]) -> "SceneGraph":
+        for d in deltas:
+            self.apply(d)
+        return self
+
+    def _renumber(self) -> None:
+        """Reasigna z a 0..n-1 según el orden actual, para que z nunca colisione."""
+        for i, l in enumerate(self.ordered()):
+            l.z = i
+
+    def to_dict(self) -> dict:
+        return {"canvas": self.canvas, "layers": [l.to_dict() for l in self.ordered()]}
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "SceneGraph":
+        return cls(canvas=int(d.get("canvas", 1024)),
+                   layers=[Layer.from_dict(x) for x in d.get("layers", [])])
