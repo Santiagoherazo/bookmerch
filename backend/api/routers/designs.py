@@ -1,11 +1,12 @@
 """Router de diseños."""
 
 import os
+import json
 import uuid
 import redis.asyncio as _redis_async
 from fastapi import APIRouter, HTTPException, Depends, Query
 from fastapi.responses import Response
-from typing import Literal
+from typing import Literal, Optional
 from pydantic import BaseModel
 from container import get_container, WebContainer as Container
 from api.routers.mockup import (
@@ -97,6 +98,24 @@ class GenerateRequest(BaseModel):
     trend_key:        str = ""          # FIX: tendencia seleccionada (y2k_revival, dark_academia, etc.)
 
 
+def _scene_for_api(compositor_meta, design_id: str = "") -> Optional[dict]:
+    """SceneGraph listo para el creador: resuelve cada asset_url del grafo a un
+    endpoint servible (/api/designs/file/<design_id>/<archivo>). Los assets del
+    grafo se guardan como nombre pelado porque viven en outputs/<design_id>/,
+    así que hay que recomponer ese prefijo. Si no hay grafo, devuelve None."""
+    if not isinstance(compositor_meta, dict):
+        return None
+    scene = compositor_meta.get("scene")
+    if not isinstance(scene, dict):
+        return None
+    out = json.loads(json.dumps(scene))  # copia para no mutar lo persistido
+    for layer in out.get("layers", []):
+        au = layer.get("asset_url")
+        if au and not au.startswith(("http://", "https://", "/")):
+            layer["asset_url"] = f"/api/designs/file/{design_id}/{au}" if design_id else f"/api/designs/file/{au}"
+    return out
+
+
 def _design_response(design) -> dict:
     idea = getattr(design, "idea", None)
     return {
@@ -135,6 +154,9 @@ def _design_response(design) -> dict:
         "composed_url":      f"/api/designs/file/{design.composed_url}"    if getattr(design, "composed_url",    None) else None,
         "print_asset_url":   f"/api/designs/file/{design.print_asset_url}" if getattr(design, "print_asset_url", None) else None,
         "compositor_meta":   getattr(design, "compositor_meta", None),
+        # F1: el SceneGraph con las URLs de assets YA resueltas a endpoints
+        # servibles, para que el creador lo pinte sin conocer el mapeo de rutas.
+        "scene":             _scene_for_api(getattr(design, "compositor_meta", None), design.id),
         # F3: reverso independiente — arte de frente derivado + plan de complementos
         "front_art_url":     f"/api/designs/file/{design.front_art_url}" if getattr(design, "front_art_url", None) else None,
         "complement_plan":   getattr(design, "complement_plan", None),
