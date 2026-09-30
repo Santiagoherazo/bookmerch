@@ -187,6 +187,19 @@ class OrchestratorLlmAdapter(LlmPort):
     async def unload(self) -> None:
         await _rpc(self._url, "llm", "unload", kwargs={}, label="unload")
 
+    async def refine_composition(
+        self, scene: dict, idea: DesignIdea | None = None, garment: str = "tshirt",
+        style: str = "lineart", visual_tone: str = "", notas_previas: list | None = None,
+    ) -> list[dict]:
+        # F2: un paso del agente. Devuelve deltas YA saneados por el
+        # orchestrator (ids verificados, rangos acotados, máx. 3).
+        return await _rpc(
+            self._url, "llm", "refine_composition",
+            kwargs={"scene": scene, "idea": idea, "garment": garment, "style": style,
+                    "visual_tone": visual_tone, "notas_previas": notas_previas},
+            label="refine_composition",
+        )
+
     async def plan_complements(
         self, render_image: bytes, garment: str, style: str,
         analysis: BookAnalysis | None = None, idea: DesignIdea | None = None,

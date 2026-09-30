@@ -57,6 +57,13 @@ class Settings(BaseSettings):
     # "timeout" en el SSE mientras el job seguía vivo en el backend.
     generate_deadline_secs: int = 1200   # 20 min — debe ser >= al timeout real de ComfyUI
 
+    # F2: cuántas pasadas de agente afinan la composición EN VIVO tras el
+    # render. 0 = apagado (comportamiento previo a F2). Cada pasada es una
+    # llamada al LLM (con swap de VRAM), así que por defecto 1: el agente mira
+    # la composición una vez y propone hasta 3 ajustes. Subirlo agrega tiempo
+    # de generación; la persona igual puede seguir moviendo capas a mano.
+    agent_refine_passes: int = 1
+
     # Misc
     log_dir:  str = "/logs"
     gpu_mode: str = "auto"

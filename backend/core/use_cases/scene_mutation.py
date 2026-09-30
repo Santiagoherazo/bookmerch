@@ -49,6 +49,25 @@ class MutateSceneUseCase:
         else:
             self._designs.update_scene(design_id, scene)
 
+    async def load_scene_async(self, design_id: str) -> Optional[dict]:
+        """Devuelve el grafo vigente (canal en vivo si hay, si no el persistido).
+
+        Es lo que lee el agente antes de decidir: si la persona movió algo hace
+        un segundo, la IA tiene que razonar sobre ese estado, no sobre el que
+        había cuando terminó el render.
+        """
+        design = await self._load_design(design_id)
+        if not design:
+            return None
+        try:
+            live = await self._live.read_async(design_id)
+            if live and live.get("scene"):
+                return live["scene"]
+        except Exception:
+            pass
+        meta = getattr(design, "compositor_meta", None) or {}
+        return meta.get("scene")
+
     async def execute_async(self, design_id: str,
                             deltas: list[dict]) -> dict:
         """Aplica `deltas` (dict con op/payload/reason) al grafo del diseño.

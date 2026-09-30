@@ -171,6 +171,9 @@ class WorkerContainer:
         self.llm_config  = _make_llm_config(redis_url)
         self.pipeline_lock = RedisPipelineLock(redis_url)  # v73.3
         self.live_scene  = RedisLiveScenePort(redis_url)   # F1: escena en vivo
+        # F2: el agente afina el grafo con el MISMO caso de uso que el arrastre
+        # manual. Un solo camino de mutación, o aparecen dos verdades.
+        self.mutate_scene = MutateSceneUseCase(self.design_repo, self.live_scene)
 
         # Adaptadores con GPU — hablan con el orquestador, no con Ollama/
         # ComfyUI directo. El orquestador es el único proceso que gestiona

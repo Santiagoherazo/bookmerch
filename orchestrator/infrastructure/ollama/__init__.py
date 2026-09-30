@@ -499,6 +499,84 @@ def _dedup_keep_order(items: list[str], key_len: int = 40, limit: int = 20) -> l
     return result
 
 
+def _sanitize_deltas(deltas, layer_ids: set, limit: int = 3) -> list[dict]:
+    """Filtra lo que el LLM devuelve hasta quedar en deltas aplicables.
+
+    Un modelo de 7B con contexto creativo no es de fiar como validador de su
+    propia salida: se le escapan ids o valores fuera de rango. Como estos deltas
+    se aplican solos sobre el grafo que la persona está mirando, acá se aplica
+    el principio de "permitido por defecto": si algo no se puede verificar como
+    seguro, se descarta. Un ajuste de más no cuesta nada (el siguiente paso
+    puede proponerlo); uno mal aplicado arruina la composición sin que nadie
+    pueda deshacerlo todavía.
+    """
+    out: list[dict] = []
+    if not isinstance(deltas, list):
+        return []
+    for d in deltas:
+        if not isinstance(d, dict) or len(out) >= limit:
+            continue
+        if d.get("op") != "update_layer":
+            continue
+        payload = d.get("payload")
+        if not isinstance(payload, dict):
+            continue
+        lid = payload.get("id")
+        if lid not in layer_ids:          # el modelo se inventó una capa
+            continue
+        sets = payload.get("set")
+        if not isinstance(sets, dict) or not sets:
+            continue
+
+        clean: dict = {}
+        t = sets.get("transform")
+        if isinstance(t, dict):
+            ct = {}
+            # El Layer hace merge del transform, así que lo que el modelo no
+            # mencione se preserva; acá sólo validamos lo que sí vino.
+            for key, lo, hi in (("x", 0.05, 0.95), ("y", 0.05, 0.95),
+                                ("scale", 0.3, 2.5), ("rotation", -45.0, 45.0)):
+                v = t.get(key)
+                if v is None:
+                    continue
+                try:
+                    f = float(v)
+                except (TypeError, ValueError):
+                    continue
+                ct[key] = round(min(max(f, lo), hi), 4)
+            if ct:
+                clean["transform"] = ct
+
+        for key in ("text", "fill", "name", "visible", "locked"):
+            if key in sets and sets[key] is not None:
+                v = sets[key]
+                if key == "text":
+                    if isinstance(v, str) and v.strip() and len(v) <= 80:
+                        clean["text"] = v.strip()
+                elif key == "visible" or key == "locked":
+                    if isinstance(v, bool):
+                        clean[key] = v
+                elif key == "fill":
+                    if isinstance(v, (list, tuple)) and 3 <= len(v) <= 4:
+                        try:
+                            clean["fill"] = [float(c) for c in v][:4]
+                        except (TypeError, ValueError):
+                            pass
+                elif key == "name" and isinstance(v, str) and len(v) <= 40:
+                    clean["name"] = v
+
+        if not clean:
+            continue
+        reason = d.get("reason")
+        out.append({
+            "op": "update_layer",
+            "payload": {"id": lid, "set": clean},
+            "reason": (reason.strip()[:180] if isinstance(reason, str) and reason.strip()
+                       else "ajuste de composición"),
+        })
+    return out
+
+
 def _merge_dict_entities(entries: list[dict], name_key: str = "nombre", limit: int = 12) -> list[dict]:
     """
     Combina personajes/escenarios detectados en distintos fragmentos.
@@ -2212,6 +2290,106 @@ Responde SOLO con array JSON de {n} objetos, mismo formato que una idea normal:
             )
 
         return plan
+
+    async def refine_composition(
+        self,
+        scene: dict,
+        idea: Optional["DesignIdea"] = None,
+        garment: str = "tshirt",
+        style: str = "lineart",
+        visual_tone: str = "",
+        notas_previas: Optional[list] = None,
+    ) -> list[dict]:
+        """Un paso de refinamiento EN VIVO de la composición (F2).
+
+        La IA mira el grafo que el creador ya está viendo y propone ajustes
+        concretos —mover, escalar, rotar, cambiar texto, ajustar color— en forma
+        de deltas. No devuelve un render: devuelve mutaciones. El worker las
+        aplica sobre el grafo y las publica, así el cambio se ve al instante en
+        vez de esperar otro ciclo de Flux.
+
+        Que el LLM emita deltas (y no coordenadas libres inventadas) es lo que
+        mantiene al agente dentro del sistema: no puede inventarse capas ni
+        salir del lienzo, y cada cambio queda justificado con un `reason` que se
+        le muestra a la persona.
+        """
+        L = _get_logger()
+        cfg = await self._get_cfg()
+
+        # Vista compacta del grafo: el LLM razona sobre lo que se ve, no sobre
+        # ids opacos. Coordenadas en %, porque así se leen y se comparan.
+        capas = []
+        for l in (scene or {}).get("layers", []):
+            t = l.get("transform") or {}
+            if not l.get("visible", True):
+                continue
+            nat = l.get("natural_size") or [0, 0]
+            capas.append(
+                f"- id={l.get('id')} | tipo={l.get('kind')} | nombre={l.get('name')!r} "
+                f"| texto={(l.get('text') or '')!r} "
+                f"| pos={t.get('x', 0.5):.2f},{t.get('y', 0.5):.2f} "
+                f"| escala={t.get('scale', 1.0):.2f} | rot={t.get('rotation', 0.0):.0f} "
+                f"| z={l.get('z', 0)} | lado={l.get('side', 'back')}"
+                + (f" | tamaño_px={nat[0]}x{nat[1]}" if nat and nat[0] else "")
+            )
+        if not capas:
+            return []
+
+        idea_txt = ""
+        if idea is not None:
+            idea_txt = (
+                f"IDEA DE MERCH:\n"
+                f"- nombre: {getattr(idea, 'nombre', '')}\n"
+                f"- elemento central: {getattr(idea, 'elemento_central', '')}\n"
+                f"- composición: {getattr(idea, 'fuente_narrativa', '')}\n"
+                f"- técnica: {getattr(idea, 'tipo', '')}\n"
+            )
+
+        notas = ""
+        if notas_previas:
+            notas = "\nAJUSTES YA HECHOS (no los repitas):\n" + "\n".join(f"- {n}" for n in notas_previas[-6:])
+
+        system_prompt = build_creative_system("neutral")
+        with L.step("refine_composition"):
+            result = await self._validator.call_with_validation(
+                prompt=(
+                    f"Eres el director de arte de MADWAYS y estás afinando una composición que el "
+                    f"cliente está mirando AHORA MISMO en su pantalla. Se está imprimiendo sobre "
+                    f"un {garment} (estilo {style}"
+                    + (f", tono visual {visual_tone}" if visual_tone else "")
+                    + ").\n\n"
+                    f"{idea_txt}\n"
+                    f"CAPAS ACTUALES (0..1 =normalizado; 0.5,0.5 =centro):\n" + "\n".join(capas) + "\n"
+                    f"{notas}\n"
+                    "Revisá la composición y devolvé HASTA 3 cambios concretos que la mejoren de verdad. "
+                    "Priorizá, en este orden:\n"
+                    "1. CAPAS QUE SE TAPAN entre sí o quedan pegadas al borde — separalas o llevá una al centro.\n"
+                    "2. DESEQUILIBRIO — si todo está en un rincón, mové algo al lado opuesto.\n"
+                    "3. JERARQUÍA — el texto principal (wordmark) no compite con el arte central: "
+                    "separalo un poco o ajustá su tamaño.\n"
+                    "4. TEXTOS — corregí un titular que sea genérico o ilegible por tamaño.\n"
+                    "5. ESCALA — un extra minúsculo o gigante respecto al conjunto.\n\n"
+                    "REGLAS ESTRICTAS:\n"
+                    "- Usá SOLO ids que aparezcan en la lista de capas.\n"
+                    "- Sólo op='update_layer'. Para mover/rotar/escalar, dentro de payload.set.transform.\n"
+                    "- x e y entre 0.12 y 0.88. escala entre 0.5 y 1.8. rotacion entre -25 y 25.\n"
+                    "- Para cambiar el texto: payload.set.text. Para el color: payload.set.fill (RGBA).\n"
+                    "- No hagas cambios cosméticos si la composición ya está bien: devolvé [].\n"
+                    "- Cada cambio necesita un 'reason' de UNA frase en español explicando el porqué.\n\n"
+                    "Responde SOLO con un array JSON válido, sin markdown:\n"
+                    '[{"op":"update_layer","payload":{"id":"wordmark","set":'
+                    '{"transform":{"x":0.5,"y":0.82,"scale":0.95}}},"reason":"baja el titular para que respire el arte"}]'
+                ),
+                expected_type=list,
+                max_tokens=700,
+                max_retries=2,
+                temperature=0.5,
+                system=system_prompt,
+            )
+
+        deltas = _sanitize_deltas(result, {(l.get("id")) for l in (scene or {}).get("layers", [])})
+        L.ok(f"Agente proposing {len(deltas)} ajuste(s) en vivo")
+        return deltas
 
     async def ping(self) -> dict:
         L = _get_logger()

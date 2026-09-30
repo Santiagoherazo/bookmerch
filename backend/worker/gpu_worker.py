@@ -2099,6 +2099,49 @@ async def handle_generate(job, c) -> None:
             except Exception as e_aa:
                 L.warn(f"No se pudo marcar aprobación pendiente (no crítico): {e_aa}")
 
+        # ── Paso 4-F.5 (F2): el agente afina la composición EN VIVO ────────
+        # Corre ANTES de cerrar el stream, a propósito: así la persona ve a la
+        # IA ajustando sobre el mismo grafo que tiene delante, no una versión
+        # distinta que aparece recién al recargar. Usa el mismo
+        # MutateSceneUseCase que el arrastre manual —una sola verdad— y cada
+        # ajuste viaja por SSE con su motivo, para que se pueda discutir.
+        # Es best-effort: si el LLM falla o tarda, el diseño ya está listo.
+        _passes = int(getattr(settings, "agent_refine_passes", 0) or 0)
+        if _passes > 0 and scene_json:
+            with L.step("agente_afina_composicion"):
+                _ag_analysis = locals().get("analysis")
+                _notas: list[str] = []
+                for _i in range(_passes):
+                    try:
+                        _cur = await c.mutate_scene.load_scene_async(design_id)
+                        if not _cur or len(_cur.get("layers") or []) < 2:
+                            break
+                        _deltas = await c.llm.refine_composition(
+                            scene=_cur,
+                            idea=getattr(design, "idea", None),
+                            garment=design.garment.value if getattr(design, "garment", None) else "tshirt",
+                            style=design.style.value if getattr(design, "style", None) else "lineart",
+                            visual_tone=getattr(_ag_analysis, "tono_dominante", "") if _ag_analysis else "",
+                            notas_previas=_notas,
+                        )
+                        if not _deltas:
+                            L.ok(f"Agente pase {_i + 1}: la composición ya está bien — sin cambios")
+                            break
+                        _res = await c.mutate_scene.execute_async(design_id, _deltas)
+                        # Si no refrescáramos scene_json, el publish de cierre
+                        # (done=True, más abajo) republicaría el grafo viejo y
+                        # el canvas vería los ajustes del agente desaparecer.
+                        if _res.get("scene"):
+                            scene_json = _res["scene"]
+                        _n = len(_res.get("applied") or [])
+                        for _d in _deltas:
+                            if _d.get("reason"):
+                                _notas.append(_d["reason"])
+                        L.ok(f"Agente pase {_i + 1}: {_n} ajuste(s) aplicados en vivo")
+                    except Exception as e_ag:
+                        L.warn(f"Agente pase {_i + 1} falló (no crítico): {e_ag}")
+                        break
+
         # F1: cerrar el stream en vivo — el canvas deja de escuchar.
         _publish_live_scene(
             c, design_id, plan_for_meta, graphic_assets,

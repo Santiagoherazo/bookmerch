@@ -83,7 +83,7 @@ ORCHESTRATOR_INTERNAL_KEY = os.getenv("ORCHESTRATOR_INTERNAL_KEY", "")
 _RPC_ALLOWED = {
     "llm": {
         "analyze_book", "generate_ideas", "generate_variations",
-        "refine_prompt", "plan_complements", "ping", "unload",
+        "refine_prompt", "plan_complements", "refine_composition", "ping", "unload",
     },
     "image": {"generate", "ping", "unload"},
 }
