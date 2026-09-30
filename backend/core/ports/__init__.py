@@ -194,7 +194,8 @@ class ImageGeneratorPort(ABC):
     """Puerto hacia el motor de generación de imágenes (ComfyUI/Flux)."""
 
     @abstractmethod
-    async def generate(self, prompt: str, negative: str, width: int, height: int) -> str: ...
+    async def generate(self, prompt: str, negative: str, width: int, height: int,
+                       design_dir=None, name_hint=None) -> str: ...
 
     @abstractmethod
     async def unload(self) -> None: ...

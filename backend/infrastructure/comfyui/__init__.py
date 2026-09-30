@@ -486,7 +486,8 @@ class ComfyUIAdapter(ImageGeneratorPort):
     # ── ImageGeneratorPort implementation ──────────────────────────────────
 
     async def generate(self, prompt: str, negative: str, width: int, height: int,
-                       design_dir: "Path | None" = None) -> str:
+                       design_dir: "Path | None" = None,
+                       name_hint: "str | None" = None) -> str:
         """
         Genera una imagen con Flux/ComfyUI.
 
@@ -494,6 +495,12 @@ class ComfyUIAdapter(ImageGeneratorPort):
             design_dir: Si se provee, guarda la imagen en este directorio en lugar
                         de self._output_dir/images/. El worker pasa el directorio
                         del design ({outputs_dir}/{design_id}/) para que todo quede junto.
+            name_hint:  Prefijo del archivo dentro de design_dir. Por defecto
+                        "artwork". Hace falta cuando un mismo design genera VARIAS
+                        imágenes (arte central + elementos extra): sin esto todas
+                        las llamadas escribirían en artwork_<design_id>.png, se
+                        pisarían entre sí y el worker acabaría componiendo una copia
+                        del arte principal como si fuera el elemento extra.
         """
         L = _get_logger()
         L.phase("GENERATE — ComfyUI/Flux")
@@ -808,8 +815,11 @@ class ComfyUIAdapter(ImageGeneratorPort):
                                         # El directorio ya es {outputs_dir}/{design_id}/
                                         # así que el nombre completo queda:
                                         # {design_id}/artwork_{design_id[:12]}.png
+                                        # name_hint permite que un design genere varias
+                                        # imágenes sin que se pisen entre sí.
                                         _dir_name = design_dir.name  # == design_id
-                                        img_name = f"artwork_{_dir_name[:12]}.png"
+                                        _prefix   = name_hint or "artwork"
+                                        img_name  = f"{_prefix}_{_dir_name[:12]}.png"
                                         (design_dir / img_name).write_bytes(img_bytes)
                                         try:
                                             fname = str((design_dir / img_name).relative_to(self._output_dir))

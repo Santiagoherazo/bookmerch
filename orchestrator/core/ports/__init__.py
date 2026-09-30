@@ -47,6 +47,13 @@ class BookRepository(ABC):
     async def update_error_async(self, book_id: str, error: str) -> None: ...
     async def append_ideas_async(self, book_id: str, new_ideas: list) -> None: ...
 
+    # v72 — dedup por content_hash (solo PostgreSQL). Defaults no-op para
+    # los repos que no lo implementan (Redis en modo ensamblaje).
+    def find_by_hash(self, content_hash: str) -> Optional[Book]: return None
+    async def find_by_hash_async(self, content_hash: str) -> Optional[Book]: return None
+    def find_all(self, limit: int = 200) -> list[Book]: return []
+    async def find_all_async(self, limit: int = 200) -> list[Book]: return []
+
 
 class DesignRepository(ABC):
     @abstractmethod
@@ -104,6 +111,12 @@ class DesignRepository(ABC):
         color_profile_data:    dict,
     ) -> None: ...
 
+    # vXX con/sin fondo: persistir solo print_asset_url (asset transparente),
+    # sin tocar composed_url ni compositor_meta (a diferencia de
+    # update_result_composed). Lo usa el worker tras generar el PNG sin fondo.
+    def update_result_print_asset(self, design_id: str, print_asset_url: str) -> None: ...
+    async def update_result_print_asset_async(self, design_id: str, print_asset_url: str) -> None: ...
+
 
 class GpuJobRepository(ABC):
     @abstractmethod
@@ -123,6 +136,10 @@ class GpuJobRepository(ABC):
 
     @abstractmethod
     async def list_pending(self) -> list[GpuJob]: ...
+
+    @abstractmethod
+    async def find_by_id_async(self, job_id: str) -> Optional[GpuJob]:
+        """v62 (auditoría, P1): busca un job por id. None si no existe/expiró."""
 
     @abstractmethod
     async def clear_queue(self) -> int: ...
@@ -177,7 +194,8 @@ class ImageGeneratorPort(ABC):
     """Puerto hacia el motor de generación de imágenes (ComfyUI/Flux)."""
 
     @abstractmethod
-    async def generate(self, prompt: str, negative: str, width: int, height: int) -> str: ...
+    async def generate(self, prompt: str, negative: str, width: int, height: int,
+                       design_dir=None, name_hint=None) -> str: ...
 
     @abstractmethod
     async def unload(self) -> None: ...
@@ -230,6 +248,46 @@ class GpuStatePort(ABC):
 
     @abstractmethod
     async def set_idle(self) -> None: ...
+
+
+class PipelineLockPort(ABC):
+    """v73.3 — Lock global de pipeline.
+
+    Permite un solo análisis/generación en curso a la vez: cualquier nuevo
+    job ANALYZE / MORE_IDEAS / VARIATIONS / GENERATE es rechazado (409)
+    mientras un pipeline esté activo. El lock se libera SOLO cuando el job
+    termina por completo (done/error), nunca antes — evita que procesos en
+    background queden activos pisándose entre sí.
+    """
+
+    @abstractmethod
+    async def acquire(self, owner: str, ttl: int = 5400) -> bool:
+        """Intenta tomar el lock (SET NX). owner = job_id. False si ocupado."""
+
+    @abstractmethod
+    async def is_busy(self) -> bool:
+        """Devuelve True si hay un pipeline en curso."""
+
+    @abstractmethod
+    async def owner(self) -> Optional[str]:
+        """job_id que posee el lock (para mensajes de error). None si libre."""
+
+    @abstractmethod
+    async def release(self, owner: str) -> bool:
+        """Libera el lock SOLO si el poseedor actual es owner (compare-and-del)."""
+
+    @abstractmethod
+    async def refresh(self, owner: str, ttl: int = 5400) -> bool:
+        """Extiende el TTL solo si el poseedor actual es owner (compare-and-expire)."""
+
+    @abstractmethod
+    async def force_set(self, owner: str, ttl: int = 5400) -> None:
+        """Sobrescribe el lock de forma incondicional (recovery/rebind de jobs
+        reencolados cuyo job_id cambió)."""
+
+    @abstractmethod
+    async def force_clear(self) -> None:
+        """Limpia el lock sin condiciones (arranque con lock huérfano)."""
 
 
 class SetupStatePort(ABC):

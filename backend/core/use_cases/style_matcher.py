@@ -117,13 +117,19 @@ def build_color_directive(learned_style: Optional[dict]) -> str:
     hexes = ", ".join(f"#{r:02X}{g:02X}{b:02X}" for r, g, b in base_vivos)
 
     if not base_vivos:
-        # Paleta toda apagada: se pasa el tono dominante como guía, pero se
-        # exige saturación. Sin nombres vívidos que puedan mentir.
-        r, g, b = max(rgbs, key=lambda c: c[0] + c[1] + c[2])
-        hexes = f"#{r:02X}{g:02X}{b:02X}"
+        # Paleta sin ningún color saturado. Elegimos el tono MÁS cercano al
+        # color (mayor saturación), no el más claro: con el brillo se elegía
+        # #FFFFFF de un estilo acromático y la directiva quedaba inservible.
+        r, g, b = max(rgbs, key=_saturation)
+        hx = f"#{r:02X}{g:02X}{b:02X}"
+        if _saturation((r, g, b)) < 0.08:
+            # Estilo realmente acromático (negro/blanco/gris). No hay color que
+            # defender: emitir una directiva de color aquí solo pelea contra el
+            # estilo y produce mezclas incoherentes. Se devuelve vacío.
+            return ""
         return (
             f"COLOR OBLIGATORIO: aunque la referencia sea casi monocroma, usa ese tono "
-            f"({hexes}) como base pero rendéalo con COLOR real y saturado, no en escala "
+            f"({hx}) como base pero rendéalo con COLOR real y saturado, no en escala "
             f"de grises. Mantén el contraste sobre la tela sin perder los colores."
         )
 

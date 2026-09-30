@@ -66,6 +66,17 @@ _STOP_MINUSCULA = {"de", "del", "y", "e", "o", "u", "en", "el", "la", "los",
                    "las", "a", "al", "un", "una", "con", "por", "para", "que",
                    "no", "sin", "sobre", "entre", "tras"}
 
+# Fase 2B: los elementos gráficos extra se componen ENCIMA del arte central, así
+# que Flux debe devolver un recorte aislado sobre fondo blanco plano y uniforme.
+# La quitarre de fondo por umbral (la usada en el worker, porque rembg no cabe en
+# el cgroup de 1.5 GB) asume fondo casi blanco y homogéneo: si el prompt pide una
+# escena, las esquinas varían de color, el umbral no marca nada y el extra acaba
+# pegado como un rectángulo opaco sobre la camiseta.
+_ISOLATED_SUBJECT = (
+    "single subject isolated on a plain pure white background, "
+    "studio product cutout, no scenery, no ground, no environment"
+)
+
 
 def _estilizar_titulo(texto: str) -> str:
     palabras = [w for w in texto.split() if w]
@@ -1593,12 +1604,33 @@ async def handle_generate(job, c) -> None:
                             _el_prompt = _el.prompt
                             if _color_directive:
                                 _el_prompt = f"{_el_prompt} {_color_directive}"
+                            # Cada extra necesita SU propio archivo: sin name_hint
+                            # el cliente Flux guardaría todas las llamadas en
+                            # artwork_<design_id>.png y este extra terminaría siendo
+                            # una copia del arte central.
+                            _el_prefix = f"graphic_{_i}_{_el.role.value}_raw"
+                            # Aislamiento: el extra se pega ENCIMA del arte, así que
+                            # tiene que llegar como recorte, no como escena. Sin
+                            # esto Flux devuelve un paisaje a sangre y la quitarre
+                            # de fondo por umbral (que asume fondo casi blanco y
+                            # uniforme) no toca nada: el extra queda opaco y se
+                            # pega como un rectángulo sobre la camiseta.
+                            _el_prompt = (
+                                f"{_el_prompt}. {_ISOLATED_SUBJECT}, "
+                                "filling the frame, flat cutout, no background context"
+                            )
+                            _el_negative = (
+                                f"{negative}, scenery, landscape, environment, "
+                                "background context, ground, floor, table surface, "
+                                "cast shadow, drop shadow, vignette, border frame"
+                            )
                             _fname_el = await c.flux.generate(
                                 prompt     = _el_prompt,
-                                negative   = negative,
+                                negative   = _el_negative,
                                 width      = job.width,
                                 height     = job.height,
                                 design_dir = _design_dir,
+                                name_hint  = _el_prefix,
                             )
                             _el_cand = _Path(_fname_el) if _Path(_fname_el).is_absolute() else _Path(
                                 _outputs_dir, _fname_el

@@ -2170,17 +2170,25 @@ Responde SOLO con array JSON de {n} objetos, mismo formato que una idea normal:
                     "4. FRENTE: cómo resolver un motivo simplificado para el frente de la prenda — "
                     "'crop' (recorte/zoom de la misma imagen ya generada — da una pista concreta de qué "
                     "encuadrar), 'generate' (nuevo prompt para Flux de un motivo relacionado, mismo estilo "
-                    "y paleta — da el prompt), o 'none' (sin diseño de frente, demasiado simple para dividir).\n\n"
+                    "y paleta — da el prompt), o 'none' (sin diseño de frente, demasiado simple para dividir).\n"
+                    "5. GRAPHIC_ELEMENTS: 1-3 elementos gráficos ADICIONALES que se generarán con su "
+                    "propio lienzo y se compondrán sobre la prenda (emblema, motivo secundario, filete, "
+                    "ornamento de esquina). Cada uno describe QUÉ dibujar en una frase, con el estilo y la "
+                    "paleta del render central, sin texto (el texto se imprime aparte con fuentes reales). "
+                    "Elige 'role' entre: badge (emblema compacto), motif (motivo secundario), border (filete "
+                    "que rodea el conjunto), corner (ornamento de esquina). 'side': front, back o both. "
+                    "Usa [] si el diseño ya es completo y no necesita extras.\n\n"
                     "Responde SOLO con JSON válido (sin markdown, sin texto extra):\n"
                     '{"dominant_palette": ["#hex1", "#hex2"], '
                     '"wordmark": {"text": "...", "subtext": "...", "style_treatment": "clean", '
                     '"include_on_front_mini": true}, '
                     '"seal": {"text": "...", "style": "stamp"}, '
                     '"body_copy": null, '
-                    '"front_design": {"strategy": "crop", "crop_hint": "...", "generate_hint": null}}'
+                    '"front_design": {"strategy": "crop", "crop_hint": "...", "generate_hint": null}, '
+                    '"graphic_elements": [{"prompt": "...", "role": "badge", "side": "back", "scale": 0.2}]}'
                 ),
                 expected_type=dict,
-                max_tokens=600,
+                max_tokens=900,
                 max_retries=2,
                 system=build_creative_system("neutral"),
             )

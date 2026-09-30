@@ -1559,6 +1559,8 @@ class LayerCompositor:
         # Tinta del filete: se deriva del blueprint igual que el texto, para
         # que el marco tenga contraste real sobre el arte en vez de una tinta
         # crema que desaparece sobre fondos claros.
+        from core.domain.design_blueprint import VisualTone
+        dark_tones = {VisualTone.DARK_HEAVY, VisualTone.CHAOTIC, VisualTone.EPIC}
         try:
             is_dark = blueprint is not None and blueprint.visual_tone in dark_tones
         except AttributeError:
