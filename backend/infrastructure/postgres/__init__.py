@@ -351,7 +351,7 @@ def _row_to_design(row: DesignRow) -> Design:
         idea_index=row.idea_index,
         garment=GarmentType(row.garment),
         style=DesignStyle(row.style),
-        status=DesignStatus(row.status),
+        status=DesignStatus.coerce(row.status),
         progress=row.progress,
         prompt_used=row.prompt_used or "",
         image_url=row.image_url,

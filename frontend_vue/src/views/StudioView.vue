@@ -184,6 +184,15 @@
               :back-url="store.design.print_asset_url"
               :garment="garment" />
           </div>
+          <div v-else-if="activeTab === 'Escena'" class="flex items-center justify-center bg-gradient-to-br from-zinc-800 via-zinc-900 to-black p-6">
+            <div class="w-full max-w-[440px]">
+              <SceneCanvas :scene="store.design.scene" side="back" editable />
+              <p class="mt-3 text-center text-xs text-zinc-400">
+                Capas compuestas en vivo — {{ (store.design.scene?.layers || []).length }} elementos.
+                Pasá el cursor para identificarlos.
+              </p>
+            </div>
+          </div>
           <div v-else class="flex aspect-[3/4] max-h-[70vh] items-center justify-center bg-gradient-to-br from-zinc-800 via-zinc-900 to-black p-6">
             <img :src="activeAsset?.url" :alt="activeAsset?.label || 'Diseño'"
               class="max-h-full max-w-full rounded-lg border border-white/10 object-contain" loading="lazy" />
@@ -243,6 +252,8 @@ import { fmtRemaining, fmtEta, estimateRemainingMs } from "../services/format"
 
 // three.js pesa ~600 KB — solo se baja cuando el usuario abre la pestaña 3D.
 const ShirtViewer3D = defineAsyncComponent(() => import("./../components/ShirtViewer3D.vue"))
+// El canvas de escena es liviano (sin dependencias), se carga junto al resto.
+import SceneCanvas from "./../components/SceneCanvas.vue"
 
 const store = useStudioStore()
 const phaseLabel = (s) => designPhaseLabel(s)
@@ -305,12 +316,15 @@ const garment = computed(() => store.design?.garment_type || store.design?.garme
 const assets = computed(() => {
   const d = store.design
   if (!d) return []
-  return [
+  const list = [
     { label: '3D', url: null },
     { label: 'Print SVG', url: d.print_svg_url },
     { label: 'Asset impresión', url: d.print_asset_url },
     { label: 'Perfil color', url: d.color_profile_svg_url },
-  ].filter((a) => (a.label === '3D') || a.url)
+  ]
+  // Escena: el grafo de capas. Solo aparece cuando el compositor lo emitió.
+  if (d.scene?.layers?.length) list.splice(1, 0, { label: 'Escena', url: null })
+  return list.filter((a) => (a.label === '3D' || a.label === 'Escena') || a.url)
 })
 
 const activeAsset = computed(() => assets.value.find((a) => a.label === activeTab.value) || assets.value[0])

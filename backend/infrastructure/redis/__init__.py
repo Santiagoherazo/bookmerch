@@ -273,7 +273,7 @@ def _dict_to_design(d: dict) -> Design:
         idea_index=d.get("idea_index", 0),
         garment=GarmentType(d.get("garment", "tshirt")),
         style=DesignStyle(d.get("style", "lineart")),
-        status=DesignStatus(d.get("status", "queued")),
+        status=DesignStatus.coerce(d.get("status", "queued")),
         prompt_used=d.get("prompt_used", ""),
         image_url=d.get("image_url"),
         error=d.get("error"),

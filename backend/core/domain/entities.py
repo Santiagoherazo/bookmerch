@@ -30,6 +30,24 @@ class DesignStatus(str, Enum):
     DONE               = "done"               # aprobado + asset de impresión (fondo transparente) generado
     ERROR              = "error"
 
+    @classmethod
+    def coerce(cls, value) -> "DesignStatus":
+        """Coacción tolerante al deserializar.
+
+        Un valor histórico o no-enum (p.ej. 'failed', 'failed: timeout') NO debe
+        tumbar la lista entera de diseños con un ValueError — pasó: una sola fila
+        con status 'failed' hacía 500 en GET /api/designs y dejaba el Estudio y
+        el Historial en blanco. Los alias conocidos y cualquier valor
+        desconocido se mapean a ERROR, que es la verdad útil: hay algo que
+        atender, pero el resto de los diseños se sigue mostrando.
+        """
+        if isinstance(value, cls):
+            return value
+        try:
+            return cls(str(value))
+        except ValueError:
+            return cls.ERROR
+
 
 class GpuOwner(str, Enum):
     # v26: eliminado alias QWEN (causaba ValueError en Python 3.11+ con str Enum)
