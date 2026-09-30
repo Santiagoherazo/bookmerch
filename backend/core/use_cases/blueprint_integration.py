@@ -53,6 +53,26 @@ _MONOCHROME_PATTERNS = (
     r"limited palette",
     r"no gradients",
     r"no fine gradients",
+    # El medio monocromo que dicta refine_prompt gana a la directiva de color
+    # aunque la directiva vaya al final. Ejemplo real (job 476f6c6f):
+    # "ilustración en linocut black ink" + "COLOR OBLIGATORIO ... #FF9900"
+    # → salía 0.9% de saturación.
+    r"\bblack ink\b",
+    r"\bsingle[- ]ink\b",
+    r"\bone[- ]?ink\b",
+    r"\bone[- ]colou?r\b",
+    r"\bin black and white\b",
+    r"\bblack[- ]and[- ]white\b",
+    # El refine_prompt mezcla español e inglés, así que la imposerción monocroma
+    # también llega en Castellano.
+    r"un solo color",
+    r"un único color",
+    r"una sola tinta",
+    r"en un solo color",
+    r"doble tinta",
+    r"tinta única",
+    r"en blanco y negro",
+    r"solo en negro",
 )
 
 # Paletas que el router usaba para apagar el color vía negative prompt.
@@ -65,7 +85,7 @@ _MUTED_NEGATIVES = (
 )
 
 
-def _strip_color_impositions(text: str) -> str:
+def strip_color_impositions(text: str) -> str:
     """Quita frases que imponen paleta del sufijo/negative, conservando el resto."""
     if not text:
         return text
@@ -75,6 +95,14 @@ def _strip_color_impositions(text: str) -> str:
     # Limpia comas/espacios que quedaron huérfanos al borrar un segmento.
     out = re.sub(r"\s*,\s*,+", ", ", out)
     out = re.sub(r",\s*,", ", ", out)
+    out = re.sub(r"\s{2,}", " ", out)
+    # Conectivos que quedaron sin sustantivo: "con y textura", "de , el".
+    out = re.sub(r"\b(con|de|para|como|and|with|of|or)\s+(?=[,.;]|$)", "", out, flags=re.IGNORECASE)
+    # ...o justo antes de otra conjunción: "con y textura" tras borrar "doble tinta".
+    out = re.sub(
+        r"\b(con|de|para|and|with|of)\s+(?=(?:y|e|and|or)\b)", "", out, flags=re.IGNORECASE,
+    )
+    out = re.sub(r"\s+([,.;])", r"\1", out)
     out = re.sub(r"\s{2,}", " ", out)
     return out.strip().strip(",").strip()
 
@@ -138,10 +166,10 @@ def enrich_prompt_with_blueprint(
 
     parts = []
     if blueprint and blueprint.prompt_prefix:
-        parts.append(_strip_color_impositions(blueprint.prompt_prefix))
+        parts.append(strip_color_impositions(blueprint.prompt_prefix))
     parts.append(base_prompt)
     if blueprint and blueprint.prompt_suffix:
-        parts.append(_strip_color_impositions(blueprint.prompt_suffix))
+        parts.append(strip_color_impositions(blueprint.prompt_suffix))
     if color_directive:
         parts.append(color_directive)
 

@@ -24,6 +24,7 @@ import json
 import os
 import sys
 import time
+import traceback
 from pathlib import Path as _Path   # FIX: necesario para _design_dir en handle_generate
 
 import httpx
@@ -40,6 +41,7 @@ from core.use_cases.blueprint_integration import (
     enrich_prompt_with_blueprint,
     enrich_negative_with_blueprint,
     get_blueprint_context_for_refine,
+    strip_color_impositions,
 )
 from core.use_cases.layer_compositor import LayerCompositor as _LayerCompositor
 # FASE 1: única fuente de los nombres de categoría débil (idea_score los define).
@@ -1410,6 +1412,22 @@ async def handle_generate(job, c) -> None:
             except Exception as _cd_err:
                 L.debug(f"build_color_directive no disponible: {_cd_err}")
 
+            # FIX grayscale (2): la descripción refinada suele dictar el medio
+            # ("linocut black ink", "single ink", "1 color"), y eso gana a la
+            # directiva de color aunque vaya al final. Si el estilo tiene color
+            # que defender, se limpian esas imposiciones también del prompt
+            # refinado. Solo cuando hay directiva: un estilo realmente monocromo
+            # debe conservar su "black ink".
+            if _color_directive and prompt:
+                _stripped = strip_color_impositions(prompt)
+                if _stripped != prompt:
+                    L.info(
+                        f"Descripción refinada saneada (medio monocromo removido "
+                        f"para respetar la paleta del estilo): "
+                        f"{' '.join(prompt.split()[:6])!r}… → {' '.join(_stripped.split()[:6])!r}…"
+                    )
+                    prompt = _stripped
+
             if blueprint:
                 prompt   = enrich_prompt_with_blueprint(prompt, blueprint, _color_directive)
                 negative = enrich_negative_with_blueprint(negative, blueprint)
@@ -1493,6 +1511,11 @@ async def handle_generate(job, c) -> None:
         # complementos se planificaban y se descartaban.
         front_art_path = None
         plan_for_meta = None
+        # Fase 2B: se declara FUERA del try porque layer_compositor (step 4-A,
+        # fuera de este bloque) lo consume. Antes vivía dentro del try y, si
+        # complement_plan fallaba, el compositor reventaba con
+        # "cannot access free variable 'graphic_assets'".
+        graphic_assets: list[dict] = []
         with L.step("complement_plan"):
             try:
                 _did_short_c = design_id[:12]
@@ -1562,7 +1585,6 @@ async def handle_generate(job, c) -> None:
 
                 # ── Fase 2B: elementos gráficos extra, cada uno con su
                 # propio lienzo Flux, en la misma paleta que el arte central.
-                graphic_assets: list[dict] = []
                 if plan and getattr(plan, "graphic_elements", None):
                     for _i, _el in enumerate(plan.graphic_elements[:3], start=1):
                         try:
@@ -1630,6 +1652,7 @@ async def handle_generate(job, c) -> None:
                         )
             except Exception as e_cp2:
                 L.warn(f"complement_plan falló (no crítico) — reverso usa arte completo: {e_cp2}")
+                L.warn(f"complement_plan traceback:\n{traceback.format_exc()}")
 
         # ── Paso 4-A: LayerCompositor — 4 capas + filtros de producción ───
         compositor_result = None
@@ -1663,6 +1686,7 @@ async def handle_generate(job, c) -> None:
                     L.warn(f"LayerCompositor: archivo no encontrado en {flux_path} (no crítico)")
             except Exception as e_comp:
                 L.warn(f"LayerCompositor falló (no crítico): {e_comp}")
+                L.warn(f"layer_compositor traceback:\n{traceback.format_exc()}")
 
         # ── Paso 4-B: ColorProfileGenerator — Pantone TPX ────────────────
         color_profile = None
@@ -1863,15 +1887,17 @@ async def handle_generate(job, c) -> None:
                 # Generar mockup de frente y reverso
                 loop = asyncio.get_running_loop()
 
-                # FIX v58: frente — artwork dominante sin texto (posición back_center
-                # es la más grande). Sin texto en el frente para diseño limpio.
+                # FIX v58: frente — artwork dominante sin texto. La zona del
+                # frente es 'center_chest' (era "back_center", que NO existe en
+                # PRINT_ZONES: _resolve_position lo disolvía en silencio a
+                # _SIDE_DEFAULT["front"] y el tamaño pedido se perdía).
                 composed_front = await loop.run_in_executor(
                     None,
                     lambda: compose_madways_mockup(
                         design_path=str(front_art_path) if front_art_path else flux_path,
                         color_hex=garment_color,
                         garment=garment_val,
-                        position="back_center",
+                        position="center_chest",
                         canvas_size=job.width,
                         text_cfg=None,  # FIX v58: sin texto en frente — artwork habla solo
                     )
