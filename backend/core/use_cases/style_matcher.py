@@ -41,7 +41,9 @@ from typing import Optional
 # estilo una directiva de color explícita y la colocan al final del prompt
 # (en Flux los tokens finales pesan más).
 
-_SAT_MIN_VIVOS = 0.28   # saturación mínima para considerar un color "vivo"
+_SAT_MIN_VIVOS = 0.45   # saturación mínima para nombrar un color como "vivo"
+                          # (0.45 separa verdes/verdes salvia apagados ~0.30 de
+                          #  verdes esmeralda reales ~0.66)
 
 _COLOR_WORDS: tuple[tuple[float, str], ...] = (
     (0.000, "rojo vivo"),
@@ -108,22 +110,31 @@ def build_color_directive(learned_style: Optional[dict]) -> str:
     if not rgbs:
         return ""
 
+    # vivos = saturación suficiente para nombrarla; si no hay ninguno, la paleta
+    # es monocroma a propósito y la directiva solo exige color sobre el tono.
     vivos = [rgb for rgb in rgbs if _saturation(rgb) >= _SAT_MIN_VIVOS]
-    if not vivos:
-        return ""
+    base_vivos = sorted(vivos, key=_saturation, reverse=True)[:3]
+    hexes = ", ".join(f"#{r:02X}{g:02X}{b:02X}" for r, g, b in base_vivos)
+
+    if not base_vivos:
+        # Paleta toda apagada: se pasa el tono dominante como guía, pero se
+        # exige saturación. Sin nombres vívidos que puedan mentir.
+        r, g, b = max(rgbs, key=lambda c: c[0] + c[1] + c[2])
+        hexes = f"#{r:02X}{g:02X}{b:02X}"
+        return (
+            f"COLOR OBLIGATORIO: aunque la referencia sea casi monocroma, usa ese tono "
+            f"({hexes}) como base pero rendéalo con COLOR real y saturado, no en escala "
+            f"de grises. Mantén el contraste sobre la tela sin perder los colores."
+        )
 
     nombres: list[str] = []
     vistos: set[str] = set()
-    for rgb in sorted(vivos, key=_saturation, reverse=True)[:3]:
+    for rgb in base_vivos:
         word = _color_word(rgb)
         if word not in vistos:
             vistos.add(word)
             nombres.append(word)
 
-    hexes = ", ".join(
-        f"#{r:02X}{g:02X}{b:02X}"
-        for r, g, b in sorted(vivos, key=_saturation, reverse=True)[:3]
-    )
     paleta = " y ".join(nombres) if nombres else "vibrante"
     return (
         f"COLOR OBLIGATORIO: usa una paleta rica y viva basada en {paleta} ({hexes}). "

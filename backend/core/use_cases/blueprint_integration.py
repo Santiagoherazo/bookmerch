@@ -18,6 +18,7 @@ Cambios mínimos en archivos existentes:
 
 from __future__ import annotations
 import json
+import re
 from typing import Optional
 
 from core.domain.entities import BookAnalysis, GpuJob
@@ -25,6 +26,65 @@ from core.domain.design_blueprint import DesignBlueprint
 from core.use_cases.genre_router import GenreRouter
 
 _router = GenreRouter()
+
+
+# ── Saneado de directivas cromáticas heredadas (FIX grayscale) ─────────────
+# El blueprint se persiste en el design cuando se crean las ideas, así que los
+# designs viejos llevan en su prompt_suffix la paleta que el router imponía por
+# entonces ("high contrast black and white", "2-color visual", "muted tones",
+# "limited color", ...). Corregir _BLOCK_PROMPT_CONFIG NO alcanza para esos
+# blueprints: hay que sanear en runtime, en el momento de componer el prompt.
+#
+# El sufijo sigue fijando técnica y composición — lo que se elimina son solo las
+# frases que IMPOSICIÓNAN un esquema de color. El color lo decide el estilo
+# aprendido (color_directive) o, si no hay, la idea.
+
+_MONOCHROME_PATTERNS = (
+    r"high contrast black and white",
+    r"black and white",
+    r"black & white",
+    r"grayscale",
+    r"greyscale",
+    r"monochrome",
+    r"monochromatic",
+    r"2-?color visual",
+    r"limited color",
+    r"muted tones",
+    r"limited palette",
+    r"no gradients",
+    r"no fine gradients",
+)
+
+# Paletas que el router usaba para apagar el color vía negative prompt.
+_MUTED_NEGATIVES = (
+    "pastel",
+    "desaturated",
+    "muted colors",
+    "grayscale",
+    "monochrome",
+)
+
+
+def _strip_color_impositions(text: str) -> str:
+    """Quita frases que imponen paleta del sufijo/negative, conservando el resto."""
+    if not text:
+        return text
+    out = text
+    for pat in _MONOCHROME_PATTERNS:
+        out = re.sub(pat, "", out, flags=re.IGNORECASE)
+    # Limpia comas/espacios que quedaron huérfanos al borrar un segmento.
+    out = re.sub(r"\s*,\s*,+", ", ", out)
+    out = re.sub(r",\s*,", ", ", out)
+    out = re.sub(r"\s{2,}", " ", out)
+    return out.strip().strip(",").strip()
+
+
+def _clean_negative_terms(terms) -> list[str]:
+    """Filtra del negative los términos que apagaban el color."""
+    if not terms:
+        return []
+    banned = set(_MUTED_NEGATIVES)
+    return [t for t in terms if str(t).strip().lower() not in banned]
 
 
 # ── API pública de integración ────────────────────────────────────────────
@@ -78,10 +138,10 @@ def enrich_prompt_with_blueprint(
 
     parts = []
     if blueprint and blueprint.prompt_prefix:
-        parts.append(blueprint.prompt_prefix)
+        parts.append(_strip_color_impositions(blueprint.prompt_prefix))
     parts.append(base_prompt)
     if blueprint and blueprint.prompt_suffix:
-        parts.append(blueprint.prompt_suffix)
+        parts.append(_strip_color_impositions(blueprint.prompt_suffix))
     if color_directive:
         parts.append(color_directive)
 
@@ -97,7 +157,10 @@ def enrich_negative_with_blueprint(
     """
     if not blueprint or not blueprint.negative_additions:
         return base_negative
-    additions = ", ".join(blueprint.negative_additions)
+    # FIX grayscale: "pastel"/"desaturated"/etc. apagaban el color; se filtran.
+    additions = ", ".join(_clean_negative_terms(blueprint.negative_additions))
+    if not additions:
+        return base_negative
     return f"{base_negative}, {additions}" if base_negative else additions
 
 
