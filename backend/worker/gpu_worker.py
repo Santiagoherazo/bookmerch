@@ -46,6 +46,7 @@ from core.use_cases.blueprint_integration import (
 from core.use_cases.layer_compositor import LayerCompositor as _LayerCompositor
 # FASE 1: única fuente de los nombres de categoría débil (idea_score los define).
 from core.use_cases.idea_score import _LOCALES_DEBILES
+from core.use_cases.scene_mutation import ConflictError  # F2: lock de escena
 
 REDIS_URL = os.getenv("REDIS_URL", "redis://redis:6379")
 LOG_DIR   = os.getenv("LOG_DIR",   "/logs")
@@ -2127,8 +2128,21 @@ async def handle_generate(job, c) -> None:
                         if not _deltas:
                             L.ok(f"Agente pase {_i + 1}: la composición ya está bien — sin cambios")
                             break
-                        _res = await c.mutate_scene.execute_async(
-                            design_id, _deltas, source="agente")
+                        # El lock de escena puede estar tomado por la persona
+                        # arrastrando en ese instante. Se reintenta: abandonar el
+                        # pase entero por eso sería darle la razón a la carrera.
+                        _res = None
+                        for _try in range(3):
+                            try:
+                                _res = await c.mutate_scene.execute_async(
+                                    design_id, _deltas, source="agente")
+                                break
+                            except ConflictError as e_conf:
+                                if _try == 2:
+                                    raise e_conf
+                                await asyncio.sleep(0.2 * (_try + 1))
+                        if _res is None:
+                            continue
                         # Si no refrescáramos scene_json, el publish de cierre
                         # (done=True, más abajo) republicaría el grafo viejo y
                         # el canvas vería los ajustes del agente desaparecer.

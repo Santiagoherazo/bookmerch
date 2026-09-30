@@ -17,6 +17,7 @@ from api.routers.mockup import (
 )
 from core.domain.design_blueprint import PRINT_ZONES
 from core.use_cases.book_use_cases import PipelineBusyError
+from core.use_cases.scene_mutation import ConflictError
 
 # ── Clave Redis para sesión de generación activa ───────────────────────────
 # FIX-SESSION: previene que un nuevo job inicie mientras uno anterior sigue
@@ -393,7 +394,10 @@ async def get_design(design_id: str, c: Container = Depends(get_container)):
 
 
 class MutateSceneRequest(BaseModel):
-    deltas: list[dict] = Field(default_factory=list)
+    # Sin default a propósito: un POST sin 'deltas' es un bug del cliente, y
+    # un no-op silencioso esconde el bug hasta que alguien pregunta por qué no
+    # se movió nada. Que devuelva 422.
+    deltas: list[dict]
 
 
 @router.post("/{design_id}/mutate")
@@ -407,6 +411,10 @@ async def mutate_scene(design_id: str, req: MutateSceneRequest,
     """
     try:
         r = await c.mutate_scene.execute_async(design_id, req.deltas, source="manual")
+    except ConflictError as e:
+        # 409 y no 500: el pedido era válido, sólo hubo que esperar. El cliente
+        # puede reintentar sin que nadie haya hecho nada raro.
+        raise HTTPException(status_code=409, detail=str(e))
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e))
     return {

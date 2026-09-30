@@ -73,7 +73,25 @@ class Transform:
     rotation: float = 0.0
     opacity:  float = 1.0
 
+    def __post_init__(self) -> None:
+        """Sustituye valores no finitos al construir el transform.
+
+        Va en el constructor y no en `clamped()` a propósito: así también queda
+        protegido el camino de LECTURA. Un NaN que alguna vez se coló en un
+        grafo guardado vuelve como NaN al abrirlo, viaja hasta la persistencia
+        (jsonb lo rechaza) y el cambio termina en un 500 en vez de aplicarse.
+        """
+        for name, default in (("x", 0.5), ("y", 0.5), ("scale", 1.0),
+                              ("rotation", 0.0), ("opacity", 1.0)):
+            v = getattr(self, name)
+            try:
+                f = float(v)
+            except (TypeError, ValueError):
+                f = default
+            setattr(self, name, f if math.isfinite(f) else default)
+
     def clamped(self) -> "Transform":
+        """Acota los valores a un rango utilizable."""
         return Transform(
             x       = min(1.5, max(-0.5, self.x)),
             y       = min(1.5, max(-0.5, self.y)),
@@ -132,23 +150,38 @@ class Layer:
         blend = BlendMode(d.pop("blend", "normal"))
         align = TextAlign(d.pop("align", "center"))
         fill = tuple(d.pop("fill", (20, 20, 20, 255)))
+        # Se descartan las claves que no conocemos. Un grafo guardado por una
+        # versión más nueva tiene que seguir siendo legible acá: si no, un
+        # campo experimental de la versión siguiente deja sin poder abrir el
+        # diseño un browser o un worker viejo.
+        known = {f for f in cls.__dataclass_fields__}
+        d = {k: v for k, v in d.items() if k in known}
+        t = t if isinstance(t, dict) else {}
+        t = {k: v for k, v in t.items() if k in Transform.__dataclass_fields__}
         return cls(
             kind=kind, blend=blend, align=align, fill=fill,  # type: ignore[arg-type]
-            transform=Transform(**t) if isinstance(t, dict) else Transform(**t),
+            transform=Transform(**t),
             **d,
         )
 
     # ── Geometría derivada ────────────────────────────────────────────
     def size_at(self, canvas: int) -> tuple[int, int]:
-        """Tamaño en píxeles de la capa para un lienzo de `canvas` px."""
+        """Tamaño en píxeles de la capa para un lienzo de `canvas` px.
+
+        El `scale` se aplica UNA vez, al final, para imagen y texto por igual.
+        Multiplicarlo dentro del cálculo del texto lo aplicaba al cuadrado:
+        `size_at` es la base de `bbox()` y `overlaps()`, así que el agente
+        terminaba razonando sobre cajas de texto infladas y veía solapamientos
+        que no existían.
+        """
         if self.kind is LayerKind.IMAGE:
             w, h = self.natural_size or (canvas, canvas)
         else:
             # El texto se mide por su alto; el ancho sale del texto real.
-            h = max(1, int(self.font_size * canvas * self.transform.scale))
+            h = max(1, int(self.font_size * canvas))
             w = max(1, int(h * 0.6 * max(1, len(self.text.strip() or "M"))))
-        return (max(1, int(w * self.transform.scale)),
-                max(1, int(h * self.transform.scale)))
+        s = self.transform.scale
+        return (max(1, int(w * s)), max(1, int(h * s)))
 
     def center_px(self, canvas: int) -> tuple[float, float]:
         return (self.transform.x * canvas, self.transform.y * canvas)
@@ -240,29 +273,118 @@ class SceneGraph:
         return (cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2)
 
     # ── Mutaciones ────────────────────────────────────────────────────
+    def _coerce_set(self, layer: "Layer", k: str, v: Any) -> bool:
+        """Valida un par (campo, valor) antes de escribirlo en la capa.
+
+        Devuelve False si el valor no es del tipo que el campo espera, y en ese
+        caso no se escribe nada. El motivo: estos deltas llegan de un LLM y de
+        un cliente HTTP. Un `z` que llega como texto rompe el `sorted()` de
+        `_renumber` y tumba el lote entero de mutaciones; un `kind` inválido
+        deja la capa con un tipo mentiroso y el compositor la trata como texto
+        sin avisar. Descartar el cambio es mejor que romper el diseño.
+        """
+        if k == "transform":
+            if not isinstance(v, dict):
+                return False
+            base = layer.transform.__dict__
+            known = {}
+            for k2 in Transform.__dataclass_fields__:
+                if k2 not in v:
+                    continue
+                try:
+                    fv = float(v[k2])
+                except (TypeError, ValueError):
+                    return False
+                # NaN/Infinity no son JSON válido: si entran al grafo, la
+                # persistencia en jsonb los rechaza y el cambio termina en un
+                # 500. Una posición no finita no es una posición.
+                if not math.isfinite(fv):
+                    return False
+                known[k2] = fv
+            try:
+                layer.transform = Transform(**{**base, **known}).clamped()
+            except (TypeError, ValueError):
+                return False
+            return True
+        if k == "kind":
+            try:
+                layer.kind = LayerKind(v)
+            except ValueError:
+                return False
+            return True
+        if k in ("blend", "align"):
+            try:
+                setattr(layer, k, type(getattr(layer, k))(v))
+            except ValueError:
+                return False
+            return True
+        if k in ("z",):
+            if isinstance(v, bool) or not isinstance(v, (int, float)):
+                return False
+            layer.z = int(v)
+            return True
+        if k in ("visible", "locked"):
+            if not isinstance(v, bool):
+                return False
+            setattr(layer, k, v)
+            return True
+        if k in ("fill",):
+            if not isinstance(v, (list, tuple)) or not 3 <= len(v) <= 4:
+                return False
+            try:
+                layer.fill = tuple(int(c) for c in v)
+            except (TypeError, ValueError):
+                return False
+            return True
+        if k in ("natural_size",):
+            if isinstance(v, (list, tuple)) and len(v) == 2:
+                try:
+                    layer.natural_size = (int(v[0]), int(v[1]))
+                except (TypeError, ValueError):
+                    return False
+                return True
+            return False
+        if k in ("transform", "id"):
+            return False
+        if not hasattr(layer, k):
+            return False
+        setattr(layer, k, v)
+        return True
+
     def apply(self, delta: Delta) -> "SceneGraph":
-        """Aplica un delta in-place y devuelve self (encadenable)."""
-        p = delta.payload
-        if delta.op is DeltaOp.ADD_LAYER:
-            self.layers.append(Layer.from_dict(p["layer"]))
-        elif delta.op is DeltaOp.UPDATE_LAYER:
-            l = self.by_id(p["id"])
-            if l:
-                for k, v in p.get("set", {}).items():
-                    if k == "transform" and isinstance(v, dict):
-                        t = l.transform
-                        l.transform = Transform(
-                            **{**t.__dict__, **v}
-                        ).clamped()
-                    elif hasattr(l, k):
-                        setattr(l, k, v)
-        elif delta.op is DeltaOp.REMOVE_LAYER:
-            self.layers = [l for l in self.layers if l.id != p["id"]]
-        elif delta.op is DeltaOp.REORDER:
-            ids = p.get("order") or []
-            rank = {lid: i for i, lid in enumerate(ids)}
-            for l in self.layers:
-                l.z = rank.get(l.id, l.z)
+        """Aplica un delta in-place y devuelve self (encadenable).
+
+        Nunca lanza por un delta mal formado: un lote de mutaciones puede venir
+        con una capa medio inventada por el modelo, y perder el resto de los
+        ajustes por eso sería peor que ignorar el que no se entiende.
+        """
+        p = delta.payload if isinstance(delta.payload, dict) else {}
+        try:
+            if delta.op is DeltaOp.ADD_LAYER:
+                raw = p.get("layer")
+                if isinstance(raw, dict) and raw.get("id"):
+                    self.layers.append(Layer.from_dict(raw))
+            elif delta.op is DeltaOp.UPDATE_LAYER:
+                l = self.by_id(p.get("id"))
+                if l:
+                    sets = p.get("set")
+                    if isinstance(sets, dict):
+                        for k, v in sets.items():
+                            self._coerce_set(l, k, v)
+            elif delta.op is DeltaOp.REMOVE_LAYER:
+                lid = p.get("id")
+                if lid is not None:
+                    self.layers = [l for l in self.layers if l.id != lid]
+            elif delta.op is DeltaOp.REORDER:
+                order = p.get("order")
+                if isinstance(order, list):
+                    rank = {lid: i for i, lid in enumerate(order)}
+                    for l in self.layers:
+                        l.z = rank.get(l.id, l.z)
+        except Exception:
+            # Última red de seguridad: preferimos un delta perdido a un
+            # grafo a medio mutar.
+            return self
         self._renumber()
         return self
 

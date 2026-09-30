@@ -522,7 +522,10 @@ def _sanitize_deltas(deltas, layer_ids: set, limit: int = 3) -> list[dict]:
         if not isinstance(payload, dict):
             continue
         lid = payload.get("id")
-        if lid not in layer_ids:          # el modelo se inventó una capa
+        # El tipo se valida antes que la pertenencia: un id que venga como
+        # lista o diccionario hace fallar el `in` con TypeError, y eso tiraba
+        # abajo TODAS las propuestas del agente en vez de descartar la mala.
+        if not isinstance(lid, str) or lid not in layer_ids:
             continue
         sets = payload.get("set")
         if not isinstance(sets, dict) or not sets:
@@ -543,6 +546,11 @@ def _sanitize_deltas(deltas, layer_ids: set, limit: int = 3) -> list[dict]:
                     f = float(v)
                 except (TypeError, ValueError):
                     continue
+                # NaN/Infinity no son JSON válido: llegan a la persistencia
+                # (jsonb los rechaza) y en el mejor caso rompen el render. Un
+                # número no finito no es una posición, así que se descarta.
+                if not math.isfinite(f):
+                    continue
                 ct[key] = round(min(max(f, lo), hi), 4)
             if ct:
                 clean["transform"] = ct
@@ -559,9 +567,12 @@ def _sanitize_deltas(deltas, layer_ids: set, limit: int = 3) -> list[dict]:
                 elif key == "fill":
                     if isinstance(v, (list, tuple)) and 3 <= len(v) <= 4:
                         try:
-                            clean["fill"] = [float(c) for c in v][:4]
+                            ch = [float(c) for c in v][:4]
                         except (TypeError, ValueError):
                             pass
+                        else:
+                            if all(math.isfinite(c) for c in ch):
+                                clean["fill"] = ch
                 elif key == "name" and isinstance(v, str) and len(v) <= 40:
                     clean["name"] = v
 

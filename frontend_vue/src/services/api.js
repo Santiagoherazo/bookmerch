@@ -251,7 +251,20 @@ export const api = {
     req(API.variations(id, ideaIndex), { method: 'POST', body: JSON.stringify({ idea_index: ideaIndex, n_variations: n }) }),
   approveDesign:   (id) => req(API.approveDesign(id), { method: 'POST' }),
   // F2: aplica deltas al SceneGraph en vivo (mover/escalar/rotar/texto/color).
-  mutateDesign:    (id, deltas) => req(API.mutateDesign(id), { method: 'POST', body: JSON.stringify({ deltas }) }),
+  // Un 409 significa que otro actor (el agente) tenía la escena taken en ese
+  // instante: se reintenta con backoff, porque el conflicto es transitorio y
+  // desde la UI no hay nada que el usuario pueda hacer al respecto.
+  mutateDesign: async (id, deltas, tries = 3) => {
+    for (let i = 0; ; i++) {
+      try {
+        return await req(API.mutateDesign(id), { method: 'POST', body: JSON.stringify({ deltas }) })
+      } catch (e) {
+        const conflict = e?.status === 409 || e?.statusCode === 409
+        if (!conflict || i >= tries - 1) throw e
+        await new Promise((r) => setTimeout(r, 120 * (i + 1)))
+      }
+    }
+  },
   deleteDesign:    (id) => req(API.deleteDesign(id), { method: 'DELETE' }),
   designMockupUrl: (id, garment = 'tshirt', color = '1A1A1A', extra = {}) => {
     // F3: position/mirror/size/nonce opcionales — el mockup on-demand los aplica.

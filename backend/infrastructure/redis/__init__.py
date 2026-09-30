@@ -1098,4 +1098,30 @@ class RedisLiveScenePort:
     async def clear_async(self, design_id: str) -> None:
         await self._ra.delete(self._key(design_id))
 
+    # ── Mutaciones concurrentes ───────────────────────────────────────
+    # El lock va acá, y no en el caso de uso, porque tiene que cruzar
+    # PROCESOS: el worker y el backend mutan el mismo diseño desde loops
+    # distintos, así que un asyncio.Lock local no serviría de nada.
+    _MUT_TTL = 10          # cejilla: si el dueño muere, el lock se libera solo
+
+    # Liberar sólo si el valor actual == owner (nunca pisar el lock de otro).
+    _MUT_RELEASE_LUA = (
+        "if redis.call('get', KEYS[1]) == ARGV[1] "
+        "then return redis.call('del', KEYS[1]) else return 0 end"
+    )
+
+    def _mut_key(self, design_id: str) -> str:
+        return f"bookmerch:scene:lock:{design_id}"
+
+    async def acquire_mutation_async(self, design_id: str, owner: str) -> bool:
+        return bool(await self._ra.set(self._mut_key(design_id), owner, nx=True,
+                                       ex=self._MUT_TTL))
+
+    async def release_mutation_async(self, design_id: str, owner: str) -> None:
+        try:
+            await self._ra.eval(self._MUT_RELEASE_LUA, 1, self._mut_key(design_id), owner)
+        except Exception:
+            # Si el Lua no está disponible, el TTL (10 s) sigue liberando.
+            pass
+
 
