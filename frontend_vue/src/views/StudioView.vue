@@ -180,8 +180,8 @@
             </button>
           </div>
           <div v-if="activeTab === '3D'" class="bg-gradient-to-br from-zinc-800 via-zinc-900 to-black p-4">
-            <ShirtViewer3D :front-url="store.design.front_art_url || store.design.print_asset_url || store.design.image_url"
-              :back-url="store.design.print_asset_url || store.design.image_url"
+            <ShirtViewer3D :front-url="store.design.front_art_url || store.design.print_asset_url"
+              :back-url="store.design.print_asset_url"
               :garment="garment" />
           </div>
           <div v-else class="flex aspect-[3/4] max-h-[70vh] items-center justify-center bg-gradient-to-br from-zinc-800 via-zinc-900 to-black p-6">

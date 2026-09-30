@@ -348,8 +348,19 @@ function rebuildDecals() {
 
   // Cada cara lleva SIEMPRE su propio arte: el frente el front_art y la espalda
   // el image_back, en la zona pedida (si es de esa cara) o en su zona estándar.
+  //
+  // FIX solapamiento: si no hay front_art, los props pueden resolver al MISMO
+  // archivo (el `||` del StudioView cae a print_asset_url en ambas caras) y la
+  // misma imagen se pintaba gigante en pecho y espalda a la vez — el usuario lo
+  // veía como "dos imágenes superpuestas". Cuando el frente no tiene arte
+  // propio, se deja vacío: es preferible una camiseta limpia en el frente que
+  // el mismo motivo duplicado en las dos caras.
+  // OJO: los props se leen como props.frontUrl / props.backUrl — este archivo
+  // usa `const props = defineProps(...)`, no destructuring, así que los nombres
+  // sueltos no existen y referenciarlos lanza ReferenceError.
+  const sameArt = props.frontUrl && props.backUrl && props.frontUrl === props.backUrl
   const configs = [
-    frontCanvas && { tex: frontCanvas, side: 'front', zone: frontZone },
+    frontCanvas && !sameArt && { tex: frontCanvas, side: 'front', zone: frontZone },
     backCanvas && { tex: backCanvas, side: 'back', zone: backZone },
   ].filter(Boolean)
 
