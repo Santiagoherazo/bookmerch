@@ -2120,7 +2120,13 @@ async def handle_generate(job, c) -> None:
                 for _i in range(_passes):
                     try:
                         _cur = await c.mutate_scene.load_scene_async(design_id)
-                        if not _cur or len(_cur.get("layers") or []) < 2:
+                        # `_cur` sale de la base: si el jsonb está corrupto puede
+                        # ser una lista y `_cur.get` reventaría con
+                        # AttributeError, que el except de abajo se comería como
+                        # "el LLM falló". Un dato feo se dice como tal.
+                        if not isinstance(_cur, dict) or len(_cur.get("layers") or []) < 2:
+                            if _cur is not None and not isinstance(_cur, dict):
+                                L.warn(f"El diseño {design_id} tiene la escena corrupta; el agente no afina")
                             break
                         _deltas = await c.llm.refine_composition(
                             scene=_cur,

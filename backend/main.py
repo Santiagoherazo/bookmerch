@@ -45,6 +45,16 @@ app.add_middleware(
 )
 
 
+@app.exception_handler(RecursionError)
+async def recursion_handler(request: Request, exc: RecursionError):
+    """Un json con cientos de niveles de anidamiento revienta con RecursionError.
+    Es contenido hostil o corrupto, no una caída del servicio: se responde 422
+    para que el cliente sepa que su payload es el problema. Antes caía en el
+    handler de RuntimeError (RecursionError es subclase) y devolvía 503, que
+    hace que el frontend muestre "servicio caído" y lo reintente solo."""
+    return JSONResponse(status_code=422, content={"detail": "payload demasiado anidado"})
+
+
 @app.exception_handler(RuntimeError)
 async def runtime_error_handler(request: Request, exc: RuntimeError):
     return JSONResponse(status_code=503, content={"detail": str(exc)})

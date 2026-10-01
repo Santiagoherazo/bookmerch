@@ -45,6 +45,17 @@ class ConflictError(Exception):
     """Mutación en curso: otro actor tiene el lock de esta escena."""
 
 
+class SceneCorruptError(Exception):
+    """La escena persistida no se puede interpretar como grafo.
+
+    No es un error del cliente ni una caída: es un dato roto en la base. Se
+    distingue de ValueError para que el router no lo confunda con "diseño no
+    encontrado" (404) ni con un error de contrato (422) y responda 409 con un
+    mensaje que diga qué hacer —restaurar—, porque con la escena rota el
+    canvas tampoco puede abrirla.
+    """
+
+
 def _json_safe(obj: Any) -> Any:
     """Reemplaza floats no finitos por None, en profundidad.
 
@@ -160,7 +171,24 @@ class MutateSceneUseCase:
         """El read-modify-write completo. Se ejecuta con el lock tomado."""
         scene_dict = await self._current_scene(design_id, design)
 
+        # `SceneGraph.from_dict` es tolerante (no le rompe un jsonb feo), así que
+        # acá hay que decidir qué hacer con lo que no se pudo interpretar. Si el
+        # grafo quedó vacío, escribirlo sería peor que no hacer nada: pisaría
+        # la escena con {"canvas":1024,"layers":[]} y todos los deltas quedarían
+        # en `ignored` con un 200 de cara. Es un dato corrupto, no un bug del
+        # cliente, así que el mensaje lo dice.
+        if not isinstance(scene_dict, dict):
+            raise SceneCorruptError(
+                "La escena de este diseño está corrupta (no es un grafo). "
+                "No se puede mutar: hay que restaurarla primero."
+            )
         graph = SceneGraph.from_dict(scene_dict)
+        if not graph.layers and scene_dict.get("layers"):
+            raise SceneCorruptError(
+                "La escena de este diseño está corrupta: tiene "
+                f"{len(scene_dict.get('layers') or [])} capas y ninguna es legible. "
+                "No se puede mutar: hay que restaurarla primero."
+            )
         applied = []
         ignored = []
         for d in deltas or []:

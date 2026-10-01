@@ -17,7 +17,7 @@ from api.routers.mockup import (
 )
 from core.domain.design_blueprint import PRINT_ZONES
 from core.use_cases.book_use_cases import PipelineBusyError
-from core.use_cases.scene_mutation import ConflictError
+from core.use_cases.scene_mutation import ConflictError, SceneCorruptError
 
 # ── Clave Redis para sesión de generación activa ───────────────────────────
 # FIX-SESSION: previene que un nuevo job inicie mientras uno anterior sigue
@@ -109,11 +109,29 @@ def _scene_for_api(compositor_meta, design_id: str = "") -> Optional[dict]:
     scene = compositor_meta.get("scene")
     if not isinstance(scene, dict):
         return None
-    out = json.loads(json.dumps(scene))  # copia para no mutar lo persistido
-    for layer in out.get("layers", []):
+    # json.loads sobre un jsonb con miles de niveles de anidamiento revienta con
+    # RecursionError → 503 y se lleva por delante la petición. Es contenido
+    # hostil o corrupto, no un error del servidor.
+    try:
+        out = json.loads(json.dumps(scene))  # copia para no mutar lo persistido
+    except (RecursionError, ValueError, TypeError):
+        return None
+    # Un jsonb corrupto puede tener layers como otra cosa (un dict, una lista
+    # de strings). Antes esto reventaba con AttributeError y devolvía 500:
+    # un dato feo en la base dejaba el diseño entero inaccesible, sin poder ni
+    # arrastrar para arreglarlo. Se descarta lo que no es una capa.
+    layers = out.get("layers")
+    if not isinstance(layers, list):
+        return None
+    limpias = []
+    for layer in layers:
+        if not isinstance(layer, dict):
+            continue
         au = layer.get("asset_url")
-        if au and not au.startswith(("http://", "https://", "/")):
+        if isinstance(au, str) and au and not au.startswith(("http://", "https://", "/")):
             layer["asset_url"] = f"/api/designs/file/{design_id}/{au}" if design_id else f"/api/designs/file/{au}"
+        limpias.append(layer)
+    out["layers"] = limpias
     return out
 
 
@@ -393,11 +411,17 @@ async def get_design(design_id: str, c: Container = Depends(get_container)):
     return _design_response(design)
 
 
+# Un arrastre son 1-2 deltas; el agente llega a 3. Pedir 10.000 no es un
+# cliente honesto: es alguien midiendo cuánto aguanta el endpoint, y cada
+# delta es un parse de grafo entero. 500 es holgado y sigue siendo normal.
+MUTATE_MAX_DELTAS = 200
+
+
 class MutateSceneRequest(BaseModel):
     # Sin default a propósito: un POST sin 'deltas' es un bug del cliente, y
     # un no-op silencioso esconde el bug hasta que alguien pregunta por qué no
     # se movió nada. Que devuelva 422.
-    deltas: list[dict]
+    deltas: list[dict] = Field(..., max_length=MUTATE_MAX_DELTAS)
 
 
 @router.post("/{design_id}/mutate")
@@ -411,6 +435,11 @@ async def mutate_scene(design_id: str, req: MutateSceneRequest,
     """
     try:
         r = await c.mutate_scene.execute_async(design_id, req.deltas, source="manual")
+    except SceneCorruptError as e:
+        # 409: el diseño existe y el pedido era válido, pero el dato de abajo no
+        # se puede usar. No es 500 —nada se rompió acá— ni 404: no hay que
+        # buscar el diseño. El frontend lo trata como no-reintentable.
+        raise HTTPException(status_code=409, detail=str(e))
     except ConflictError as e:
         # 409 y no 500: el pedido era válido, sólo hubo que esperar. El cliente
         # puede reintentar sin que nadie haya hecho nada raro.

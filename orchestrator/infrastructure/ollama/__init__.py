@@ -499,6 +499,62 @@ def _dedup_keep_order(items: list[str], key_len: int = 40, limit: int = 20) -> l
     return result
 
 
+def _scene_view_lines(scene) -> list[str]:
+    """Vista compacta del grafo para el prompt: el LLM razona sobre lo que se
+    ve, no sobre ids opacos. Coordenadas en %, porque así se leen y comparan.
+
+    El grafo viene de `compositor_meta`, o sea de la base, así que puede estar
+    corrupto (despliegue a medias, migración, restore viejo). Antes de este fix
+    esto reventaba: `f"{t.get('x', 0.5):.2f}"` con x="mucho" da ValueError, con
+    x=None da TypeError, `nat[1]` con un natural_size de un elemento da
+    IndexError, y `l.get(...)` sobre una str da AttributeError. Cada uno
+    devolvía un error crudo por RPC y el paso del agente se degradaba a "no
+    refinó" sin que nadie supiera por qué. Acá se descarta lo inservible y se
+    sigue trabajando sobre lo que sí es válido.
+    """
+    capas: list[str] = []
+    layers_raw = (scene if isinstance(scene, dict) else {}).get("layers")
+    if not isinstance(layers_raw, list):
+        return capas
+    for l in layers_raw:
+        if not isinstance(l, dict):
+            continue
+        if not l.get("visible", True):
+            continue
+        t = l.get("transform")
+        if not isinstance(t, dict):
+            t = {}
+        nat = l.get("natural_size")
+        if not isinstance(nat, (list, tuple)) or len(nat) < 2:
+            nat = None
+        capas.append(
+            f"- id={l.get('id')} | tipo={l.get('kind')} | nombre={str(l.get('name') or '')!r} "
+            f"| texto={str(l.get('text') or '')!r} "
+            f"| pos={_num(t.get('x'), 0.5):.2f},{_num(t.get('y'), 0.5):.2f} "
+            f"| escala={_num(t.get('scale'), 1.0):.2f} | rot={_num(t.get('rotation'), 0.0):.0f} "
+            f"| z={l.get('z', 0)} | lado={l.get('side', 'back')}"
+            + (f" | tamaño_px={nat[0]}x{nat[1]}" if nat and nat[0] else "")
+        )
+    return capas
+
+
+def _num(v, default: float) -> float:
+    """Coacciona a float para formatear. Un jsonb corrupto puede traer
+    x="mucho", x=None o x={} y el f"{x:.2f}" revienta. Acá se degrada al
+    valor por defecto en vez de tumbar la llamada al LLM."""
+    if isinstance(v, bool) or v is None:
+        return default
+    if isinstance(v, (int, float)):
+        return float(v) if v == v and abs(v) != float("inf") else default  # NaN/inf
+    if isinstance(v, str):
+        try:
+            n = float(v.strip())
+        except (TypeError, ValueError):
+            return default
+        return n if n == n and abs(n) != float("inf") else default
+    return default
+
+
 def _sanitize_deltas(deltas, layer_ids: set, limit: int = 3) -> list[dict]:
     """Filtra lo que el LLM devuelve hasta quedar en deltas aplicables.
 
@@ -2327,22 +2383,7 @@ Responde SOLO con array JSON de {n} objetos, mismo formato que una idea normal:
         L = _get_logger()
         cfg = await self._get_cfg()
 
-        # Vista compacta del grafo: el LLM razona sobre lo que se ve, no sobre
-        # ids opacos. Coordenadas en %, porque así se leen y se comparan.
-        capas = []
-        for l in (scene or {}).get("layers", []):
-            t = l.get("transform") or {}
-            if not l.get("visible", True):
-                continue
-            nat = l.get("natural_size") or [0, 0]
-            capas.append(
-                f"- id={l.get('id')} | tipo={l.get('kind')} | nombre={l.get('name')!r} "
-                f"| texto={(l.get('text') or '')!r} "
-                f"| pos={t.get('x', 0.5):.2f},{t.get('y', 0.5):.2f} "
-                f"| escala={t.get('scale', 1.0):.2f} | rot={t.get('rotation', 0.0):.0f} "
-                f"| z={l.get('z', 0)} | lado={l.get('side', 'back')}"
-                + (f" | tamaño_px={nat[0]}x{nat[1]}" if nat and nat[0] else "")
-            )
+        capas = _scene_view_lines(scene)
         if not capas:
             return []
 

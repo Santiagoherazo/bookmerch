@@ -419,5 +419,30 @@ class SceneGraph:
 
     @classmethod
     def from_dict(cls, d: dict) -> "SceneGraph":
-        return cls(canvas=int(d.get("canvas", 1024)),
-                   layers=[Layer.from_dict(x) for x in d.get("layers", [])])
+        """Construye el grafo desde lo persistido, tolerando basura.
+
+        `d` viene de `compositor_meta->scene`, o sea de la base: un jsonb
+        puede tener `scene` como lista, `layers` como dict, o una capa que es
+        una string. Antes `d.get(...)` reventaba con AttributeError y el
+        /mutate devolvía 500 — es decir, con la escena corrupta NO SE PODÍA
+        ARRASTRAR para arreglarlo, que es justo lo que hay que poder hacer.
+        Acá se normaliza: lo que no es un grafo se trata como grafo vacío, y
+        el llamador decide si eso es un error (no hay nada que mutar) o no.
+        """
+        if not isinstance(d, dict):
+            return cls()
+        try:
+            canvas = int(d.get("canvas", 1024))
+        except (TypeError, ValueError):
+            canvas = 1024
+        layers_raw = d.get("layers")
+        capas = []
+        if isinstance(layers_raw, list):
+            for x in layers_raw:
+                if not isinstance(x, dict):
+                    continue          # una capa basura no puede impedir abrir el resto
+                try:
+                    capas.append(Layer.from_dict(x))
+                except (TypeError, ValueError, KeyError):
+                    continue
+        return cls(canvas=canvas, layers=capas)
