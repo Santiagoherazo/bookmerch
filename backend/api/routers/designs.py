@@ -421,6 +421,11 @@ async def mutate_scene(design_id: str, req: MutateSceneRequest,
         "design_id": design_id,
         "scene":     _scene_for_api({"scene": r["scene"]}, design_id),
         "applied":   r["applied"],
+        # Lo que se pidió pero no se pudo aplicar (capa inexistente, set
+        # vacío). Va explícito para que el cliente no confunda "no cambió
+        # nada" con "se aplicó": antes un id fantasma volvía en applied y
+        # hasta publicaba una nota de una capa que no existe.
+        "ignored":   r.get("ignored") or [],
         # Las notas vuelven por la respuesta además de ir por SSE: si el
         # arrastre ocurre con el stream ya cerrado (diseño terminado), el
         # cliente igual tiene que poder mostrar quién cambió qué y por qué.

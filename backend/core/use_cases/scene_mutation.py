@@ -69,21 +69,45 @@ class MutateSceneUseCase:
         self._designs = design_repo
         self._live = live_scene_port
 
+    async def _repo_call(self, async_name: str, sync_name: str, *args, **kwargs):
+        """Llama al repo por la vía que el proceso en el que estamos soporta.
+
+        Hay dos mundos y cada uno necesita la opuesta:
+
+        - FastAPI: los routers son async y el engine vive en el loop de
+          uvicorn. Await-ear el *_async es lo correcto, y el wrapper sync no
+          existe porque nadie llamó init_engine_for_worker().
+        - GPU worker: proceso sync con un loop de Postgres DEDICADO en otro
+          hilo (init_engine_for_worker). Await-ear un *_async desde el loop
+          del job deja la sesión atada al loop equivocado y revienta con
+          "attached to a different loop".
+
+        Ese segundo caso era el que rompía el copiloto: el paso del agente
+        moría en el primer read, la excepción se comía como "no crítico" y la
+        IA no afinaba nada sin que nadie se enterara.
+
+        Por eso se intenta la vía async —que en FastAPI es la buena— y sólo si
+        el loop no corresponde se cae al wrapper sync, desde un hilo para no
+        bloquear el loop del job.
+        """
+        fn_sync = getattr(self._designs, sync_name, None)
+        if not callable(fn_sync):
+            raise RuntimeError(f"El repo no expone {sync_name}()")
+        # El repo declara qué vía espera; se le pregunta en vez de descubrirlo
+        # con una excepción a mitad de un await, que deja la conexión del pool
+        # a medio usar y envenena las siguientes.
+        if getattr(self._designs, "requires_sync_calls", False):
+            return await asyncio.to_thread(fn_sync, *args, **kwargs)
+        fn_async = getattr(self._designs, async_name, None)
+        if callable(fn_async):
+            return await fn_async(*args, **kwargs)
+        return await asyncio.to_thread(fn_sync, *args, **kwargs)
+
     async def _load_design(self, design_id: str):
-        """Lee el diseño por la vía async cuando el repo la expone. El backend
-        corre en el loop de uvicorn; los wrappers sync (que usan el loop del
-        worker) no sirven acá."""
-        fn = getattr(self._designs, "find_by_id_async", None)
-        if callable(fn):
-            return await fn(design_id)
-        return self._designs.find_by_id(design_id)
+        return await self._repo_call("find_by_id_async", "find_by_id", design_id)
 
     async def _save_scene(self, design_id: str, scene: dict) -> None:
-        fn = getattr(self._designs, "update_scene_async", None)
-        if callable(fn):
-            await fn(design_id, scene)
-        else:
-            self._designs.update_scene(design_id, scene)
+        await self._repo_call("update_scene_async", "update_scene", design_id, scene)
 
     async def load_scene_async(self, design_id: str) -> Optional[dict]:
         """Devuelve el grafo vigente (canal en vivo si hay, si no el persistido).
@@ -138,14 +162,22 @@ class MutateSceneUseCase:
 
         graph = SceneGraph.from_dict(scene_dict)
         applied = []
+        ignored = []
         for d in deltas or []:
             try:
                 delta = Delta.from_dict(d)
             except Exception as e:
                 log.warning("delta inválido ignorado (%s): %s", e, d)
+                ignored.append(_json_safe(d if isinstance(d, dict) else {"op": str(d)}))
                 continue
-            graph.apply(delta)
-            applied.append(_json_safe(delta.to_dict()))
+            # El dominio dice si el delta cambió algo de verdad: un id de capa
+            # que no existe NO va a Applied ni a la bitácora, o la persona ve
+            # que "la IA movió" una capa fantasma.
+            if graph.apply(delta):
+                applied.append(_json_safe(delta.to_dict()))
+            else:
+                ignored.append(_json_safe(delta.to_dict()))
+                log.warning("delta sin efecto (capa inexistente o set vacío): %s", d)
 
         out = graph.to_dict()
 
@@ -174,7 +206,7 @@ class MutateSceneUseCase:
         except Exception as e:
             log.warning("no se pudo publicar la escena mutada: %s", e)
 
-        return {"scene": out, "applied": applied, "notes": notes}
+        return {"scene": out, "applied": applied, "ignored": ignored, "notes": notes}
 
     async def execute_async(self, design_id: str,
                             deltas: list[dict],

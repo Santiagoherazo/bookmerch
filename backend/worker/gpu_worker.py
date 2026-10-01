@@ -330,6 +330,11 @@ _STUCK_STATUSES = {s.value for s in (
     BookStatus.QUEUED, BookStatus.EXTRACTING,
     BookStatus.ANALYZING, BookStatus.GENERATING_IDEAS,
 )}
+# AWAITING_APPROVAL NO va acá a propósito: es un estado de reposo legítimo
+# (el render terminó y espera a la persona), no un job muerto.
+_STUCK_DESIGN_STATUSES = {s.value for s in (
+    DesignStatus.QUEUED, DesignStatus.REFINING_PROMPT, DesignStatus.GENERATING,
+)}
 # un libro recién creado no se toca (evita carreras en el primer arranque)
 _STUCK_MIN_AGE_S = 600.0
 
@@ -2399,6 +2404,70 @@ async def wait_for_setup(c) -> None:
 #  MAIN LOOP
 # ══════════════════════════════════════════════════════════════════════════
 
+async def _recover_stuck_designs(c, r) -> int:
+    """Marca como fallidos los designs cuyo render se perdió a mitad de camino.
+
+    Caso real (2026-10-01): un reinicio del worker en pleno GENERATE dejó el
+    design clavado en 'generating' 80% para siempre. El job de Redis se
+    reencolaba o expiraba, pero nadie volvía a mirar la fila del design: en la
+    UI quedaba generando indefinidamente, sin error y sin forma de saber qué
+    pasó. Los libros ya tenían este rescate (_recover_stuck_books); a los
+    designs les faltaba.
+
+    A diferencia de los libros NO se reencola el render: son ~20 min de GPU y
+    ya se gastaron. Se marca ERROR para que la persona decida si reintenta.
+    Sólo entra lo que no tiene ningún job vivo en Redis, con antigüedad
+    suficiente para no pisar un render recién encolado. Devuelve cuántos marcó.
+    """
+    import json as _json_recovery
+
+    recovered = 0
+    try:
+        JOB_PREFIX = "bookmerch:job:"
+        active_dids: set[str] = set()
+        cursor = 0
+        while True:
+            cursor, keys = r.scan(cursor, match=f"{JOB_PREFIX}*", count=200)
+            for key in keys:
+                raw = r.get(key)
+                if not raw:
+                    continue
+                try:
+                    did = _json_recovery.loads(raw).get("design_id")
+                except Exception:
+                    continue
+                if did:
+                    active_dids.add(did)
+            if cursor == 0:
+                break
+
+        now = time.time()
+        # La edad se filtra en SQL: la entidad Design no trae created_at.
+        stuck_ids = c.design_repo.find_stuck(
+            sorted(_STUCK_DESIGN_STATUSES), now - _STUCK_MIN_AGE_S,
+        )
+        for did in stuck_ids:
+            if did in active_dids:
+                continue
+            try:
+                c.design_repo.update_status(did, DesignStatus.ERROR)
+                c.live_scene.publish(did, None, status="error", done=True, notes=[{
+                    "source": "sistema",
+                    "op": "design_stuck",
+                    "layer": "",
+                    "reason": "El render se interrumpió (el worker se reinició). "
+                              "Podés regenerarlo.",
+                }])
+            except Exception as e:
+                L.warn(f"  No se pudo marcar el design {did} como fallido: {e}")
+                continue
+            recovered += 1
+            L.warn(f"  Design huérfano marcado como fallido: {did}")
+    except Exception as e:
+        L.warn(f"Rescate de designs atascados: no se pudo verificar — {e}")
+    return recovered
+
+
 async def _recover_stuck_books(c, r) -> int:
     """Reencola libros cuyo job se perdió y quedaron en estado intermedio.
 
@@ -2583,6 +2652,7 @@ async def main():
             # ya expiró (key del job perdida tras >3600s) y quedaron en
             # queued/extracting/analyzing/generating_ideas sin job vivo.
             recovered += await _recover_stuck_books(c, _r_recovery)
+            recovered += await _recover_stuck_designs(c, _r_recovery)
 
             # v73.3: sanity del pipeline lock tras el recovery. Si quedó un
             # lock cuya clave de job ya no existe y la cola está vacía, era

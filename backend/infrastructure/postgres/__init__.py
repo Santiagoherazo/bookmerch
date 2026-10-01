@@ -191,6 +191,17 @@ def init_engine(postgres_url: str):
     return _engine
 
 
+def worker_mode() -> bool:
+    """True si el engine vive en el loop DEDICADO del worker.
+
+    Cuando es así, los métodos *_async() no se pueden await-ar desde el loop
+    del job: sus sesiones quedan atadas al loop equivocado. Hay que pasar por
+    los wrappers sync (_run_sync_worker), que sí son seguros desde cualquier
+    hilo. FastAPI nunca entra en este modo.
+    """
+    return _worker_loop is not None
+
+
 def init_engine_for_worker(postgres_url: str):
     """
     Inicializa el engine async para el GPU Worker (proceso sync puro).
@@ -718,6 +729,33 @@ class PostgresDesignRepository(DesignRepository):
                 q = q.where(DesignRow.book_id == book_id)
             result = await s.execute(q)
             return [_row_to_design(r) for r in result.scalars()]
+
+    @property
+    def requires_sync_calls(self) -> bool:
+        """Ver worker_mode(): los *_async() no son await-ables desde el loop
+        del job cuando el engine quedó en el loop dedicado del worker."""
+        return _worker_loop is not None
+
+    def find_stuck(self, statuses: list, older_than: float, limit: int = 50) -> list:
+        """Wrapper sync para el worker, que no usa las sesiones async."""
+        return _run_sync_worker(self.find_stuck_async(statuses, older_than, limit))
+
+    async def find_stuck_async(self, statuses: list, older_than: float,
+                               limit: int = 50) -> list:
+        """IDs de designs en estado de trabajo y más viejos que `older_than`.
+
+        El filtro de edad va en SQL a propósito: la entidad Design no expone
+        created_at, así que filtrar en Python obligaría a traer todos los
+        designs y clock-skew nos dejaría pasar renders recién encolados.
+        """
+        vals = [s.value if hasattr(s, "value") else s for s in statuses]
+        async with get_session() as s:
+            rows = await s.execute(
+                select(DesignRow.id)
+                .where(DesignRow.status.in_(vals), DesignRow.created_at < older_than)
+                .limit(limit)
+            )
+            return [r[0] for r in rows.all()]
 
     async def update_status_async(self, design_id: str, status, progress: int = None) -> None:
         vals = {"status": status.value if hasattr(status, "value") else status}

@@ -7,7 +7,7 @@ v19: Logger dedicado BookMerchLogger("redis") con archivo /logs/bookmerch_redis.
 """
 
 from __future__ import annotations
-import json, os, sys, datetime, time
+import asyncio, json, os, sys, datetime, time
 from typing import Optional
 import redis as redis_lib
 import redis.asyncio as redis_async
@@ -1058,10 +1058,28 @@ class RedisLiveScenePort:
 
     def __init__(self, redis_url: str):
         self._r  = _make_redis(redis_url)          # sync — publica el worker
-        self._ra = _make_async_redis(redis_url)    # async — lee la SSE
+        # Sin cliente async propio: los dos loops que tocan este puerto (el del
+        # worker y el del backend) tampoco pueden-atarse al mismo objeto.
+        # Ver _in_worker_thread.
 
     def _key(self, design_id: str) -> str:
         return f"bookmerch:live:{design_id}"
+
+    async def _in_worker_thread(self, _fn, *_a, **_kw):
+        """Corre un comando Redis sin atarlo a ningún event loop.
+
+        Este puerto se comparte entre el loop del worker (que publica y ahora
+        también lee antes de consultar al agente) y el loop del backend (que
+        lee para la SSE). Un cliente de redis.asyncio creado una vez en
+        __init__ queda atado al loop que lo construyó: esperarlo desde el otro
+        loop revienta con "got Future attached to a different loop", que es
+        justo lo que pasaba y hacía que el agente nunca refinara nada (se
+        degradaba en silencio a "no crítico").
+
+        Un GET de Redis tarda microsegundos y el pool sync es seguro entre
+        hilos, así que el salto a hilo sale más barato que el bug.
+        """
+        return await asyncio.to_thread(_fn, *_a, **_kw)
 
     def publish(self, design_id: str, scene: Optional[dict],
                 status: str = "", done: bool = False,
@@ -1087,7 +1105,7 @@ class RedisLiveScenePort:
             _get_logger().warn(f"live_scene publish falló: {e}")
 
     async def read_async(self, design_id: str) -> Optional[dict]:
-        raw = await self._ra.get(self._key(design_id))
+        raw = await self._in_worker_thread(self._r.get, self._key(design_id))
         if not raw:
             return None
         try:
@@ -1096,7 +1114,7 @@ class RedisLiveScenePort:
             return None
 
     async def clear_async(self, design_id: str) -> None:
-        await self._ra.delete(self._key(design_id))
+        await self._in_worker_thread(self._r.delete, self._key(design_id))
 
     # ── Mutaciones concurrentes ───────────────────────────────────────
     # El lock va acá, y no en el caso de uso, porque tiene que cruzar
@@ -1114,12 +1132,13 @@ class RedisLiveScenePort:
         return f"bookmerch:scene:lock:{design_id}"
 
     async def acquire_mutation_async(self, design_id: str, owner: str) -> bool:
-        return bool(await self._ra.set(self._mut_key(design_id), owner, nx=True,
-                                       ex=self._MUT_TTL))
+        return bool(await self._in_worker_thread(
+            self._r.set, self._mut_key(design_id), owner, nx=True, ex=self._MUT_TTL))
 
     async def release_mutation_async(self, design_id: str, owner: str) -> None:
         try:
-            await self._ra.eval(self._MUT_RELEASE_LUA, 1, self._mut_key(design_id), owner)
+            await self._in_worker_thread(
+                self._r.eval, self._MUT_RELEASE_LUA, 1, self._mut_key(design_id), owner)
         except Exception:
             # Si el Lua no está disponible, el TTL (10 s) sigue liberando.
             pass

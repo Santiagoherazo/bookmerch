@@ -351,42 +351,58 @@ class SceneGraph:
         setattr(layer, k, v)
         return True
 
-    def apply(self, delta: Delta) -> "SceneGraph":
-        """Aplica un delta in-place y devuelve self (encadenable).
+    def apply(self, delta: Delta) -> bool:
+        """Aplica un delta in-place. Devuelve SI lo cambió de verdad.
 
         Nunca lanza por un delta mal formado: un lote de mutaciones puede venir
         con una capa medio inventada por el modelo, y perder el resto de los
         ajustes por eso sería peor que ignorar el que no se entiende.
+
+        El bool importa porque "ignorado" y "aplicado" no es lo mismo: si un
+        delta con una capa que no existe se cuela en el Applied y en la
+        bitácora, la persona ve que la IA movió algo que no existe. El que
+        llama decide qué hacer con los ignorados (informar, no publicar nota).
         """
+        applied = False
         p = delta.payload if isinstance(delta.payload, dict) else {}
         try:
             if delta.op is DeltaOp.ADD_LAYER:
                 raw = p.get("layer")
                 if isinstance(raw, dict) and raw.get("id"):
                     self.layers.append(Layer.from_dict(raw))
+                    applied = True
             elif delta.op is DeltaOp.UPDATE_LAYER:
                 l = self.by_id(p.get("id"))
                 if l:
                     sets = p.get("set")
-                    if isinstance(sets, dict):
+                    if isinstance(sets, dict) and sets:
                         for k, v in sets.items():
                             self._coerce_set(l, k, v)
+                        applied = True
             elif delta.op is DeltaOp.REMOVE_LAYER:
                 lid = p.get("id")
                 if lid is not None:
+                    antes = len(self.layers)
                     self.layers = [l for l in self.layers if l.id != lid]
+                    applied = len(self.layers) != antes
             elif delta.op is DeltaOp.REORDER:
                 order = p.get("order")
                 if isinstance(order, list):
                     rank = {lid: i for i, lid in enumerate(order)}
                     for l in self.layers:
-                        l.z = rank.get(l.id, l.z)
+                        nuevo = rank.get(l.id, l.z)
+                        applied = applied or nuevo != l.z
+                        l.z = nuevo
         except Exception:
             # Última red de seguridad: preferimos un delta perdido a un
             # grafo a medio mutar.
-            return self
+            pass
+
         self._renumber()
-        return self
+        # OJO: acá no puede quedar un `return self`. Es truthy, y como el
+        # que llama decide con este bool si el delta entró en Applied y en la
+        # bitácora, todo parecería aplicado.
+        return applied
 
     def apply_all(self, deltas: list[Delta]) -> "SceneGraph":
         for d in deltas:
