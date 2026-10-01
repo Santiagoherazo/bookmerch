@@ -25,3 +25,12 @@ frontend_vue/dist/
 docs/.vitepress/dist/
 docs/.vitepress/cache/
 build.log
+
+# ── Backups y facturación: pesados y/o personales ───────────────────────────
+# Los .zip de /app/uploads no van a git: nunca se borran del historial y
+# engordan cada clon para siempre (399 MB hoy).
+backups/*.zip
+
+# Facturas de consumo de IA: llevan NIT y cifras de facturación. No es código,
+# es un documento personal.
+FACTURA_*.md
