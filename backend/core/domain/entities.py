@@ -195,6 +195,10 @@ class Design:
     idea:             Optional[DesignIdea] = None
     error:            Optional[str]     = None
     learned_style_id: Optional[str]    = None
+    # Tendencia de diseño con la que se generó. Antes vivía sólo en el GpuJob:
+    # la API devolvía null y no había forma de saber después con qué tendencia
+    # se había hecho una camiseta.
+    trend_key:        Optional[str]    = None
     progress:         int               = 0
     image_url_back:   Optional[str]    = None   # phantom mannequin reverso
     # v42: Tech Pack outputs
@@ -235,6 +239,10 @@ class GpuJob:
     source_idea_index: Optional[int] = None  # v58.2: índice de la idea base para variaciones
     n_variations:      int = 3               # v58.2: cuántas variaciones generar
     brief:             Optional[dict] = None  # FASE 0: brief estructurado BriefSpec (si V2_BRIEF=on)
+    # F3: regeneración de UN componente. {component_id, role, idx, description}.
+    # Viaja como parte del BUILD para que el_worker pueda recolocar sólo ese
+    # adorno y recomponer, en vez de rehacer el build entero.
+    component_spec:    Optional[dict] = None
 
 
 @dataclass

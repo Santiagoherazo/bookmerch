@@ -51,6 +51,21 @@ class CreateDesignUseCase:
         prompt   = custom_prompt.strip() if custom_prompt else idea.prompt_en
         negative = idea.negative_prompt
 
+        # La tendencia elegida tiene que entrar en el prompt, no sólo en el
+        # job: `build_trend_prompt` vivía únicamente en el router de skills, así
+        # que seleccionar "y2k_revival" no cambiaba nada del resultado. Import
+        # local porque infrastructure.skills arrastra más dependencias que este
+        # módulo de dominio.
+        if trend_key:
+            try:
+                from infrastructure.skills import CURRENT_TRENDS, build_trend_prompt
+            except Exception:
+                CURRENT_TRENDS, build_trend_prompt = {}, None
+            if trend_key in CURRENT_TRENDS:
+                prompt, _trend_negative = build_trend_prompt(
+                    prompt, trend_key, style, garment,
+                )
+
         design = Design(
             id               = design_id,
             book_id          = book_id,
@@ -60,6 +75,10 @@ class CreateDesignUseCase:
             prompt_used      = prompt,
             idea             = idea,
             learned_style_id = learned_style_id or None,
+            # Se guarda para que la API pueda decir con qué tendencia se generó
+            # esta camiseta: hasta ahora la columna no existía y el valor se
+            # perdía al salir del job.
+            trend_key        = trend_key or None,
         )
         # v42: Generar DesignBlueprint si el libro tiene analisis
         blueprint_json = None

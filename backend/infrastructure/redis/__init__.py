@@ -249,6 +249,7 @@ def _design_to_dict(d: Design) -> dict:
         "image_url": d.image_url, "error": d.error,
         "idea": _idea_to_dict(d.idea) if d.idea else None,
         "learned_style_id": d.learned_style_id,
+        "trend_key":        getattr(d, "trend_key", None),
         "progress": d.progress,
         "image_url_back": d.image_url_back,
         # FIX A2: campos Tech Pack faltaban en la serialización Redis —
@@ -279,6 +280,7 @@ def _dict_to_design(d: dict) -> Design:
         error=d.get("error"),
         idea=_dict_to_idea(d["idea"]) if d.get("idea") else None,
         learned_style_id=d.get("learned_style_id"),
+        trend_key=d.get("trend_key"),
         progress=d.get("progress", 0),
         image_url_back=d.get("image_url_back"),
         # FIX A2: restaurar campos Tech Pack al deserializar
@@ -313,6 +315,10 @@ def _job_to_dict(j: GpuJob) -> dict:
         "source_idea_index": j.source_idea_index,
         "n_variations": j.n_variations,
         "brief": j.brief,
+        # F3: al pedir "cambiale el estilo a este componente" no se re-encola
+        # un build entero, sino este parche. Sin él en el _dict_to_job el worker
+        # lo recibiría como None y reharía todo.
+        "component_spec": j.component_spec,
     }
 
 
@@ -330,6 +336,7 @@ def _dict_to_job(d: dict) -> GpuJob:
         source_idea_index=d.get("source_idea_index"),       # FIX EJ-7 (v58.2)
         n_variations=d.get("n_variations", 3),             # FIX EJ-7 (v58.2)
         brief=d.get("brief"),
+        component_spec=d.get("component_spec"),
     )
 
 

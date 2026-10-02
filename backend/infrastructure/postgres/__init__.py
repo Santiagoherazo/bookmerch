@@ -122,6 +122,7 @@ class DesignRow(Base):
     error:            Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     idea:             Mapped[Optional[dict]] = mapped_column(JSONB, nullable=True)
     learned_style_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    trend_key:        Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
     created_at:       Mapped[float] = mapped_column(Float, default=time.time)
     # v42: Tech Pack outputs
     narrative:             Mapped[Optional[dict]]  = mapped_column(JSONB,    nullable=True)
@@ -370,6 +371,7 @@ def _row_to_design(row: DesignRow) -> Design:
         error=row.error,
         idea=_dict_to_idea(row.idea) if row.idea else None,
         learned_style_id=row.learned_style_id,
+        trend_key=row.trend_key,
         # v42: Tech Pack fields
         narrative=row.narrative,
         print_svg_url=row.print_svg_url,
@@ -694,6 +696,7 @@ class PostgresDesignRepository(DesignRepository):
                 image_url_back=design.image_url_back, error=design.error,
                 idea=_idea_to_dict(design.idea) if design.idea else None,
                 learned_style_id=design.learned_style_id,
+                trend_key=design.trend_key,
                 # FIX BUG-NEW-4: incluir campos Tech Pack en save_async
                 narrative=design.narrative,
                 print_svg_url=design.print_svg_url,

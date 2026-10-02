@@ -2,6 +2,7 @@
 
 import os
 import json
+import re
 import uuid
 import redis.asyncio as _redis_async
 from fastapi import APIRouter, HTTPException, Depends, Query
@@ -172,6 +173,10 @@ def _design_response(design) -> dict:
         "idea_tipo":        idea.tipo   if idea else "",
         "error":            design.error,
         "learned_style_id": design.learned_style_id,
+        # Con qué tendencia se generó. Sin esto el campo respondía siempre null
+        # aunque la columna existiera, y no había forma de auditar una
+        # camiseta ya terminada.
+        "trend_key":        getattr(design, "trend_key", None),
         "image_url_back":   f"/api/designs/{design.id}/image/back" if design.image_url_back else None,
         # v42: Tech Pack outputs (campos ahora en la entidad Design)
         "narrative":         design.narrative,
@@ -604,6 +609,109 @@ async def build_design(design_id: str, c: Container = Depends(get_container)):
         "design_id": design_id,
         "job_id":    job.id,
         "message":   "Construyendo la camiseta — las capas van apareciendo solas.",
+    }
+
+
+class RegenerateComponentRequest(BaseModel):
+    # Sin default a propósito, igual que en MutateSceneRequest: un POST sin
+    # descripción es un bug del cliente y un no-op silencioso esconde el bug
+    # hasta que alguien pregunta por qué el componente no cambió.
+    description: str = Field(..., min_length=3, max_length=600)
+
+
+@router.post("/{design_id}/components/{component_id}/regenerate")
+async def regenerate_component(design_id: str, component_id: str,
+                               req: RegenerateComponentRequest,
+                               c: Container = Depends(get_container)):
+    """F3: re-dibuja UN componente con una descripción nueva.
+
+    Rehacer el build entero para cambiar un emblema tira por tierra cinco
+    minutos de cómputo y las decisiones que ya habían salido bien. Esto encola
+    un BUILD con `component_spec`, y el worker redibuja sólo ese adorno y
+    recompone.
+
+    `component_id` es el id de la capa del SceneGraph (`graphic_1_badge`), que
+    es lo que ya viaja en la escena y en el desglose; así el componente que se
+    regenera es exactamente el que se está viendo, no uno que se busca por
+    posición.
+    """
+    from core.domain.entities import DesignStatus, GpuJob, JobType
+
+    _print_size = int(os.getenv("PRINT_SIZE", "1024"))
+
+    try:
+        design = await c.get_design.execute_async(design_id)
+    except ValueError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+
+    if design.status.value in ("queued", "refining_prompt", "generating", "building"):
+        raise HTTPException(
+            status_code=409,
+            detail=f"El diseño está en proceso (status actual: {design.status.value}).",
+        )
+
+    scene = getattr(design, "compositor_meta", None) or {}
+    layers = (scene.get("scene") or {}).get("layers") or []
+    capa = next(
+        (l for l in layers if str(l.get("id")) == component_id and l.get("kind") == "image"),
+        None,
+    )
+    if capa is None:
+        raise HTTPException(
+            status_code=404,
+            detail=(
+                f"El diseño no tiene un componente '{component_id}'. "
+                "Forjá la camiseta una vez para que existan los componentes."
+            ),
+        )
+
+    # graphic_1_badge -> idx=1, role="badge". Es el mismo esquema de nombres que
+    # usa el worker al dibujar los adornos, así que no hay dos truths.
+    m = re.fullmatch(r"graphic_(\d+)_(.+)", component_id)
+    if not m:
+        raise HTTPException(status_code=400, detail=f"'{component_id}' no es un componente.")
+
+    job = GpuJob(
+        id             = str(uuid.uuid4()),
+        type           = JobType.BUILD,
+        book_id        = design.book_id,
+        design_id      = design.id,
+        prompt         = design.prompt_used,
+        width          = _print_size,
+        height         = _print_size,
+        component_spec = {
+            "component_id": component_id,
+            "idx":          int(m.group(1)),
+            "role":         m.group(2),
+            "description":  req.description.strip(),
+        },
+    )
+    if not await c.pipeline_lock.acquire(job.id):
+        ocupante = await c.pipeline_lock.owner()
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code":      "PIPELINE_BUSY",
+                "active_id": ocupante,
+                "message":   f"Ya hay una operación en curso (job={ocupante}).",
+            },
+        )
+    try:
+        await c.job_repo.enqueue(job)
+    except Exception:
+        await c.pipeline_lock.release(job.id)
+        raise
+
+    try:
+        await c.design_repo.update_status(design_id, DesignStatus.BUILDING, progress=5)
+    except Exception:
+        pass
+    return {
+        "status":       "building",
+        "design_id":    design_id,
+        "component_id": component_id,
+        "job_id":       job.id,
+        "message":      f"Redibujando '{capa.get('name') or component_id}' con la descripción nueva.",
     }
 
 
