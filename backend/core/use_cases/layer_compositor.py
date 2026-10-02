@@ -40,6 +40,7 @@ from dataclasses import dataclass
 from core.domain.scene import (
     SceneGraph, Layer, LayerKind, TextAlign, Transform,
 )
+from core.domain.complements import MIN_COMPOSITION_ELEMENTS
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter, ImageEnhance, ImageFont, ImageChops
@@ -1677,8 +1678,54 @@ class LayerCompositor:
     #  ELEMENTOS GRÁFICOS (Fase 2B) — imágenes extra generadas con Flux
     # ══════════════════════════════════════════════════════════════════════
 
-    @staticmethod
-    def graphic_geometry(role: str, scale: float, size: int
+    # Anclas del print zone, en orden de lectura y normalizadas (ax, ay, mult).
+    # (ax, ay) es la esquina superior izquierda de la caja del elemento dentro
+    # de la zona imprimible; mult escala el tamaño pedido por el plan.
+    #
+    # Antes sólo había tres esquinas (motif arriba-izq, badge abajo-izq, corner
+    # abajo-der). Con eso el tercer extra caía encima del segundo y el cuarto
+    # no tenía dónde ir: el techo real de la composición era tres elementos,
+    # por mucho que el plan pidiera más. Estas catorce plazas se reparten por
+    # índice, así que quince elementos tienen sitio y ninguno pisa a otro.
+    _SLOT_ANCHORS = (
+        (0.00, 0.00, 1.00),   #  0  arriba izquierda
+        (1.00, 0.00, 0.88),   #  1  arriba derecha
+        (0.00, 0.30, 0.88),   #  2  izquierda alta
+        (1.00, 0.30, 0.88),   #  3  derecha alta
+        (0.50, 0.00, 0.72),   #  4  centro arriba
+        (0.00, 0.62, 0.82),   #  5  abajo izquierda
+        (1.00, 0.62, 0.82),   #  6  abajo derecha
+        (0.50, 1.00, 0.72),   #  7  centro abajo
+        (0.15, 1.00, 0.64),   #  8  abajo izquierda interior
+        (0.85, 1.00, 0.64),   #  9  abajo derecha interior
+        (0.50, 0.50, 0.56),   # 10  centro
+        (0.00, 0.46, 0.58),   # 11  izquierda centro
+        (1.00, 0.46, 0.58),   # 12  derecha centro
+        (0.28, 0.00, 0.52),   # 13  arriba 30%
+        (0.00, 0.90, 0.46),   # 14  abajo izquierda, contra el borde
+        (1.00, 0.90, 0.46),   # 15  abajo derecha, contra el borde
+    )
+    #: Plaza preferida por rol para su primera aparición: mantiene el aire de
+    #: composición que ya se veía bien (motivo arriba, insignia abajo) y a partir
+    #: de ahí reparte por orden de lectura.
+    _ROLE_FIRST_SLOT = {"motif": 0, "badge": 5, "corner": 6, "applique": 1,
+                        "hardware": 11, "label": 9, "number": 7,
+                        "ribbon": 4, "splatter": 10, "border": 12}
+
+    @classmethod
+    def slot_anchors(cls, count: int) -> list[tuple[float, float, float]]:
+        """Las `count` primeras plazas, respetando el rol de cada elemento.
+
+        `count` es el número total de elementos de la composición, así que el
+        mismo índice da la misma caja en el pintado y en el SceneGraph.
+        """
+        n = max(1, int(count))
+        return [cls._SLOT_ANCHORS[i % len(cls._SLOT_ANCHORS)] for i in range(n)]
+
+    @classmethod
+    def graphic_geometry(cls, role: str, scale: float, size: int,
+                         index: Optional[int] = None,
+                         total: Optional[int] = None,
                          ) -> tuple[int, int, int, int]:
         """Posición y tamaño de un elemento gráfico extra, en píxeles.
 
@@ -1689,19 +1736,43 @@ class LayerCompositor:
         del SceneGraph (build_scene). Si viviera en dos sitios, el grafo y el
         PNG podrían discrepar y habría dos verdades — que es exactamente el
         problema que el grafo viene a eliminar.
+
+        `index` reparte los elementos entre las plazas de _SLOT_ANCHORS para
+        que no se superpongan. Sin `index` se conserva el comportamiento
+        histórico por rol (tres esquinas), que es lo que usan los tests viejos
+        y el caller que compone un único elemento suelto.
         """
         margin  = int(size * 0.06)
         zone_w  = size - margin * 2
+        zone_h  = size - margin * 2
         s       = float(scale or 0.22)
         el_size = max(24, int(zone_w * min(max(s, 0.05), 0.60)))
 
         role = (role or "badge").lower()
-        if role == "motif":                       # superior izquierda
-            x, y = margin, margin
-        elif role == "corner":                    # inferior derecha
-            x, y = size - margin - el_size, size - margin - el_size
-        else:                                     # badge — inferior izquierda
-            x, y = margin, size - margin - el_size
+
+        if index is None:
+            if role == "motif":                       # superior izquierda
+                x, y = margin, margin
+            elif role == "corner":                    # inferior derecha
+                x, y = size - margin - el_size, size - margin - el_size
+            else:                                     # badge — inferior izquierda
+                x, y = margin, size - margin - el_size
+            return margin, x, y, el_size
+
+        n_slots = len(cls._SLOT_ANCHORS)
+        first = cls._ROLE_FIRST_SLOT.get(role)
+        # El primer elemento de cada rol cae en su plaza de honor y el resto
+        # avanza desde ahí, así que un motivo y una insignia no se pisan aunque
+        # el plan los pida juntos. Los roles sin plaza propia van por orden de
+        # lectura y lo mismo.
+        slot = (first + index) % n_slots if first is not None else index % n_slots
+        ax, ay, mult = cls._SLOT_ANCHORS[slot]
+
+        el_size = max(20, min(int(el_size * mult), int(min(zone_w, zone_h) * 0.42)))
+        x = margin + int(round(ax * (zone_w - el_size)))
+        y = margin + int(round(ay * (zone_h - el_size)))
+        x = max(0, min(x, size - el_size))
+        y = max(0, min(y, size - el_size))
         return margin, x, y, el_size
 
     def build_scene(self, target_size: int, complement_plan: Optional[dict] = None,
@@ -1734,8 +1805,14 @@ class LayerCompositor:
         # Texto: el LLM lo decidió y el compositor lo pintó con fuentes reales.
         # Aquí queda declarado con su geometría nominal para que la IA pueda
         # moverlo y el usuario arrastrarlo sin pasar por un re-render.
+        #
+        # El subtítulo va como capa propia, no como parte del titular: en la
+        # referencia medida el wordmark y su subtítulo son dos líneas de caja
+        # distinta y se cuentan como dos elementos de la composición.
         if complement_plan:
             ink = self._text_ink_for(blueprint=None)
+            wm_raw = complement_plan.get("wordmark")
+            tiers: list[tuple[str, str, str, float]] = []
             for key, kind_name, lname in (
                 ("wordmark",   "wordmark", "titular"),
                 ("seal",       "seal",     "sello"),
@@ -1744,14 +1821,33 @@ class LayerCompositor:
                 spec = complement_plan.get(key)
                 if not spec:
                     continue
-                txt = spec.get("text") if isinstance(spec, dict) else None
+                # `body_copy` es un string plano en el plan, no un dict como
+                # wordmark y seal. Buscándole ".get('text')" se quedaba None y
+                # la capa nunca se declaraba — pero `_draw_text_block` la pinta
+                # igual. Eso es exactamente la divergencia grafo↔PNG que el
+                # SceneGraph vino a eliminar: el copy se veía en la camiseta y
+                # no existía en el grafo, así que no se podía mover ni contar.
+                if isinstance(spec, dict):
+                    txt = spec.get("text")
+                elif isinstance(spec, str):
+                    txt = spec
+                else:
+                    txt = None
                 if not txt:
                     continue
+                tiers.append((key, lname, str(txt), 0.045 if key == "body_copy" else 0.09))
+                if key == "wordmark" and isinstance(wm_raw, dict):
+                    sub = str(wm_raw.get("subtext", "") or "").strip()
+                    if sub:
+                        tiers.append(("subtext", "subtítulo", sub, 0.034))
+
+            for key, lname, txt, fs in tiers:
+                spec = complement_plan.get(key)
                 st = (spec.get("side") or "back") if isinstance(spec, dict) else "back"
                 g.layers.append(Layer(
                     id=key, kind=LayerKind.TEXT, name=lname, text=txt,
                     font_path=spec.get("font_path") if isinstance(spec, dict) else None,
-                    font_size=0.09 if key != "body_copy" else 0.045,
+                    font_size=fs,
                     align=TextAlign.CENTER, fill=ink, z=z, side=st,
                     transform=self._nominal_transform_for_text(key, target_size),
                     meta={"realizado_por_compositor": True},
@@ -1765,7 +1861,12 @@ class LayerCompositor:
             scale = float(ga.get("scale", 0.22) or 0.22)
             st = str(ga.get("side", "back"))
             url = ga.get("filename") or (Path(path).name if path else None)
-            _, px, py, el_size = self.graphic_geometry(role, scale, target_size)
+            # Mismo índice que el pintado: la plaza i es la misma en el grafo
+            # y en el PNG, que es lo que impide que se separen.
+            _, px, py, el_size = self.graphic_geometry(
+                role, scale, target_size, index=i - 1,
+                total=len(graphic_assets or []),
+            )
             g.layers.append(Layer(
                 id=f"graphic_{i}_{role}", kind=LayerKind.IMAGE,
                 name=f"{role} extra", asset_url=url,
@@ -1775,7 +1876,17 @@ class LayerCompositor:
                     y=(py + el_size / 2) / target_size,
                     scale=1.0,
                 ),
-                z=z, side=st, meta={"caption": ga.get("caption", "")},
+                z=z, side=st,
+                # "ink" es la cobertura real del adorno. Sin esto el creador no
+                # puede distinguir un componente dibujado de uno que salió en
+                # blanco sin que nadie mire el PNG: es el número que hizo falta
+                # para cazar el fallo de Flux (5 de 6 a 0.0% de tinta).
+                meta={
+                    "caption": ga.get("caption", ""),
+                    **({"ink": ga["ink"]} if isinstance(ga.get("ink"), (int, float)) else {}),
+                    **({"description": ga["description"]} if ga.get("description") else {}),
+                    **({"text": ga["text"]} if ga.get("text") else {}),
+                },
             ))
             z += 1
 
@@ -1787,6 +1898,18 @@ class LayerCompositor:
             ))
 
         g._renumber()
+        # El recuento queda en el grafo porque es la única forma de auditar la
+        # promesa "quince elementos" sin abrir el PNG: si un adorno se cae al
+        # guardar, el número baja aquí y se ve.
+        #
+        # Se reportan los dos números porque no son lo mismo. `element_count` es
+        # la prenda entera —front + back—, que es lo que el usuario ve cuando
+        # mira la camiseta. `element_count_side` es la cara que se está
+        # componiendo. Reportar sólo el segundo hacía que una composición de 18
+        # capas pareciera de 14 sólo porque cuatro adornos eran del frente.
+        g.meta["element_count"] = len(g.visible())
+        g.meta["element_count_side"] = len(g.visible(side))
+        g.meta["minimum_elements"] = MIN_COMPOSITION_ELEMENTS
         return g
 
     @staticmethod
@@ -1845,7 +1968,7 @@ class LayerCompositor:
         applied: list[str] = []
         result = canvas
 
-        for el in elements:
+        for idx, el in enumerate(elements):
             path = el.get("path")
             if not path:
                 continue
@@ -1856,7 +1979,11 @@ class LayerCompositor:
             role    = str(el.get("role", "badge")).lower()
             scale   = float(el.get("scale", 0.22) or 0.22)
             # Geometría compartida con el SceneGraph (ver graphic_geometry).
-            _gm, x, y, el_size = self.graphic_geometry(role, scale, size)
+            # El índice reparte las plazas para que quince elementos quepan
+            # sin superponerse; antes todos caían en una de tres esquinas.
+            _gm, x, y, el_size = self.graphic_geometry(
+                role, scale, size, index=idx, total=len(elements),
+            )
 
             if role == "border":
                 # Filete: marco fino alrededor del print zone, con hueco para

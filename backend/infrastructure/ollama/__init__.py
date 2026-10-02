@@ -1950,9 +1950,13 @@ Responde SOLO con array JSON de {n} objetos, mismo formato que una idea normal:
                           blueprint_context: str | None = None,
                           flux_tech_section: str | None = None,
                           tono_dominante: str = "",
-                          technical_section: str | None = None) -> dict:
+                          technical_section: str | None = None,
+                          trend_key: str | None = None) -> dict:
         # v58: flux_tech_section = resultados de búsqueda en internet sobre técnicas
         # de ilustración y prompting para Flux — se inyecta en el prompt del LLM.
+        # trend_key = la tendencia que la persona eligió. refine_prompt RECONSTRUYE
+        # el prompt desde la idea, así que sin esto el trend_key se perdía: la
+        # puerta de generate lo aplicaba y esta la pisaba en el refinamiento.
         L = _get_logger()
         L.phase("REFINE_PROMPT — Ollama")
         idea_dict = {
@@ -2052,6 +2056,29 @@ Responde SOLO con array JSON de {n} objetos, mismo formato que una idea normal:
                 f"\nFórmula: [elemento del libro] + [técnica] + [composición de referencia]"
             )
 
+        # ── Sección de tendencia de moda si la persona eligió una ────────
+        # Va antes de la del estilo aprendido: la tendencia decide el look
+        # general (metal, butterflies, grano) y el estilo de referencia decide
+        # la técnica y la composición encima.
+        trend_section = ""
+        if trend_key:
+            try:
+                from infrastructure.skills import CURRENT_TRENDS
+                _tr = CURRENT_TRENDS.get(trend_key) or {}
+                _tr_prompt = _tr.get("prompt_suffix", "")
+                _tr_neg    = _tr.get("negative_suffix", "")
+            except Exception:
+                _tr_prompt, _tr_neg = "", ""
+            if _tr_prompt:
+                trend_section = (
+                    f"\n\nTENDENCIA ELEGIDA (obligatorio — define el LOOK):"
+                    f"\n- {_tr_prompt}"
+                    + (f"\n- Evitar: {_tr_neg}" if _tr_neg else "")
+                    + "\nEl resultado tiene que leerse como esa tendencia, no como "
+                      " merch genérico. Aplícala sobre el sujeto de la idea, sin "
+                      "cambiar el sujeto."
+                )
+
         # ── Sección de blueprint literario si existe ─────────────────────
         blueprint_section = ""
         if blueprint_context:
@@ -2106,7 +2133,7 @@ Responde SOLO con array JSON de {n} objetos, mismo formato que una idea normal:
                     f"PRENDA: {garment} ({garment_note})\n"
                     f"ESTILO: {style} — {style_note}\n"
                     f"TIPO DE GRÁFICO ({idea.tipo}): {model_note}\n"
-                    f"{learned_section}{blueprint_section}{technical_section_block}"
+                    f"{trend_section}{learned_section}{blueprint_section}{technical_section_block}"
                     # v58: técnicas de Flux investigadas en tiempo real
                     + (f"\n{flux_tech_section}\n" if flux_tech_section else "\n")
                     # v58 / v58.6: few-shots de Gemini Teacher + Self Teacher combinados
@@ -2276,13 +2303,20 @@ Responde SOLO con array JSON de {n} objetos, mismo formato que una idea normal:
                     "'crop' (recorte/zoom de la misma imagen ya generada — da una pista concreta de qué "
                     "encuadrar), 'generate' (nuevo prompt para Flux de un motivo relacionado, mismo estilo "
                     "y paleta — da el prompt), o 'none' (sin diseño de frente, demasiado simple para dividir).\n"
-                    "5. GRAPHIC_ELEMENTS: 1-3 elementos gráficos ADICIONALES que se generarán con su "
-                    "propio lienzo y se compondrán sobre la prenda (emblema, motivo secundario, filete, "
-                    "ornamento de esquina). Cada uno describe QUÉ dibujar en una frase, con el estilo y la "
-                    "paleta del render central, sin texto (el texto se imprime aparte con fuentes reales). "
-                    "Elige 'role' entre: badge (emblema compacto), motif (motivo secundario), border (filete "
-                    "que rodea el conjunto), corner (ornamento de esquina). 'side': front, back o both. "
-                    "Usa [] si el diseño ya es completo y no necesita extras.\n\n"
+                    "5. GRAPHIC_ELEMENTS: entre 8 y 12 elementos gráficos ADICIONALES que se dibujan y "
+                    "se compondrán sobre la prenda. Una camiseta real lleva quince cosas a la vez, no dos: "
+                    "medido sobre la referencia de producto, el conjunto es wordmark + lema + subtítulo + "
+                    "número de season + sello + copy + arte central + apliques + cadenas + strass + "
+                    "detalles metálicos + etiqueta. Cada elemento describe QUÉ dibujar en una frase, con "
+                    "el estilo y la paleta del render central. Elige 'role' entre: badge (emblema "
+                    "compacto), motif (motivo secundario), border (filete que rodea el conjunto), corner "
+                    "(ornamento de esquina), applique (parche bordado: mariposa, estrella, escudo), "
+                    "hardware (cadena, anilla, remache — el metal de la prenda), label (etiqueta tejida o "
+                    "marca de garantía), number (numeral grande), ribbon (cinta diagonal con el lema) y "
+                    "splatter (salpicadura de tinta). Los roles number, ribbon y label llevan su texto en "
+                    "el campo 'text'; los demás no lo necesitan. 'side': front, back o both. "
+                    "No uses [] salvo que el diseño sea literalmente un cuadro vacío: si te quedás corto, "
+                    "el sistema completa con su inventario, pero lo que vos elijas manda.\n\n"
                     "Responde SOLO con JSON válido (sin markdown, sin texto extra):\n"
                     '{"dominant_palette": ["#hex1", "#hex2"], '
                     '"wordmark": {"text": "...", "subtext": "...", "style_treatment": "clean", '
@@ -2290,10 +2324,12 @@ Responde SOLO con array JSON de {n} objetos, mismo formato que una idea normal:
                     '"seal": {"text": "...", "style": "stamp"}, '
                     '"body_copy": null, '
                     '"front_design": {"strategy": "crop", "crop_hint": "...", "generate_hint": null}, '
-                    '"graphic_elements": [{"prompt": "...", "role": "badge", "side": "back", "scale": 0.2}]}'
+                    '"graphic_elements": [{"prompt": "...", "role": "badge", "side": "back", '
+                    '"scale": 0.2, "text": ""}, {"prompt": "...", "role": "ribbon", '
+                    '"side": "back", "scale": 0.17, "text": "BOLDER MOVES"}]}'
                 ),
                 expected_type=dict,
-                max_tokens=900,
+                max_tokens=2200,
                 max_retries=2,
                 system=build_creative_system("neutral"),
             )

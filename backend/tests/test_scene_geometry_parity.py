@@ -88,7 +88,11 @@ class TestGraphicGeometryParity:
                 graphic_assets=[{"role": role, "scale": scale, "url": "a.png"}],
             )
             layer = next(l for l in g.to_dict()["layers"] if l["kind"] == "image")
-            _, ex, ey, el = LayerCompositor.graphic_geometry(role, scale, size)
+            # Con índice: es lo que llaman los callers reales al componer, y
+            # desde que hay quince plazas la posición depende del orden.
+            _, ex, ey, el = LayerCompositor.graphic_geometry(
+                role, scale, size, index=0, total=1,
+            )
             cx, cy = _px_center(layer["transform"], size, size)
             # el grafo expresa el CENTRO de la capa; la geometría, la esquina
             assert abs(cx - (ex + el / 2)) <= 1, f"x del grafo no coincide con el pintado ({role})"
@@ -97,6 +101,35 @@ class TestGraphicGeometryParity:
             nw, nh = layer["natural_size"]
             assert abs(nw * layer["transform"]["scale"] - el) <= 1, f"ancho no coincide ({role})"
             assert abs(nh * layer["transform"]["scale"] - el) <= 1, f"alto no coincide ({role})"
+
+    def test_paridad_con_varios_elementos_a_la_vez(self):
+        """El caso que faltaba: con quince elementos, cada índice del grafo tiene
+        que seguir apuntando a la misma caja que pinta el índice equivalente.
+
+        Antes los extras se repartían entre tres esquinas fijas, así que un solo
+        elemento bastaba para que grafo y PNG coincidieran y el test pasaba sin
+        comprobar el caso que de verdad importa: quince cosas en el mismo cuadro.
+        """
+        size = 1024
+        assets = [
+            {"role": r, "scale": s, "url": f"{i}.png"}
+            for i, (r, s) in enumerate([
+                ("applique", 0.17), ("badge", 0.15), ("hardware", 0.13),
+                ("motif", 0.14), ("ribbon", 0.17), ("corner", 0.13),
+                ("label", 0.12), ("number", 0.16), ("splatter", 0.10),
+            ])
+        ]
+        g = comp().build_scene(target_size=size, complement_plan=None,
+                                graphic_assets=assets)
+        layers = [l for l in g.to_dict()["layers"] if l["kind"] == "image"]
+        assert len(layers) == len(assets)
+        for i, (layer, asset) in enumerate(zip(layers, assets)):
+            _, ex, ey, el = LayerCompositor.graphic_geometry(
+                asset["role"], asset["scale"], size, index=i, total=len(assets),
+            )
+            cx, cy = _px_center(layer["transform"], size, size)
+            assert abs(cx - (ex + el / 2)) <= 1, f"x no coincide en el índice {i}"
+            assert abs(cy - (ey + el / 2)) <= 1, f"y no coincide en el índice {i}"
 
     def test_build_scene_sin_extras_no_inventa_capas(self):
         g = comp().build_scene(target_size=1024, complement_plan=None,

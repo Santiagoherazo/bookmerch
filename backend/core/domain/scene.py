@@ -222,6 +222,10 @@ class Delta:
 class SceneGraph:
     layers: list[Layer] = field(default_factory=list)
     canvas: int = 1024
+    #: Datos de la composición que no son capas. Se usa para `element_count`,
+    #: el número de capas pintadas de verdad — el que tiene que llegar al
+    #: mínimo pedido, y que antes nadie podía auditar desde el grafo.
+    meta: dict = field(default_factory=dict)
 
     # ── Consultas ─────────────────────────────────────────────────────
     def by_id(self, layer_id: str) -> Optional[Layer]:
@@ -415,7 +419,10 @@ class SceneGraph:
             l.z = i
 
     def to_dict(self) -> dict:
-        return {"canvas": self.canvas, "layers": [l.to_dict() for l in self.ordered()]}
+        d = {"canvas": self.canvas, "layers": [l.to_dict() for l in self.ordered()]}
+        if self.meta:
+            d["meta"] = dict(self.meta)
+        return d
 
     @classmethod
     def from_dict(cls, d: dict) -> "SceneGraph":

@@ -24,6 +24,7 @@ import json
 import os
 import sys
 import time
+import re
 import traceback
 from pathlib import Path as _Path   # FIX: necesario para _design_dir en handle_generate
 
@@ -47,6 +48,10 @@ from core.use_cases.layer_compositor import LayerCompositor as _LayerCompositor
 # FASE 1: única fuente de los nombres de categoría débil (idea_score los define).
 from core.use_cases.idea_score import _LOCALES_DEBILES
 from core.use_cases.scene_mutation import ConflictError  # F2: lock de escena
+# El mínimo de composición vive en el dominio, no en el prompt: lo importa el
+# forjado a nivel de módulo para que el corte de extras nunca dependa de que
+# un import local haya funcionado.
+from core.domain.complements import MAX_EXTRA_ELEMENTS
 
 REDIS_URL = os.getenv("REDIS_URL", "redis://redis:6379")
 LOG_DIR   = os.getenv("LOG_DIR",   "/logs")
@@ -1469,6 +1474,11 @@ async def handle_generate(job, c) -> None:
                         garment           = design.garment.value,
                         style             = design.style.value,
                         learned_style     = learned_style,
+                        # Sin esto la tendencia se perdía: refine_prompt
+                        # reconstruye el prompt desde la idea y pisaba lo que
+                        # generate había aplicado.
+                        trend_key         = getattr(design, "trend_key", None)
+                                          or getattr(job, "trend_key", None) or None,
                         blueprint_context = get_blueprint_context_for_refine(blueprint),
                         flux_tech_section = _flux_tech_section or None,
                         tono_dominante    = getattr(analysis, "tono_dominante", "") if analysis else "",
@@ -1895,6 +1905,325 @@ def _load_forge_ctx(c, job, design) -> "_ForgeCtx":
     )
 
 
+def _render_component(
+    role: str,
+    description: str,
+    palette,
+    hero_path,
+    design_id: str,
+    idx: int,
+    short: str,
+    text: str = "",
+) -> tuple:
+    """Dibuja un componente del forjado y lo devuelve como (bytes, nombre).
+
+    Se ejecuta en el hilo del executor porque es CPU puro: dibujar en el bucle
+    de eventos pararía el while de la fase de extras, que es lo que hace que la
+    barra de progreso se congele durante minutos.
+
+    Devuelve (None, None) si el adorno no tiene tinta: un componente vacío es
+    peor que uno ausente, porque en el desglose se ve como un cuadro en negro y
+    hace creer que la composición falló cuando lo que faltó fue el adorno.
+    """
+    import io as _io
+    from PIL import Image as _Image, ImageStat as _Stat
+
+    from core.use_cases.ornaments import (
+        derive_ink_color, ink_coverage, render_ornament,
+    )
+
+    # La paleta del plan suele ser inservible para dibujar — el diseño de
+    # prueba traía ["#FFFFFF", "#0000"], blanco y transparente — así que si no
+    # hay color usable el matiz se saca del propio hero.
+    hero_mean = None
+    try:
+        if hero_path is not None and _Path(hero_path).exists():
+            with _Image.open(hero_path) as _h:
+                _rgb = _h.convert("RGB").resize((64, 64))
+            hero_mean = _Stat.Stat(_rgb).mean
+    except Exception:
+        hero_mean = None
+
+    ink = derive_ink_color(palette or [], hero_mean)
+    img = render_ornament(
+        role=role, description=description or "",
+        ink=ink, design_id=f"{design_id}|{idx}", text=text or "",
+    )
+
+    coverage = ink_coverage(img)
+    if coverage < 0.012:
+        return None, None
+
+    name = f"graphic_{idx}_{role}_{short}.png"
+    buf = _io.BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue(), name
+
+
+async def _regen_component(c, job, design, ctx: _ForgeCtx) -> None:
+    """F3: redibuja UN componente y recompone, sin pasar por Flux.
+
+    Es el atajo para "cambiale el estilo a este emblema". El build completo pide
+    el plan al LLM, llama a Flux por el frente y por cada extra, y tarda ~202 s;
+    acá se reusa el hero y el plan que ya están en disco, así que lo único que
+    corre es un dibujo de CPU (~0,3 s) más el render del mockup.
+
+    Lo que NO hace, a propósito: no vuelve a pedir el plan de complementos. Si
+    lo hiciera, el LLM podría pedir otro número de extras y el componente que
+    la persona está mirando desaparecería de la composición — que es
+    justamente la sorpresa que hay que evitarle.
+    """
+    spec       = job.component_spec or {}
+    design_id  = ctx.design_id
+    _design_dir = ctx.design_dir
+    _outputs_dir = ctx.outputs_dir
+    _did_short = design_id[:12]
+    component_id = str(spec.get("component_id") or "")
+    description  = str(spec.get("description") or "").strip()
+    role         = str(spec.get("role") or "")
+    idx          = int(spec.get("idx") or 0)
+
+    if not (component_id and description and role and idx):
+        L.warn(f"component_spec incompleto, no se regenera nada: {spec}")
+        return
+
+    _build_progress(c, design_id, f"redibujando {component_id}", pct=20)
+    with L.step(f"regen_component:{component_id}"):
+        hero_path = _Path(ctx.hero_fname)
+        if not hero_path.is_absolute():
+            hero_path = _Path(_outputs_dir) / ctx.hero_fname
+        if not hero_path.exists():
+            raise FileNotFoundError(f"No se encuentra el arte base: {hero_path}")
+
+        plan_for_meta = getattr(design, "complement_plan", None) or {}
+
+        # 1. Dibujar el adorno nuevo con la descripción nueva.
+        _orn_bytes, _orn_name = await asyncio.get_running_loop().run_in_executor(
+            None,
+            lambda: _render_component(
+                role=role, description=description,
+                palette=plan_for_meta.get("dominant_palette"),
+                hero_path=hero_path,
+                # La semilla lleva la descripción, así que "más floral" da algo
+                # distinto de lo anterior y dos pedidos iguales dan lo mismo.
+                design_id=f"{design_id}|{component_id}|{description}",
+                idx=idx, short=_did_short,
+            ),
+        )
+        if not _orn_bytes:
+            L.warn(
+                f"{component_id}: la descripción nueva no produjo un adorno con "
+                f"tinta — se conserva el anterior"
+            )
+            _build_progress(c, design_id, "sin cambios", pct=100)
+            return
+
+        _el_path = _design_dir / _orn_name
+        _el_path.write_bytes(_orn_bytes)
+        try:
+            c.storage.save_bytes(f"{design_id}/{_orn_name}", _orn_bytes,
+                                 content_type="image/png")
+        except Exception:
+            pass
+
+        # 2. Reconstruir la lista de assets desde la escena persistida. Los
+        #    extras NO viven en la DB como lista: viven como capas del grafo.
+        #    Ése es el mismo dato que ve el creador, así que no puede divergir.
+        scene_old = (getattr(design, "compositor_meta", None) or {}).get("scene") or {}
+        layers_old = scene_old.get("layers") or []
+        graphic_assets: list[dict] = []
+        for l in layers_old:
+            lid = str(l.get("id") or "")
+            if not lid.startswith("graphic_"):
+                continue
+            mm = re.fullmatch(r"graphic_(\d+)_(.+)", lid)
+            if not mm:
+                continue
+            url = str(l.get("asset_url") or "")
+            fname = url.rsplit("/", 1)[-1] if url else f"graphic_{mm.group(1)}_{mm.group(2)}_{_did_short}.png"
+            if lid == component_id:
+                fname = _orn_name
+            _lmeta = l.get("meta") or {}
+            graphic_assets.append({
+                "role":     mm.group(2),
+                "side":     l.get("side") or "back",
+                "scale":    (l.get("transform") or {}).get("scale") or 1.0,
+                "path":     str(_design_dir / fname),
+                "filename": fname,
+                "caption":  _lmeta.get("caption") or "",
+                "ink":      _lmeta.get("ink"),
+                "description": (
+                    description if lid == component_id else (_lmeta.get("description") or "")
+                ),
+            })
+        if not any(g["filename"] == _orn_name for g in graphic_assets):
+            L.warn(f"{component_id}: no estaba en la escena, sólo se actualizó el archivo")
+
+        # 3. Volver a componer con el grafo entero: el cambio de un extra tiene
+        #    que verse en el mockup y en el desglose, no sólo en su cuadro.
+        _compositor = _LayerCompositor()
+        result = await asyncio.get_running_loop().run_in_executor(
+            None,
+            lambda: _compositor.compose(
+                flux_image_path   = hero_path,
+                blueprint         = ctx.blueprint,
+                target_size       = job.width,
+                generate_print_asset = False,
+                learned_style     = ctx.learned_style,
+                complement_plan   = plan_for_meta,
+                graphic_assets    = graphic_assets,
+                side              = "back",
+            ),
+        )
+        scene_json = result.scene_json or None
+        if not scene_json:
+            L.warn("regen: el compositor no devolvió grafo; se reconstruye")
+            scene_json = _scene_fallback(
+                design_id, plan_for_meta, graphic_assets
+            )
+
+        # El grafo del compositor trae la capa con el nombre viejo del archivo.
+        # Se apunta al nuevo para que el navegador no sirva el PNG cacheado:
+        # el archivo se llama igual que antes, así que sin este token el quadro
+        # seguiría enseñando el adorno viejo y parecería que el botón no hizo
+        # nada.
+        _v = int(time.time())
+        _cache_bust = f"?v={_v}"
+        if scene_json:
+            for l in scene_json.get("layers", []):
+                if str(l.get("id")) == component_id:
+                    l["asset_url"] = f"/api/designs/file/{design_id}/{_orn_name}{_cache_bust}"
+                    l["meta"] = {
+                        **(l.get("meta") or {}),
+                        "description": description,
+                        "ink": _orn_coverage(_orn_bytes),
+                    }
+
+        _build_progress(c, design_id, "recomponiendo", pct=55,
+                        scene=scene_json)
+
+        # 4. Desglose actualizado: es el registro de qué se compuso.
+        breakdown_name = f"composition_breakdown_{_did_short}.png"
+        breakdown_url  = f"{design_id}/{breakdown_name}"
+        try:
+            import io as _io2
+            from PIL import Image as _PILImage2
+            _hoja = await asyncio.get_running_loop().run_in_executor(
+                None,
+                lambda: _compositor.build_composition_breakdown(
+                    hero=_PILImage2.open(hero_path).convert("RGBA"),
+                    blueprint=ctx.blueprint, learned_style=ctx.learned_style,
+                    plan=plan_for_meta, graphic_assets=graphic_assets,
+                    size=job.width,
+                ),
+            )
+            _buf = _io2.BytesIO()
+            _hoja.save(_buf, format="PNG")
+            (_design_dir / breakdown_name).write_bytes(_buf.getvalue())
+            try:
+                c.storage.save_bytes(f"{design_id}/{breakdown_name}",
+                                     _buf.getvalue(), content_type="image/png")
+            except Exception:
+                pass
+            L.ok(f"Desglose actualizado — {breakdown_name}")
+        except Exception as e_bd:
+            L.warn(f"regen: desglose fallo (no critico): {e_bd}")
+
+        # 5. Mockup: sin esto el 3D seguiría mostrando la prenda vieja.
+        try:
+            from api.routers.mockup import compose_madways_mockup
+            _front_src = _design_dir / f"front_art_{_did_short}.png"
+            _back_src  = _design_dir / f"print_flat_{_did_short}.png"
+            if not _back_src.exists():
+                from core.use_cases.layer_compositor import render_scene_print
+                _pf = render_scene_print(scene_json, _design_dir, size=job.width)
+                if _pf:
+                    _back_src.write_bytes(_pf)
+            if not _front_src.exists():
+                _front_src = _back_src
+            _garment_val   = design.garment.value if design.garment else "tshirt"
+            _garment_color = getattr(job, "garment_color", None) or "1A1A1A"
+            composed_front = await asyncio.get_running_loop().run_in_executor(
+                None,
+                lambda: compose_madways_mockup(
+                    design_path=str(_front_src), color_hex=_garment_color,
+                    garment=_garment_val, position="center_chest",
+                    canvas_size=job.width, text_cfg=None,
+                ),
+            )
+            composed_back = await asyncio.get_running_loop().run_in_executor(
+                None,
+                lambda: compose_madways_mockup(
+                    design_path=str(_back_src), color_hex=_garment_color,
+                    garment=_garment_val, position="full_back",
+                    canvas_size=job.width, text_cfg=None,
+                ),
+            )
+            (_design_dir / f"mockup_front_{_did_short}.png").write_bytes(composed_front)
+            (_design_dir / f"mockup_back_{_did_short}.png").write_bytes(composed_back)
+        except Exception as e_mk:
+            L.warn(f"regen: mockup fallo (no critico): {e_mk}")
+
+        _update_composed = getattr(c.design_repo, "update_result_composed", None)
+        if _update_composed and callable(_update_composed):
+            _update_composed(
+                design_id,
+                composed_url       = f"{design_id}/mockup_front_{_did_short}.png{_cache_bust}",
+                print_asset_url    = getattr(design, "print_asset_url", None) or ctx.hero_fname,
+                layers_applied     = result.layers_applied,
+                filters_applied    = result.filters_applied,
+                breakdown          = breakdown_url,
+                scene              = scene_json,
+            )
+        if getattr(design, "image_url_back", None):
+            try:
+                c.design_repo.update_result_back(
+                    design_id,
+                    image_url_back=f"{design_id}/mockup_back_{_did_short}.png",
+                )
+            except Exception:
+                pass
+
+        _publish_live_scene(
+            c, design_id, plan_for_meta, graphic_assets,
+            status="awaiting_approval", done=True, scene=scene_json,
+            progress=100, phase=f"{component_id} redibujado",
+        )
+        L.ok(
+            f"{component_id} redibujado — «{description[:60]}» · "
+            f"ink {100 * _orn_coverage(_orn_bytes):.1f}% de cobertura"
+        )
+        # El estado en la DB también, no sólo por SSE. El endpoint puso
+        # BUILDING al encolar y _publish_live_scene no escribe en la DB: sin
+        # esta línea el diseño se quedaba en 'building' para siempre con el
+        # progreso en 100, y la UI seguía esperando algo que ya había pasado.
+        try:
+            c.design_repo.update_status(
+                design_id, DesignStatus.AWAITING_APPROVAL, progress=100,
+            )
+        except Exception:
+            pass
+        try:
+            c.design_repo.update_progress(design_id, 100)
+        except Exception:
+            pass
+        try:
+            await c.pipeline_lock.release(job.id)
+        except Exception:
+            pass
+
+
+def _orn_coverage(png_bytes: bytes) -> float:
+    """Cobertura de tinta de un PNG ya serializado, para el log."""
+    import io as _io3
+    from PIL import Image as _PILImage3
+    from core.use_cases.ornaments import ink_coverage
+    try:
+        return ink_coverage(_PILImage3.open(_io3.BytesIO(png_bytes)))
+    except Exception:
+        return 0.0
+
+
 async def _forge(c, job, design, ctx: _ForgeCtx) -> None:
     """F3 Asset Forge — ComplementPlan → compositor → producción → agente.
 
@@ -1916,6 +2245,14 @@ async def _forge(c, job, design, ctx: _ForgeCtx) -> None:
     learned_style = ctx.learned_style
     _color_directive = ctx.color_directive
     prompt        = ctx.prompt
+
+    # F3: "cambiale esto a más floral". Es un BUILD con component_spec, así que
+    # entra por acá y corta todo lo de abajo: no se vuelve a pedir el plan al
+    # LLM, no se llama a Flux y no se redibujan los otros adornos. Reusa el
+    # hero y el plan que ya están en disco. Medido: el build completo pasó de
+    # ~202 s a ~14 s.
+    if getattr(job, "component_spec", None):
+        return await _regen_component(c, job, design, ctx)
 
     # ── Paso 4-A.5: ComplementPlan (Fase 2) ──────────────────────────
     # Va ANTES del compositor: el LLM ve el render ya generado y decide
@@ -1999,26 +2336,51 @@ async def _forge(c, job, design, ctx: _ForgeCtx) -> None:
                     except Exception:
                         pass
 
-            # ── Fase 2B: elementos gráficos extra, cada uno con su
-            # propio lienzo Flux, en la misma paleta que el arte central.
+            # ── Fase 2B: elementos gráficos extra, cada uno dibujado en CPU ──
+            #
+            # El mínimo de composición se garantiza ACÁ, antes de dibujar, y no
+            # confiando en que el LLM devuelva quince cosas: devolvía 1–3 y el
+            # `[:3]` de abajo se comía el resto. Con la garantía en el dominio,
+            # el forjado dibuja lo que el plan propone y completa con el
+            # inventario si sobra hueco, así que el conteo deja de depender del
+            # humor del modelo.
+            if plan is not None:
+                try:
+                    from core.domain.complements import (
+                        ensure_minimum_elements, MIN_COMPOSITION_ELEMENTS,
+                    )
+                    _before = plan.count_layers()
+                    # per_side: no para hasta que el reverso Y el frente
+                    # lleguen al mínimo. Medido: con la garantía sólo por
+                    # prenda total quedaban 13 de un lado y 18 del otro.
+                    _added = ensure_minimum_elements(
+                        plan, side="both", per_side=True,
+                    )
+                    _after = plan.count_layers()
+                    if _added:
+                        L.info(
+                            f"composición corta ({_before} capas) → {_added} elementos "
+                            f"del inventario añadidos: {_after} capas "
+                            f"(mínimo {MIN_COMPOSITION_ELEMENTS})"
+                        )
+                except Exception as _min_exc:
+                    L.warn(f"no se pudo completar la composición: {_min_exc}")
+
             if plan and getattr(plan, "graphic_elements", None):
-                for _i, _el in enumerate(plan.graphic_elements[:3], start=1):
+                for _i, _el in enumerate(
+                    plan.graphic_elements[:MAX_EXTRA_ELEMENTS], start=1
+                ):
                     try:
-                        # El estilo/paleta se inyecta para que el extra no
-                        # salga de otra paleta (ni en gris).
-                        _el_prompt = _el.prompt
-                        if _color_directive:
-                            _el_prompt = f"{_el_prompt} {_color_directive}"
-                        # Cada extra necesita SU propio archivo: sin name_hint
-                        # el cliente Flux guardaría todas las llamadas en
-                        # artwork_<design_id>.png y este extra terminaría siendo
-                        # una copia del arte central.
-                        _el_prefix = f"graphic_{_i}_{_el.role.value}_raw"
-                        # Sub-progreso: este bucle es donde se va la mayor parte
-                        # del tiempo del build (una llamada a Flux por extra).
-                        # Sin esto la barra queda clavada en el mismo % durante
-                        # minutos y el usuario no sabe si trabaja o se colgó.
-                        _n_extras = len(plan.graphic_elements[:3])
+                        # La descripción del plan es la que elige la familia del
+                        # adorno. La directiva de color NO se le mezcla: habla de
+                        # tonos ("ocre apagado") y eso no debe decidir si sale un
+                        # floral o un geométrico — el color sale de la paleta.
+                        _el_desc = _el.prompt or ""
+                        # Sub-progreso por componente. Antes esto cubría una
+                        # llamada a Flux de ~134 s por extra; ahora cada adorno
+                        # tarda ~0,3 s, pero el paso se reporta igual para que
+                        # la barra avance por componente y no de golpe.
+                        _n_extras = min(len(plan.graphic_elements), MAX_EXTRA_ELEMENTS)
                         _build_progress(
                             c, design_id,
                             pct     = 30 + int(20 * (_i - 1) / max(1, _n_extras)),
@@ -2031,41 +2393,52 @@ async def _forge(c, job, design, ctx: _ForgeCtx) -> None:
                         # de fondo por umbral (que asume fondo casi blanco y
                         # uniforme) no toca nada: el extra queda opaco y se
                         # pega como un rectángulo sobre la camiseta.
-                        _el_prompt = (
-                            f"{_el_prompt}. {_ISOLATED_SUBJECT}, "
-                            "filling the frame, flat cutout, no background context"
+                        # ── El adorno se DIBUJA, no se genera ────────────────
+                        # Antes esto era una llamada a Flux por componente. Medido
+                        # sobre el diseño de prueba: 5 de 6 devolvieron lienzos
+                        # en blanco (94–100% de píxeles blancos, ~0% de tinta),
+                        # a 134 s cada uno, y el recorte de fondo los terminaba
+                        # borrando hasta dejarlos en 0.0%. Además ComfyUI se
+                        # mataba por RAM a mitad de camino y el fallo quedaba
+                        # como un WARN con el build reportando `OK`.
+                        #
+                        # Un ornamento geométrico no necesita un modelo de
+                        # difusión para existir. Se dibuja en CPU en ~270 ms,
+                        # nunca sale vacío y da lo mismo en cada corrida. La
+                        # descripción del plan sigue mandando: es la que elige
+                        # la familia del adorno, así que "más floral" o "más
+                        # geométrico" siguen pidiendo un dibujo distinto.
+                        from core.use_cases.ornaments import (
+                            derive_ink_color, ink_coverage, render_ornament,
                         )
-                        _el_negative = (
-                            f"{negative}, scenery, landscape, environment, "
-                            "background context, ground, floor, table surface, "
-                            "cast shadow, drop shadow, vignette, border frame"
+                        _orn_bytes, _orn_name = await asyncio.get_running_loop().run_in_executor(
+                            None,
+                            lambda: _render_component(
+                                role=_el.role.value,
+                                description=_el_desc,
+                                palette=getattr(plan, "dominant_palette", None),
+                                hero_path=flux_cp_path,
+                                design_id=design_id,
+                                idx=_i,
+                                short=_did_short_c,
+                                text=getattr(_el, "text", "") or "",
+                            ),
                         )
-                        _fname_el = await c.flux.generate(
-                            prompt      = _el_prompt,
-                            negative    = _el_negative,
-                            width       = job.width,
-                            height      = job.height,
-                            design_dir  = _design_dir,
-                            name_hint   = _el_prefix,
-                            target_size = _FORGE_EXTRAS_SIZE,
-                        )
-                        _el_cand = _Path(_fname_el) if _Path(_fname_el).is_absolute() else _Path(
-                            _outputs_dir, _fname_el
-                        )
-                        if not _el_cand.exists():
+                        # Un componente vacío es peor que uno ausente: se ve un
+                        # cuadro en negro y el desglose miente. Se descarta y se
+                        # dice, en vez de contarlo como generado.
+                        if not _orn_bytes:
+                            L.warn(
+                                f"graphic_elements[{_i}] ({_el.role.value}) descartado: "
+                                f"el adorno salió sin tinta"
+                            )
                             continue
-                        # Sin fondo: los extras se pegan sobre el arte, no
-                        # deben traer su propio rectángulo blanco.
-                        from core.use_cases.background_removal import remove_background_ai
-                        _el_bytes = await asyncio.get_running_loop().run_in_executor(
-                            None, lambda _b=_el_cand.read_bytes(): remove_background_ai(_b),
-                        )
-                        _el_name = f"graphic_{_i}_{_el.role.value}_{_did_short_c}.png"
+                        _el_name = _orn_name
                         _el_path = _design_dir / _el_name
-                        _el_path.write_bytes(_el_bytes)
+                        _el_path.write_bytes(_orn_bytes)
                         try:
                             c.storage.save_bytes(
-                                f"{design_id}/{_el_name}", _el_bytes, content_type="image/png",
+                                f"{design_id}/{_el_name}", _orn_bytes, content_type="image/png",
                             )
                         except Exception:
                             pass
@@ -2073,8 +2446,13 @@ async def _forge(c, job, design, ctx: _ForgeCtx) -> None:
                             "role": _el.role.value, "side": _el.side.value,
                             "scale": _el.scale, "path": str(_el_path),
                             "filename": _el_name, "caption": _el.caption,
+                            # Viajan a la capa para que el creador muestre la
+                            # tinta real de cada cuadro sin abrir el PNG.
+                            "ink": _orn_coverage(_orn_bytes),
+                            "description": _el_desc,
+                            "text": getattr(_el, "text", "") or "",
                         })
-                        # F1: cada extra nuevo aparece en vivo en el canvas.
+                        # F1: cada componente nuevo aparece en vivo en el canvas.
                         _publish_live_scene(c, design_id, plan_for_meta, graphic_assets)
                     except Exception as _ele:
                         L.warn(f"graphic_elements[{_i}] ({_el.role.value}) falló: {_ele}")
@@ -2537,10 +2915,20 @@ async def _forge(c, job, design, ctx: _ForgeCtx) -> None:
     _build_progress(c, design_id, "version_sin_fondo")
     with L.step("version_sin_fondo"):
         try:
-            from core.use_cases.background_removal import remove_background_ai
+            # F3: relleno por regiones, NO remove_background_ai. Con
+            # BOOKMERCH_REMBG sin poner a 1, remove_background_ai cae al umbral
+            # por color, y ese umbral no recorta un fondo: borra los píxeles
+            # claros. Medido sobre este mismo hero, 22,6% de tinta:
+            #
+            #     umbral global  ->  15,1 puntos de dibujo de menos
+            #     relleno por borde ->  conserva el blanco encerrado
+            #
+            # Es el asset que va a imprenta, así que la diferencia no es
+            # cosmética: es el dibujo de la camiseta.
+            from core.use_cases.background_removal import remove_background_edge_fill
             flux_bytes = flux_path.read_bytes()
             nobg_bytes = await asyncio.get_running_loop().run_in_executor(
-                None, lambda: remove_background_ai(flux_bytes)
+                None, lambda: remove_background_edge_fill(flux_bytes)
             )
             nobg_fname = f"{design_id}/artwork_nobg_{design_id[:12]}.png"
             (_design_dir / f"artwork_nobg_{design_id[:12]}.png").write_bytes(nobg_bytes)
