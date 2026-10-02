@@ -2105,6 +2105,9 @@ async def _forge(c, job, design, ctx: _ForgeCtx) -> None:
     # ── Paso 4-A: LayerCompositor — 4 capas + filtros de producción ───
     compositor_result = None
     scene_json: Optional[dict] = None
+    # F3: el PNG que se imprime. sale del grafo, no del hero crudo.
+    print_flat_path = None
+    print_flat_name = f"print_flat_{design_id[:12]}.png"
     _build_progress(c, design_id, "layer_compositor")
     with L.step("layer_compositor"):
         try:
@@ -2147,6 +2150,30 @@ async def _forge(c, job, design, ctx: _ForgeCtx) -> None:
                         c, design_id, plan_for_meta, graphic_assets,
                         status="generating", scene=scene_json,
                     )
+                    # F3: el MISMO grafo, renderizado a PNG transparente, es lo
+                    # que se imprime. Antes MADWAYS recibía el hero crudo de
+                    # Flux, así que en la camiseta salía la misma imagen
+                    # adelante y atrás y las capas (titular, sello, extras) sólo
+                    # existían en el editor.
+                    try:
+                        from core.use_cases.layer_compositor import render_scene_print
+                        _print_png = render_scene_print(
+                            scene_json, _design_dir, size=job.width)
+                        if _print_png:
+                            (_design_dir / print_flat_name).write_bytes(_print_png)
+                            try:
+                                c.storage.save_bytes(
+                                    f"{design_id}/{print_flat_name}", _print_png,
+                                    content_type="image/png")
+                            except Exception:
+                                pass
+                            print_flat_path = _design_dir / print_flat_name
+                            L.ok(
+                                f"Print del grafo renderizado — {print_flat_name} "
+                                f"({len(_print_png) // 1024} KB, {len(scene_json.get('layers', []))} capas)"
+                            )
+                    except Exception as e_pr:
+                        L.warn(f"render del grafo para impression fallo (no critico): {e_pr}")
             else:
                 L.warn(f"LayerCompositor: archivo no encontrado en {flux_path} (no crítico)")
         except Exception as e_comp:
@@ -2360,10 +2387,24 @@ async def _forge(c, job, design, ctx: _ForgeCtx) -> None:
             # frente es 'center_chest' (era "back_center", que NO existe en
             # PRINT_ZONES: _resolve_position lo disolvía en silencio a
             # _SIDE_DEFAULT["front"] y el tamaño pedido se perdía).
+            # F3: el DORSO imprime el GRAFO (hero + titular + sello + extras),
+            # que es lo que el compositor declara como side="back". Antes
+            # imprimía el hero crudo de Flux, así que esas capas no llegaban.
+            #
+            # El FRENTE sigue con su propio arte: el compositor ya genera una
+            # variante recortada (front_art) para que las dos caras no salgan
+            # con la misma imagen. Si no hay frente propio, cae al grafo y no
+            # al hero crudo, que al menos ya trae las capas.
+            _front_src = _Path(front_art_path) if front_art_path else print_flat_path
+            _back_src = print_flat_path or flux_path
+            L.info(
+                f"MADWAYS — frente: {_Path(_front_src).name if _front_src else '(sin arte)'}"
+                f" | dorso: {_Path(_back_src).name}"
+            )
             composed_front = await loop.run_in_executor(
                 None,
                 lambda: compose_madways_mockup(
-                    design_path=str(front_art_path) if front_art_path else flux_path,
+                    design_path=str(_front_src if _front_src else _back_src),
                     color_hex=garment_color,
                     garment=garment_val,
                     position="center_chest",
@@ -2375,7 +2416,7 @@ async def _forge(c, job, design, ctx: _ForgeCtx) -> None:
             composed_back = await loop.run_in_executor(
                 None,
                 lambda: compose_madways_mockup(
-                    design_path=flux_path,
+                    design_path=str(_back_src),
                     color_hex=garment_color,
                     garment=garment_val,
                     position="full_back",

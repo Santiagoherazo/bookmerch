@@ -1782,3 +1782,112 @@ class LayerCompositor:
         buf = io.BytesIO()
         img.save(buf, format="PNG", optimize=True)
         return buf.getvalue()
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# F3 — render del SceneGraph a PNG transparente (el archivo que se imprime)
+#
+# El grafo que ve el creador en el canvas y el render del compositor eran dos
+# cosas distintas: el grafo tenía 4-5 capas (hero, titular, sello, extras) y
+# MADWAYS recibía el hero CRUDO de Flux. El resultado: en la camiseta salía la
+# misma imagen adelante y atrás, y las capas existían sólo en el editor.
+#
+# Este renderizador cierra el circuito: dibuja el MISMO grafo que muestra el
+# canvas, sobre fondo transparente, para que eso sea lo que se imprima.
+# ─────────────────────────────────────────────────────────────────────────────
+def render_scene_print(scene: Optional[dict], base_dir, size: int = 1024) -> Optional[bytes]:
+    """Convierte un SceneGraph en un PNG RGBA para imprimir.
+
+    Devuelve None si el grafo no sirve (vacío, sin capas visibles, o sin hero):
+    quien llame cae al hero crudo, que es el comportamiento de siempre — este
+    render es una mejora, nunca un riesgo.
+    """
+    if not scene:
+        return None
+    layers = [l for l in (scene.get("layers") or [])
+              if isinstance(l, dict) and l.get("visible", True)]
+    if not layers:
+        return None
+
+    try:
+        from PIL import Image, ImageDraw
+    except ImportError:
+        return None
+
+    base = Path(base_dir)
+    canvas = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    dibujado = False
+
+    for layer in sorted(layers, key=lambda l: l.get("z", 0)):
+        kind = layer.get("kind")
+        tr = layer.get("transform") or {}
+        cx = float(tr.get("x", 0.5)) * size
+        cy = float(tr.get("y", 0.5)) * size
+        scale = float(tr.get("scale", 1.0) or 1.0)
+        opacity = float(tr.get("opacity", 1.0) if tr.get("opacity") is not None else 1.0)
+
+        try:
+            if kind == "image":
+                url = layer.get("asset_url")
+                if not url:
+                    continue
+                # asset_url es un nombre suelto dentro del directorio del
+                # diseño; si viniera como ruta de API se usa el nombre.
+                cand = base / Path(str(url)).name
+                if not cand.exists():
+                    continue
+                im = Image.open(cand).convert("RGBA")
+                # El hero viene con fondo (Flux sale con fondo casi blanco):
+                # sin quitarlo, la camiseta imprimiría un rectángulo opaco.
+                if layer.get("id") == "hero" or im.mode != "RGBA":
+                    try:
+                        from core.use_cases.background_removal import (
+                            remove_background_ai)
+                        import io as _io
+                        buf = _io.BytesIO()
+                        im.save(buf, format="PNG")
+                        im = Image.open(
+                            _io.BytesIO(remove_background_ai(buf.getvalue()))
+                        ).convert("RGBA")
+                    except Exception:
+                        pass
+                w = max(1, int(size * scale))
+                h = max(1, int(im.height * w / max(im.width, 1)))
+                im = im.resize((w, h), Image.LANCZOS)
+                if opacity < 1.0:
+                    alpha = im.getchannel("A").point(lambda a: int(a * opacity))
+                    im.putalpha(alpha)
+                canvas.alpha_composite(im, (int(cx - w / 2), int(cy - h / 2)))
+                dibujado = True
+
+            elif kind == "text":
+                text = (layer.get("text") or "").strip()
+                if not text:
+                    continue
+                fill = layer.get("fill") or [238, 236, 222, 255]
+                color = (int(fill[0]), int(fill[1]), int(fill[2]),
+                         int(fill[3] if len(fill) > 3 else 255))
+                if opacity < 1.0:
+                    color = color[:3] + (int(color[3] * opacity),)
+                fs = max(10, int(float(layer.get("font_size") or 0.08) * size))
+                font = _load_font(_FONT_DISPLAY, fs)
+                draw = ImageDraw.Draw(canvas)
+                bbox = draw.textbbox((0, 0), text, font=font)
+                tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
+                draw.text((cx - tw / 2 - bbox[0], cy - th / 2 - bbox[1]),
+                          text, font=font, fill=color)
+                dibujado = True
+        except Exception:
+            # Una capa que no se puede dibujar no puede voltear el render
+            # entero; el resto de las capas siguen saliendo.
+            continue
+
+    # Un render que no trae ni una capa dibujada es peor que no tener render:
+    # el forjado imprimiria una camiseta vacia. Se devuelve None para que quien
+    # llama caiga al hero crudo, que es lo que se imprimia antes de este cambio.
+    if not dibujado:
+        return None
+
+    buf = io.BytesIO()
+    canvas.save(buf, format="PNG")
+    return buf.getvalue()

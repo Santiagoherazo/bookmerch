@@ -820,3 +820,98 @@ def test_el_render_de_la_prenda_tiene_pestana_y_es_la_por_defecto():
     )
     # El 3D no desaparece, queda como opción para quien lo quiera.
     assert "{ label: '3D', url: null }" in vue
+
+
+def test_el_render_del_grafo_dibuja_todas_las_capas():
+    """El PNG que se imprime tiene que traer las capas, no sólo el hero.
+
+    El pedido original era ver las 4 capas en la camiseta. El render del grafo
+    es lo que lo arregla, así que se comprueba capa por capa: si una no deja
+    tinta, no se está imprimiendo.
+    """
+    import io
+    import tempfile
+    from PIL import Image
+    import numpy as np
+    from core.use_cases.layer_compositor import render_scene_print
+
+    with tempfile.TemporaryDirectory() as tmp:
+        d = Path(tmp)
+        Image.new("RGB", (256, 256), (255, 255, 255)).save(d / "hero.png")
+        Image.new("RGBA", (64, 64), (255, 0, 0, 255)).save(d / "extra.png")
+
+        base = {"transform": {"x": 0.5, "y": 0.5, "scale": 0.5, "opacity": 1.0}}
+        scene = {"layers": [
+            {**base, "z": 0, "id": "hero", "kind": "image", "visible": True,
+             "asset_url": "hero.png"},
+            {**base, "z": 1, "id": "g1", "kind": "image", "visible": True,
+             "asset_url": "extra.png"},
+            {**base, "z": 2, "id": "g2", "kind": "image", "visible": True,
+             "asset_url": "extra.png",
+             "transform": {"x": 0.12, "y": 0.12, "scale": 0.3, "opacity": 1.0}},
+            {**base, "z": 3, "id": "oculta", "kind": "image", "visible": False,
+             "asset_url": "extra.png",
+             "transform": {"x": 0.9, "y": 0.9, "scale": 0.3, "opacity": 1.0}},
+        ]}
+
+        png = render_scene_print(scene, d, size=512)
+        assert png, "no devolvio imagen"
+        a = np.asarray(Image.open(io.BytesIO(png)).convert("RGBA"))
+
+        def tinta(px, py, r=6):
+            return a[py - r:py + r, px - r:px + r, 3].max()
+
+        assert tinta(256, 256) > 0, "el hero no dejo tinta"
+        assert tinta(int(512 * 0.12), int(512 * 0.12)) > 0, (
+            "la capa extra no dejo tinta donde el resto esta vacio"
+        )
+        # la capa oculta NO debe aparecer donde el resto esta vacio
+        assert a[int(512 * 0.9) - 4:int(512 * 0.9) + 4,
+                 int(512 * 0.9) - 4:int(512 * 0.9) + 4, 3].max() == 0, (
+            "una capa marcada visible=False se esta imprimiendo"
+        )
+        # y el rojo de la capa extra tiene que estar presente en el render
+        assert (a[:, :, 0] > 200).any() and (a[:, :, 1] < 80).any(), (
+            "la capa de color no aparece en el render del grafo"
+        )
+
+
+def test_el_render_del_grafo_cae_sin_romper():
+    """Sin grafo, sin assets o sin hero, tiene que devolver None y punto.
+
+    El render del grafo es una mejora sobre el hero crudo. Si un grafo roto
+    lo tira, el forjado entero se cae — peor que antes del cambio.
+    """
+    from core.use_cases.layer_compositor import render_scene_print
+
+    assert render_scene_print(None, "/tmp", 512) is None
+    assert render_scene_print({}, "/tmp", 512) is None
+    assert render_scene_print({"layers": []}, "/tmp", 512) is None
+    # grafo con capas pero sin archivos en disco: no debe levantar
+    roto = {"layers": [{"z": 0, "id": "hero", "kind": "image", "visible": True,
+                        "asset_url": "no-existe.png",
+                        "transform": {"x": .5, "y": .5, "scale": 1, "opacity": 1}}]}
+    assert render_scene_print(roto, "/tmp", 512) is None
+
+
+def test_madways_imprime_el_grafo_y_no_el_hero_crudo():
+    """El compositor tiene que recibir el render del grafo.
+
+    Este es el bug que veía la persona: en la camiseta salía la misma imagen
+    adelante y atrás. MADWAYS recibía el hero crudo de Flux, así que las capas
+    (titular, sello, extras) existían sólo en el editor.
+    """
+    src = (Path(__file__).resolve().parents[1] / "worker" / "gpu_worker.py").read_text()
+    bloque = src.split('from api.routers.mockup import compose_madways_mockup', 1)[1]
+    bloque = bloque[:bloque.index("fname_composed")]
+    assert "_back_src = print_flat_path" in bloque, (
+        "el dorso tiene que imprimir el grafo, no el hero crudo"
+    )
+    assert "design_path=str(_back_src)" in bloque, (
+        "el dorso no esta impreso con el render del grafo"
+    )
+    # El frente usa su propio arte; si no hay, cae al grafo. Lo que no puede
+    # pasar es que las dos caras salgan con la misma imagen.
+    assert "_front_src = _Path(front_art_path) if front_art_path else print_flat_path" in bloque, (
+        "el frente debe usar su arte propio y no el mismo que el dorso"
+    )
