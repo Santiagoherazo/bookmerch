@@ -257,6 +257,27 @@
               <button class="btn btn-sm border border-red-900/50 text-red-400 hover:bg-red-950/40" @click="destroy()">Eliminar</button>
             </span>
           </div>
+          <!-- F3: por qué hace falta esto. El forjado tarda varios minutos (Flux por
+           el frente y por cada extra, y después el render de la prenda) y la
+           escena en vivo sólo se mueve cuando sale una capa. Entre capa y
+           capa la pantalla no cambia nada, así que el que pulsó el botón no
+           tenía forma de saber si seguía trabajando o si se había colgado.
+           La barra contesta eso sin pedirle fe: % real y la fase en curso. -->
+          <div v-if="store.design.status === 'building'"
+            class="border-t border-zinc-800 px-5 py-3" role="status" aria-live="polite">
+            <div class="flex items-baseline justify-between gap-3 text-xs">
+              <span class="font-semibold text-amber-300 truncate">{{ store.buildPhase || 'Forjando la camiseta' }}</span>
+              <span class="tabular-nums text-zinc-400 shrink-0">{{ store.buildProgress }}%</span>
+            </div>
+            <div class="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-zinc-800">
+              <div class="h-full rounded-full bg-amber-400 transition-[width] duration-700 ease-out"
+                :style="{ width: store.buildProgress + '%' }"></div>
+            </div>
+            <p class="mt-1.5 text-[11px] text-zinc-500">
+              Esto tarda unos minutos. Podés seguir mirando; la pantalla se actualiza sola.
+            </p>
+          </div>
+
           <a v-if="store.catalogUrl" :href="store.catalogUrl" target="_blank" rel="noopener"
             class="block border-t border-zinc-800 px-5 py-3 text-xs font-semibold text-amber-300 hover:text-amber-200">
             Catálogo PDF generado — abrir PDF →

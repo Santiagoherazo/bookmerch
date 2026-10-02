@@ -111,6 +111,12 @@ export const useStudioStore = defineStore('studio', {
     // corre, pero el forjado NO bloquea la pantalla: se mira cómo crecen las
     // capas por el canvas.
     buildingShirt: false,
+    // Avance del forjado. El canal en vivo sólo cambiaba cuando salía una capa,
+    // así que entre capa y capa la pantalla se quedaba muda varios minutos y
+    // no había forma de saber si seguía trabajando. Ahora el worker manda el %
+    // y en qué fase está, y esto lo muestra sin adivinar.
+    buildProgress: 0,
+    buildPhase: '',
     // F2: bitácora de quién cambió qué y por qué (agente o arrastre manual).
     agentLog: [],
     error: '',
@@ -506,6 +512,12 @@ export const useStudioStore = defineStore('studio', {
           // cosas sin explicar no es un copiloto, así que cada nota se muestra
           // junto al canvas.
           if (payload?.notes?.length) this._pushAgentNotes(payload.notes, designId)
+          // F3: la barra del forjado. El worker publica % y fase en cada hito;
+          // si el canal se cae, el vigilante de abajo los trae desde la fila.
+          if (payload?.progress != null && payload.status === 'building') {
+            this.buildProgress = Number(payload.progress) || 0
+            if (payload.phase) this.buildPhase = payload.phase
+          }
           // F3: al cerrar el canal hay que volver a leer la fila. El status que
           // viaja por SSE no siempre es el final —un forjado a medias publica
           // "error" pero deja el diseño en awaiting_approval para que se pueda
@@ -642,6 +654,7 @@ export const useStudioStore = defineStore('studio', {
     // arma la camiseta es justo la mitad del placer.
     async buildShirt(designId) {
       this.buildingShirt = true; this.error = ''
+      this.buildProgress = 0; this.buildPhase = 'Arrancando el forjado'
       try {
         const r = await api.buildDesign(designId)
         if (this.design && this.design.id === designId) {
@@ -677,8 +690,17 @@ export const useStudioStore = defineStore('studio', {
           if (this.design?.id === designId) {
             const prevScene = this.design.scene
             this.design = (d?.scene || !prevScene) ? d : { ...d, scene: prevScene }
+            // Respaldo de la barra: si el SSE está caído, el % sigue llegando
+            // por la fila. Sin esto la barra se congela aunque el build vaya.
+            if (d?.status === 'building') {
+              this.buildProgress = Number(d.progress) || 0
+            }
           }
-          if (DESIGN_TERMINAL.includes(d?.status)) return
+          if (DESIGN_TERMINAL.includes(d?.status)) {
+            this.buildProgress = 100
+            this.buildPhase = 'Camiseta lista'
+            return
+          }
         } catch { /* el build puede tardar: se reintenta */ }
         setTimeout(tick, 4000)
       }

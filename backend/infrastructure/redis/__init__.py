@@ -1083,13 +1083,21 @@ class RedisLiveScenePort:
 
     def publish(self, design_id: str, scene: Optional[dict],
                 status: str = "", done: bool = False,
-                notes: Optional[list] = None) -> None:
+                notes: Optional[list] = None,
+                progress: Optional[int] = None,
+                phase: str = "") -> None:
         """Publica el estado actual del diseño. `done` marca el cierre para que
         la SSE sepa que puede terminar.
 
         `notes` son las decisiones que acabaron de aplicarse (actor, capa y
         motivo). Viajan con el payload para que la persona vea *por qué* la IA
         movió algo, no sólo que se movió: sin eso no hay copiloto, hay magia.
+
+        `progress` y `phase` son la barra del forjado. El forjado tarda varios
+        minutos y la escena en vivo sólo cambia cuando sale una capa: entre
+        capa y capa el canal queda mudo, y sin esto la pantalla parece colgada
+        aunque esté trabajando. El número (%) y la etiqueta de la fase en curso
+        son lo único que contesta "¿sigue trabajando?" sin adivinar.
         """
         payload = {
             "scene":  scene,
@@ -1097,6 +1105,10 @@ class RedisLiveScenePort:
             "done":   bool(done),
             "ts":     time.time(),
         }
+        if progress is not None:
+            payload["progress"] = int(progress)
+        if phase:
+            payload["phase"] = phase
         if notes:
             payload["notes"] = notes
         try:

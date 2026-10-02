@@ -100,8 +100,14 @@ class FakeLiveScene:
     def __init__(self):
         self.published: list[dict] = []
 
-    def publish(self, design_id, scene, status="", done=False, notes=None):
-        self.published.append({"design_id": design_id, "status": status, "done": done})
+    def publish(self, design_id, scene, status="", done=False, notes=None,
+                progress=None, phase=""):
+        # progress/phase existen desde que se puso la barra del forjado. Si el
+        # fake no los aceptara, TypeError — tragado por el except best-effort
+        # de _publish_live_scene — y el test daría verde con el SSE muerto.
+        self.published.append({"design_id": design_id, "status": status,
+                               "done": done, "progress": progress,
+                               "phase": phase})
 
 
 class FakeGpuState:
@@ -611,3 +617,180 @@ def test_build_permite_reforjar_una_camiseta_ya_hecha():
     _, code = _post_build(c)
     assert code == 200
     assert len(c.job_repo.enqueued) == 1
+
+
+def test_el_build_reporta_progreso_y_fase():
+    """El forjado tiene que decir QUÉ está haciendo, no sólo que empezó.
+
+    Sin esto, el forjado pasa 3-5 minutos y la escena en vivo sólo se mueve
+    cuando sale una capa. Entre capa y capa no llega nada por SSE y la pantalla
+    no cambia, así que el usuario no tiene forma de distinguir "trabajando" de
+    "colgado" — y la experience del build queda en el aire.
+    """
+    src = (Path(__file__).resolve().parents[1] / "worker" / "gpu_worker.py").read_text()
+
+    # handle_build tiene que arrancar y cerrar reportando.
+    cuerpo = src.split("async def handle_build", 1)[1].split("async def _forge", 1)[0]
+    assert '_build_progress(c, design_id, "complement_plan")' in cuerpo, (
+        "handle_build no publica el primer hito: entre el click y el primer "
+        "paso del forge pasa un rato sin noticias"
+    )
+
+    # El cierre va con 100% y la escena final.
+    assert "progress=100, phase=\"Camiseta lista\"" in src, (
+        "el build no cierra la barra al 100% con la escena final"
+    )
+
+    # Y el fallo dice EN QUÉ % se paró, no salta de golpe al final.
+    assert 'phase=f"Paró en {_pct}%"' in src
+
+    # Las fases pesadas: cada with L.step va precedido por su _build_progress.
+    for fase in ("layer_compositor", "color_profile", "narrative_copy",
+                 "print_svg", "madways_compositor", "version_sin_fondo"):
+        assert f'_build_progress(c, design_id, "{fase}")' in src, (
+            f"la fase {fase} no reporta avance: la barra se congela esperándola"
+        )
+
+
+def test_el_payload_en_vivo_lleva_progreso_y_fase():
+    """Redis tiene que poder publicar % y fase en el snapshot.
+
+    El snapshot se renueva in-place (misma clave), así que el progreso tiene
+    que viajar DENTRO del payload: si se guardara aparte, el canvas que ya
+    está abierto nunca lo vería.
+    """
+    src = (Path(__file__).resolve().parents[1]
+           / "infrastructure" / "redis" / "__init__.py").read_text()
+    firma = src.split("def publish(self, design_id", 1)[1].split("):", 1)[0]
+    assert "progress" in firma and "phase" in firma
+    cuerpo = src.split("def publish(self, design_id", 1)[1]
+    assert 'payload["progress"]' in cuerpo and 'payload["phase"]' in cuerpo
+
+
+def test_el_vigilante_trae_el_progreso_si_el_sse_cae():
+    """El respaldo de la barra tiene que funcionar con el canal muerto.
+
+    Si el SSE cae (que es justo lo que pasa), el único que sigue hablando es
+    el vigilante. Si no leyera el % de la fila, la barra se quedaría congelada
+    en el último valor del canal — que es justo cuando más confunde.
+    """
+    raiz = _raiz_del_repo()
+    if raiz is None:
+        pytest.skip("no se ve frontend_vue/ desde acá (REPO_ROOT)")
+    src = raiz / "frontend_vue" / "src" / "stores" / "studio.js"
+    if not src.exists():
+        pytest.skip("no se ve frontend_vue/ desde acá (REPO_ROOT)")
+    src = src.read_text()
+    vigila = src.split("_watchBuildUntilTerminal", 1)[1][:2200]
+    assert "buildProgress" in vigila, "el vigilante no actualiza la barra"
+    assert "d.progress" in vigila, "el vigilante no lee el progreso de la fila"
+
+
+def test_el_avance_se_publica_aunque_no_haya_escena():
+    """El % del forjado no puede depender de que haya SceneGraph.
+
+    El `if payload:` original ataba la publicación a que el compositor devolviera
+    un grafo. _scene_fallback devuelve None si algo falla, y entonces el worker
+    publicaba NADA: ni escena, ni progreso, ni fase. El canal se quedaba en
+    keep-alives y la barra se quedaba en 0 durante los minutos del build, sin
+    error en ningún lado — el peor tipo de falla, el que no se ve.
+
+    La progreso y la escena son dos datos independientes y se publican por
+    separado.
+    """
+    src = (Path(__file__).resolve().parents[1] / "worker" / "gpu_worker.py").read_text()
+    cuerpo = src.split("def _publish_live_scene", 1)[1].split("\ndef ", 1)[0]
+    assert "if payload or progress is not None or phase:" in cuerpo, (
+        "la publicación sigue atada a que haya escena: sin grafo no sale ni "
+        "el progreso, y la barra queda muda"
+    )
+
+
+def test_build_progress_acepta_solo_pct_y_fase():
+    """FUNCIONAL, no de fuente: se llama la función como la llama el forjado.
+
+    Ya pasó de verdad: `_build_progress` decía `step` obligatorio y el bucle de
+    extras la llamaba sólo con `pct`/`phase`. TypeError, y el except
+    por-elemento del forge se lo tragó: los extras desaparecieron "por culpa
+    del modelo" y la barra se quedó en 5%. Los tests que leían el código no lo
+    vieron porque el código estaba bien escrito — lo que estaba mal era la
+    llamada. Hace falta ejecutarla.
+    """
+    from worker import gpu_worker as gw
+
+    class _Repo:
+        def __init__(self):
+            self.progress = []
+
+        def update_progress(self, design_id, pct):
+            self.progress.append(pct)
+
+    class _Live:
+        def __init__(self):
+            self.calls = []
+
+        def publish(self, design_id, scene, status="", done=False, notes=None,
+                    progress=None, phase=""):
+            self.calls.append((status, progress, phase))
+
+    class _C:
+        pass
+
+    c = _C()
+    c.design_repo = _Repo()
+    c.live_scene = _Live()
+
+    # Las dos formas de llamarla, tal cual en el forge.
+    gw._build_progress(c, "d1", "complement_plan")
+    gw._build_progress(c, "d1", pct=25, phase="Dibujando el frente")
+    gw._build_progress(c, "d1", pct=42, phase="Generando extra 1 de 3 (badge)")
+
+    assert c.design_repo.progress == [5, 25, 42], c.design_repo.progress
+    assert [x[1] for x in c.live_scene.calls] == [5, 25, 42]
+    assert c.live_scene.calls[2][2] == "Generando extra 1 de 3 (badge)"
+    assert all(x[0] == "building" for x in c.live_scene.calls)
+
+
+def test_la_telemetria_rota_no_tumba_el_build():
+    """Que Redis o la DB fallen no puede voltear un build de 5 minutos.
+
+    La barra es lo único que muestra que el trabajo avanza. Si el update de
+    progreso revienta el job, el usuario pierde el trabajo Y el feedback; es
+    peor que no tener barra.
+    """
+    from worker import gpu_worker as gw
+
+    class _Repo:
+        def update_progress(self, design_id, pct):
+            raise RuntimeError("DB caida")
+
+    class _Live:
+        def publish(self, *a, **k):
+            raise RuntimeError("Redis caido")
+
+    class _C:
+        pass
+
+    c = _C()
+    c.design_repo = _Repo()
+    c.live_scene = _Live()
+
+    gw._build_progress(c, "d1", "print_svg")   # no debe levantar
+
+
+def test_el_cierre_deja_el_100_en_la_bd():
+    """El último write de progreso tiene que ser el 100.
+
+    El agente que afina la composición corre DESPUÉS de marcar_aprobacion_
+    pendiente y baja el progreso a 97. Como la barra lee de la fila, moría en
+    97% justo cuando el trabajo ya estaba terminado — la peor forma de cerrar.
+    """
+    src = (Path(__file__).resolve().parents[1] / "worker" / "gpu_worker.py").read_text()
+    # rsplit: la frase aparece primero en la tabla de fases y al final
+    # en el cierre; hay que mirar la última.
+    cola = src.rsplit("Camiseta lista", 1)[0]
+    # El update_progress(100) tiene que ir justo antes del publish final.
+    assert "c.design_repo.update_progress(design_id, 100)" in cola, (
+        "el cierre sólo publica por SSE: en la BD el progreso queda en el 97% "
+        "del agente y la barra nunca llega al final"
+    )

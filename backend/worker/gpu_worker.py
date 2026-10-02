@@ -115,23 +115,77 @@ def _scene_fallback(design_id: str, complement_plan: Optional[dict],
 def _publish_live_scene(c, design_id: str, complement_plan: Optional[dict],
                         graphic_assets: Optional[list[dict]],
                         status: str = "generating", done: bool = False,
-                        scene: Optional[dict] = None) -> None:
+                        scene: Optional[dict] = None,
+                        progress: Optional[int] = None,
+                        phase: str = "") -> None:
     """Publica la escena actual en Redis para el canvas en vivo.
 
     Se llama en los hitos del pipeline (héroe listo, cada extra colocado, fin)
     para que el creador vea el diseño tomar forma SIN esperar al render final.
     Es best-effort: si Redis falla, el pipeline sigue — nunca debe tumbar un
     trabajo de varios minutos por un fallo de telemetría.
+
+    `progress` (0-100) y `phase` (etiqueta legible de lo que está haciendo)
+    son lo que mantiene viva la barra: la escena sola cambia una vez por capa,
+    y el forjado pasa minutos entre capa y capa.
     """
     port = getattr(c, "live_scene", None)
     if not callable(getattr(port, "publish", None)):
         return
     try:
         payload = scene or _scene_fallback(design_id, complement_plan, graphic_assets)
-        if payload:
-            port.publish(design_id, payload, status=status, done=done)
+        # Se publica aunque la escena salga vacía si hay progreso que contar.
+        # El `if payload:` de antes ataba el avance del forjado a que el
+        # compositor tuviera grafo: si _scene_fallback falla, no se publicaba
+        # NADA y la barra se quedaba en 0 durante minutos sin explicación.
+        # La escena es una cosa y el avance otra; el front ya distingue.
+        if payload or progress is not None or phase:
+            port.publish(design_id, payload, status=status, done=done,
+                         progress=progress, phase=phase)
     except Exception:
         pass
+
+
+# Etapas del forjado con su peso en la barra. Los porcentajes NO son lineales
+# con el tiempo a propósito: `complement_plan` se lleva casi todo (ahí llama a
+# Flux por el arte frontal y por cada extra) y `madways_compositor` también es
+# lento porque renderiza la prenda. Repartir parejo haría que la barra avanzara
+# a tirones y se quedara clavada justo en lo que más tarda.
+_BUILD_STEPS = (
+    ("complement_plan",     5,  "Preparando los complementos"),
+    ("layer_compositor",   58,  "Armando las capas"),
+    ("color_profile",      64,  "Midiendo los colores"),
+    ("narrative_copy",     69,  "Escribiendo la historia"),
+    ("print_svg",          77,  "Preparando el archivo de impresión"),
+    ("madways_compositor", 86,  "Renderizando la camiseta"),
+    ("version_sin_fondo",  93,  "Recortando el fondo"),
+    ("agente_afina",       97,  "Afinando la composición"),
+    ("listo",             100,  "Camiseta lista"),
+)
+
+
+def _build_progress(c, design_id: str, step: Optional[str] = None,
+                    pct: Optional[int] = None, phase: str = "") -> None:
+    """Deja el forjado a la vista: % en la BD + fase en el canal en vivo.
+
+    Los dos lados se escriben juntos a propósito. La BD es la fuente de verdad
+    (sobrevive a que se caiga el canal) y el SSE es lo que se ve al instante
+    (sobrevive a que nadie esté mirando la BD). Update de progreso y publicación
+    son best-effort por separado: que falle la telemetría NO puede tumbar un build de
+    varios minutos, así que los except se tragan el error.
+    """
+    if pct is None or phase == "":
+        for _s, _p, _label in _BUILD_STEPS:
+            if _s == step:
+                pct, phase = _p, _label
+                break
+    try:
+        if pct is not None:
+            c.design_repo.update_progress(design_id, int(pct))
+    except Exception:
+        pass
+    _publish_live_scene(c, design_id, None, [], status="building",
+                        progress=pct, phase=phase)
 
 
 def _estilizar_titulo(texto: str) -> str:
@@ -484,10 +538,10 @@ async def handle_analyze(job, c) -> None:
                     # durante los libros largos (que ahora toman más tiempo
                     # porque se leen de verdad, no solo los primeros 10k chars).
                     pct = 30 + int(30 * done / max(total, 1))
-                    try:
-                        c.book_repo.update_status(book_id, BookStatus.ANALYZING, progress=min(pct, 60))
-                    except Exception:
-                        pass
+                try:
+                    _publish_live_scene(c, design_id, None, [], status="error", done=True)
+                except Exception:
+                    pass
 
                 analysis = await c.llm.analyze_book(text, progress_callback=_on_chunk_progress)
                 elapsed  = time.monotonic() - t0
@@ -1694,6 +1748,11 @@ async def handle_build(job, c) -> None:
     except Exception as e_bs:
         L.warn(f"No se pudo marcar el diseño como 'en construcción': {e_bs}")
 
+    # Primer aviso por el canal: sin esto, entre que el usuario pulsa el botón y
+    # que arranca el primer hito del forge pasa un rato sin noticias, y la
+    # pantalla parece no haber recibido nada.
+    _build_progress(c, design_id, "complement_plan")
+
     try:
         ctx = _load_forge_ctx(c, job, design)
         await _forge(c, job, design, ctx)
@@ -1721,7 +1780,15 @@ async def handle_build(job, c) -> None:
         except Exception as db_err:
             L.error(f"  Ademas fallo el marcado de error parcial en DB: {db_err}")
         try:
-            _publish_live_scene(c, design_id, None, [], status="error", done=True)
+            # El % alcanzado queda en pantalla: es la diferencia entre "va por
+            # la mitad" y "falló", y sin él la barra salta de golpe al final.
+            _pct = 0
+            try:
+                _pct = int(getattr(c.design_repo.get(design_id), "progress", 0) or 0)
+            except Exception:
+                pass
+            _publish_live_scene(c, design_id, None, [], status="error", done=True,
+                                progress=_pct, phase=f"Paró en {_pct}%")
         except Exception:
             pass
         # El job se marca fallido igual: el job falló, aunque el diseño no.
@@ -1857,6 +1924,7 @@ async def _forge(c, job, design, ctx: _ForgeCtx) -> None:
     # complement_plan fallaba, el compositor reventaba con
     # "cannot access free variable 'graphic_assets'".
     graphic_assets: list[dict] = []
+    _build_progress(c, design_id, "complement_plan")
     with L.step("complement_plan"):
         try:
             _did_short_c = design_id[:12]
@@ -1890,6 +1958,7 @@ async def _forge(c, job, design, ctx: _ForgeCtx) -> None:
                         _front_prompt = plan.front_design.generate_hint
                         if _color_directive:
                             _front_prompt = f"{_front_prompt} {_color_directive}"
+                        _build_progress(c, design_id, pct=25, phase="Dibujando el frente")
                         _fname_front = await c.flux.generate(
                             prompt     = _front_prompt,
                             negative   = negative,
@@ -1939,6 +2008,17 @@ async def _forge(c, job, design, ctx: _ForgeCtx) -> None:
                         # artwork_<design_id>.png y este extra terminaría siendo
                         # una copia del arte central.
                         _el_prefix = f"graphic_{_i}_{_el.role.value}_raw"
+                        # Sub-progreso: este bucle es donde se va la mayor parte
+                        # del tiempo del build (una llamada a Flux por extra).
+                        # Sin esto la barra queda clavada en el mismo % durante
+                        # minutos y el usuario no sabe si trabaja o se colgó.
+                        _n_extras = len(plan.graphic_elements[:3])
+                        _build_progress(
+                            c, design_id,
+                            pct     = 30 + int(20 * (_i - 1) / max(1, _n_extras)),
+                            phase   = f"Generando extra {_i} de {_n_extras}"
+                                      f" ({_el.role.value})",
+                        )
                         # Aislamiento: el extra se pega ENCIMA del arte, así que
                         # tiene que llegar como recorte, no como escena. Sin
                         # esto Flux devuelve un paisaje a sangre y la quitarre
@@ -2025,6 +2105,7 @@ async def _forge(c, job, design, ctx: _ForgeCtx) -> None:
     # ── Paso 4-A: LayerCompositor — 4 capas + filtros de producción ───
     compositor_result = None
     scene_json: Optional[dict] = None
+    _build_progress(c, design_id, "layer_compositor")
     with L.step("layer_compositor"):
         try:
             # FIX BUG-NEW-15: LayerCompositor ya importado en el módulo (línea 41), no reimportar aquí
@@ -2074,6 +2155,7 @@ async def _forge(c, job, design, ctx: _ForgeCtx) -> None:
 
     # ── Paso 4-B: ColorProfileGenerator — Pantone TPX ────────────────
     color_profile = None
+    _build_progress(c, design_id, "color_profile")
     with L.step("color_profile"):
         try:
             if compositor_result and compositor_result.composed_png:
@@ -2124,6 +2206,7 @@ async def _forge(c, job, design, ctx: _ForgeCtx) -> None:
             L.warn(f"ColorProfile falló (no crítico): {e_cp}")
 
     # ── Paso 4-C: NarrativeCopyGenerator — copy editorial ────────────
+    _build_progress(c, design_id, "narrative_copy")
     with L.step("narrative_copy"):
         try:
             if design.idea:
@@ -2169,6 +2252,7 @@ async def _forge(c, job, design, ctx: _ForgeCtx) -> None:
             L.warn(f"NarrativeCopy falló (no crítico): {e_nc}")
 
     # ── Paso 4-D: PrintSVGGenerator — archivo de serigrafía ──────────
+    _build_progress(c, design_id, "print_svg")
     with L.step("print_svg"):
         try:
             if color_profile and compositor_result and compositor_result.print_asset_png:
@@ -2234,6 +2318,7 @@ async def _forge(c, job, design, ctx: _ForgeCtx) -> None:
             L.warn(f"PrintSVG falló (no crítico): {e_svg}")
 
     # ── Paso 4-E: compositor MADWAYS — mockup real sobre prenda ─────
+    _build_progress(c, design_id, "madways_compositor")
     with L.step("madways_compositor"):
         try:
             c.design_repo.update_status(design_id, DesignStatus.GENERATING, progress=95)
@@ -2342,6 +2427,7 @@ async def _forge(c, job, design, ctx: _ForgeCtx) -> None:
     # el asset de impresión sin fondo (print_asset_url) se generaba recién
     # al aprobar. Ahora se genera acá, tras el compositor, para que desde
     # la generación existan AMBAS versiones (con y sin fondo).
+    _build_progress(c, design_id, "version_sin_fondo")
     with L.step("version_sin_fondo"):
         try:
             from core.use_cases.background_removal import remove_background_ai
@@ -2390,6 +2476,7 @@ async def _forge(c, job, design, ctx: _ForgeCtx) -> None:
     _passes = int(getattr(settings, "agent_refine_passes", 0) or 0)
     if _passes > 0 and scene_json:
         with L.step("agente_afina_composicion"):
+            _build_progress(c, design_id, "agente_afina")
             _ag_analysis = locals().get("analysis")
             _notas: list[str] = []
             for _i in range(_passes):
@@ -2444,9 +2531,17 @@ async def _forge(c, job, design, ctx: _ForgeCtx) -> None:
                     break
 
     # F1: cerrar el stream en vivo — el canvas deja de escuchar.
+    # El 100 va también a la BD: el agente (agente_afina, 97%) corre DESPUÉS
+    # de marcar_aprobacion_pendiente y se come ese 100. Sin reescribirlo, la
+    # barra moría en 97% justo cuando el trabajo ya estaba hecho.
+    try:
+        c.design_repo.update_progress(design_id, 100)
+    except Exception:
+        pass
     _publish_live_scene(
         c, design_id, plan_for_meta, graphic_assets,
         status="awaiting_approval", done=True, scene=scene_json,
+        progress=100, phase="Camiseta lista",
     )
 
 
