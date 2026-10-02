@@ -652,6 +652,21 @@ export const useStudioStore = defineStore('studio', {
     // F3 Asset Forge. Encola el forjado y devuelve enseguida; el progreso se ve
     // por SSE en el canvas. No bloquea la pantalla a propósito: mirar cómo se
     // arma la camiseta es justo la mitad del placer.
+    // F3: regenera un solo componente. No reutiliza buildShirt a propósito:
+    // aquele además levanta la pantalla de progreso completa del forjado y este
+    // atajo tarda ~14 s. El watcher común es el que espera al worker.
+    async regenerateComponent(designId, componentId, description) {
+      this.error = ''
+      try {
+        const r = await api.regenComponent(designId, componentId, description)
+        if (this.design && this.design.id === designId) {
+          this.design = { ...this.design, status: 'building' }
+        }
+        this._watchBuildUntilTerminal(designId)
+        return r
+      } catch (e) { this.error = humanError(e); throw e }
+    },
+
     async buildShirt(designId) {
       this.buildingShirt = true; this.error = ''
       this.buildProgress = 0; this.buildPhase = 'Arrancando el forjado'

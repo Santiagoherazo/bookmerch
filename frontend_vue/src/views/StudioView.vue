@@ -194,6 +194,51 @@
             <ShirtViewer3D :front-url="store.design.front_art_url || store.design.print_asset_url"
               :back-url="store.design.print_asset_url"
               :garment="garment" />
+            <!-- F3: la original arriba y cada componente en su cuadro, debajo del
+                 render. Es la vista que faltaba: el 3D sólo enseña el resultado
+                 final y no deja ver —ni tocar— las piezas. Con esto, "cambiale el
+                 estilo a este emblema" se escribe en el cuadro del emblema y no
+                 hay que reconstruir la camiseta entera para probarlo. -->
+            <section v-if="components.length" class="mt-4 border-t border-white/5 pt-4">
+              <h3 class="mb-2 text-[11px] font-semibold uppercase tracking-widest text-zinc-400">
+                Original y componentes
+              </h3>
+              <figure class="mb-3">
+                <div class="flex aspect-square items-center justify-center overflow-hidden rounded-lg border border-white/10 bg-zinc-900">
+                  <img v-if="originalUrl" :src="originalUrl"
+                    alt="Arte original tal como lo generó el modelo" class="max-h-full max-w-full object-contain" />
+                </div>
+                <figcaption class="mt-1 text-center text-[11px] text-zinc-500">Original</figcaption>
+              </figure>
+              <div class="grid grid-cols-2 gap-3 sm:grid-cols-3">
+                <figure v-for="cpt in components" :key="cpt.id" class="flex flex-col">
+                  <div class="relative flex aspect-square items-center justify-center overflow-hidden rounded-lg border border-white/10 bg-zinc-900">
+                    <img :src="cpt.url" :alt="cpt.name" class="max-h-full max-w-full object-contain" />
+                    <span v-if="regenerating && busyComponent === cpt.id"
+                      class="absolute inset-0 flex items-center justify-center bg-black/60 text-[11px] text-amber-300">
+                      Redibujando…
+                    </span>
+                    <span v-else-if="cpt.ink != null"
+                      class="absolute bottom-1 right-1 rounded bg-black/70 px-1 py-0.5 font-mono text-[10px] text-zinc-300"
+                      title="Porcentaje de la caja con dibujo. Un 0% es un componente vacío.">
+                      {{ (cpt.ink * 100).toFixed(1) }}% tinta
+                    </span>
+                  </div>
+                  <figcaption class="mt-1 text-center text-[11px] text-zinc-400">
+                    {{ cpt.name }}
+                    <span v-if="cpt.description" class="mt-0.5 block text-zinc-500">«{{ cpt.description }}»</span>
+                  </figcaption>
+                  <textarea v-model="drafts[cpt.id]" rows="2" :aria-label="`Nueva descripción para ${cpt.name}`"
+                    placeholder="Describí el cambio: más floral, más angular, un emblema más grande…"
+                    class="mt-1.5 w-full resize-none rounded border border-white/10 bg-zinc-900 px-2 py-1 text-[11px] text-zinc-200 placeholder:text-zinc-600 focus:border-amber-400/60 focus:outline-none" />
+                  <button class="btn btn-ghost btn-sm mt-1 text-[11px]"
+                    :disabled="regenerating && busyComponent === cpt.id || (drafts[cpt.id] || '').trim().length < 3"
+                    @click="regenerateComponent(cpt)">
+                    {{ regenerating && busyComponent === cpt.id ? 'Redibujando…' : 'Redibujar este' }}
+                  </button>
+                </figure>
+              </div>
+            </section>
           </div>
           <div v-else-if="activeTab === 'Escena'" class="flex items-center justify-center bg-gradient-to-br from-zinc-800 via-zinc-900 to-black p-6">
             <div class="w-full max-w-[440px]">
@@ -226,9 +271,22 @@
             <img :src="activeAsset?.url" :alt="activeAsset?.label || 'Camiseta'"
               class="max-h-[70vh] max-w-full rounded-lg border border-white/10 object-contain" loading="lazy" />
           </div>
+          <!-- El desglose es una hoja alta (la original arriba, los cuadros de
+               cada componente abajo), no una proporción de camiseta: lleva un
+               contenedor propio para no recortarla ni dejar márgenes muertos. -->
+          <div v-else-if="activeTab === 'Desglose'"
+               class="flex max-h-[80vh] items-start justify-center overflow-y-auto bg-gradient-to-br from-zinc-800 via-zinc-900 to-black p-4">
+            <img :src="activeAsset?.url"
+              alt="Desglose de la composición: la imagen original arriba y cada componente en su cuadro"
+              class="max-w-full rounded-lg border border-amber-500/30" />
+          </div>
           <div v-else class="flex aspect-[3/4] max-h-[70vh] items-center justify-center bg-gradient-to-br from-zinc-800 via-zinc-900 to-black p-6">
             <img :src="activeAsset?.url" :alt="activeAsset?.label || 'Diseño'"
               class="max-h-full max-w-full rounded-lg border border-white/10 object-contain" loading="lazy" />
+          </div>
+          <div v-if="regenError" role="alert"
+               class="border-t border-red-900/40 bg-red-950/30 px-5 py-2 text-xs text-red-300">
+            {{ regenError }}
           </div>
           <div class="flex flex-wrap items-center gap-2 border-t border-zinc-800 px-5 py-4">
             <a v-if="activeAsset?.url" :href="activeAsset.url" target="_blank" rel="noopener"
@@ -283,14 +341,21 @@
             <p class="mt-1.5 text-[11px] text-zinc-500">
               Esto tarda unos minutos. Podés seguir mirando; la pantalla se actualiza sola.
             </p>
-            <!-- F3: mientras dice "Creando composición" el canvas muestra el
-                 desglose: la original arriba y un cuadro por elemento abajo. Es
-                 la única forma de ver QUÉ parte de la composición salió mal en
-                 vez de mirar un resultado final y adivinar. -->
-            <p v-if="store.buildPhase === 'Creando composición'"
+            <!-- F3: durante "Creando composición" se muestra el desglose real: la
+                 original arriba y debajo un cuadro por elemento. Es la única forma
+                 de ver QUÉ parte de la composición salió mal en vez de mirar un
+                 resultado final y adivinar. -->
+            <figure v-if="liveBreakdownUrl" class="mt-3">
+              <img :src="liveBreakdownUrl" alt="Desglose de la composición: la original y cada elemento por separado"
+                class="w-full rounded border border-amber-500/30 bg-zinc-950" />
+              <figcaption class="mt-1 text-[11px] text-amber-400/90">
+                Mirando la composición pieza por pieza: la original arriba y debajo
+                cada elemento por separado.
+              </figcaption>
+            </figure>
+            <p v-else-if="store.buildPhase === 'Creando composición'"
                class="mt-1.5 text-[11px] text-amber-400/90">
-              Mirando la composición pieza por pieza: la original arriba y debajo
-              cada elemento por separado.
+              Armando la composición pieza por pieza…
             </p>
           </div>
 
@@ -327,7 +392,7 @@
 </template>
 
 <script setup>
-import { computed, ref, onMounted, watch, nextTick, onUnmounted, defineAsyncComponent } from "vue"
+import { computed, ref, reactive, onMounted, watch, nextTick, onUnmounted, defineAsyncComponent } from "vue"
 import { useStudioStore, designPhaseLabel, DESIGN_INFLIGHT } from "../stores/studio"
 import { fmtRemaining, fmtEta, estimateRemainingMs } from "../services/format"
 
@@ -341,6 +406,19 @@ const phaseLabel = (s) => designPhaseLabel(s)
 const activeTab = ref('3D')
 const designId = computed(() => store.design?.id)
 const recentDesigns = computed(() => store.jobs.slice(0, 6))
+// F3: el desglose de la composición viaja por la escena en vivo como una capa
+// llamada 'breakdown'. Largarlo a la pantalla había que dibujarlo, no sólo
+// mencionarlo en un texto: el worker publica la capa y el navegador la recibía,
+// pero nadie la pintaba, así que la fase "Creando composición" no mostraba nada.
+// No nos atamos a la fase porque el texto de la fase viene del polling (cada
+// 4s) y la capa viene por SSE: van con relojes distintos y el texto siempre
+// llega tarde. Si la capa está, se muestra.
+const liveBreakdownUrl = computed(() => {
+  const layers = store.design?.scene?.layers
+  if (!Array.isArray(layers)) return ''
+  const bd = layers.find(l => l?.id === 'breakdown' || /breakdown/i.test(l?.id || ''))
+  return (bd?.asset_url || '').trim()
+})
 const hasImage = (job) => Boolean(String(job?.image_url || '').trim())
 // Antes vivía como DESIGN_POLLING_STATUSES, una copia local de la misma lista
 // que tenía el store. Dos copias de "qué estados están en vuelo" es
@@ -407,6 +485,12 @@ const assets = computed(() => {
     { label: 'Print SVG', url: d.print_svg_url },
     { label: 'Asset impresión', url: d.print_asset_url },
     { label: 'Perfil color', url: d.color_profile_svg_url },
+    // Desglose: la original arriba y cada elemento de la composición en su
+    // cuadro. Antes esto sólo aparecía como un enlace de texto al pie del
+    // panel de progreso, y durante el forjado como un destello de 6 segundos:
+    // en ninguno de los dos casos se veía. Es el registro de qué se compuso y
+    // qué salió vacío, así que tiene que ser una vista de primer nivel.
+    { label: 'Desglose', url: d.composition_breakdown_url },
   ]
   // Escena: el grafo de capas. Solo aparece cuando el compositor lo emitió.
   if (d.scene?.layers?.length) list.splice(1, 0, { label: 'Escena', url: null })
@@ -427,26 +511,119 @@ const onSceneMutate = (deltas) => {
   if (id) store.mutateDesign(id, deltas)
 }
 
-// La pestaña con la que se abre un diseño depende de qué haya. Con la
-// prenda forjada se muestra el render (lo que salió del forjado, con la
-// composición y los extras ya pegados). Antes siempre se caía en '3D', que es
-// un maniquí blanco: la primera impresión de "terminó" era un molde vacío.
-const tabPorDefecto = () => {
-  if (store.design?.composed_url) return 'Camiseta'
-  if (store.design?.scene?.layers?.length) return 'Escena'
-  return '3D'
-}
+// La pestaña con la que se abre un diseño es el 3D, siempre. Antes caía en
+// 'Camiseta' apenas había composed_url, o sea que la primera imagen que veía
+// quien llegaba era un mockup plano de 1024x1024 — no la prenda. Y el 3D, que
+// sí es la vista real, quedaba escondido detrás de una pestaña. La prueba de
+// que algo esté mal es que el render 3D tiene que existir para poder falar de
+// "la camiseta".
+const tabPorDefecto = () => '3D'
 
 watch(designId, () => { activeTab.value = tabPorDefecto() })
 
-// Cuando el forjado termina, el render aparece solo. Si el usuario estaba
-// mirando el maniquí 3D, se le pasa la prenda terminada: acaba de pagar cinco
-// minutos de cómputo y lo razonable es que la vea, no que tenga que hunting
-// la pestaña. Sólo si estaba en 3D o Escena — no se pisa una pestaña de asset
-// que haya abierto a propósito.
+// Cuando el forjado termina el render aparece solo. Antes de F3 el visor 3D
+// quedaba en 'Camiseta', así que un render nuevo no se veía sin hunting de
+// pestaña. Ahora la vista principal ya ES el 3D, y lo único que se actualiza es
+// la escena, que llega por SSE.
 watch(() => store.design?.composed_url, (url) => {
-  if (url && (activeTab.value === '3D' || activeTab.value === 'Escena')) {
-    activeTab.value = 'Camiseta'
+  if (url && activeTab.value === 'Escena') activeTab.value = '3D'
+})
+
+// ── Componentes editables ────────────────────────────────────────────────
+// Salen de las capas `graphic_*` del SceneGraph, que es el mismo dato que ve el
+// desglose y que pinto el compositor: si se tomaran de otro lugar, el cuadro
+// podría mostrar un archivo que la composición no usa.
+const originalUrl = computed(() => String(store.design?.image_url || '').trim())
+const components = computed(() => {
+  const layers = store.design?.scene?.layers
+  if (!Array.isArray(layers)) return []
+  return layers
+    .filter((l) => /^graphic_\d+_/.test(String(l?.id || '')))
+    .map((l) => ({
+      id: String(l.id),
+      name: String(l?.name || l.id),
+      url: String(l?.asset_url || '').trim(),
+      // La tinta se mide en el backend y se guarda en la capa. Si no está, se
+      // deja en null y el chip no aparece, en vez de mentir con un 0%.
+      ink: typeof l?.meta?.ink === 'number' ? l.meta.ink : null,
+      description: String(l?.meta?.description || '').trim(),
+    }))
+    .filter((c) => c.url)
+})
+
+// El texto que se está escribiendo NO puede vivir dentro de `components`: ese
+// es un computed que se recalcula cada vez que el store se actualiza, y el
+// watcher del build refresca el diseño cada 4 s. Con el borrador adentro, lo
+// que la persona estaba escribiendo se perdía a los cuatro segundos y el botón
+// se volvía a deshabilitar solo.
+const drafts = reactive({})
+watch(components, (list) => {
+  for (const c of list) {
+    // Sólo se siembra lo que todavía no existe: pisar el borrador en cada
+    // refresco sería el mismo bug por otro lado.
+    if (!(c.id in drafts)) drafts[c.id] = c.description
+  }
+  for (const id of Object.keys(drafts)) {
+    if (!list.some((c) => c.id === id)) delete drafts[id]
+  }
+}, { immediate: true })
+
+const busyComponent = ref('')
+const regenError = ref('')
+
+const regenerateComponent = async (cpt) => {
+  const id = store.design?.id
+  if (!id || busyComponent.value) return
+  const description = String(drafts[cpt.id] || '').trim()
+  if (description.length < 3) return
+  busyComponent.value = cpt.id
+  tokenAlPulsar.value = tokenDe(composedUrl.value) ?? 0
+  regenError.value = ''
+  try {
+    await store.regenerateComponent(id, cpt.id, description)
+    store.startLiveScene(id)
+  } catch (e) {
+    regenError.value = e?.response?.data?.detail?.message
+      || e?.response?.data?.detail
+      || 'No se pudo redibujar el componente.'
+    busyComponent.value = ''
+    tokenAlPulsar.value = null
+  }
+}
+
+// El POST responde enseguida —encola el job y vuelve— mientras el trabajo de
+// verdad lo hace el worker. Liberar el bloqueo en el `finally` de la llamada
+// hacía que "Redibujando…" desapareciera en ~100 ms y el cuadro quedara quieto
+// los 3 s siguientes sin explicar nada.
+//
+// Atarlo a `design.status` tampoco servía: al abrir el SSE para este diseño el
+// servidor reenvía el último estado publicado, que sigue siendo
+// 'awaiting_approval' del build anterior, y el diseño volvía a "terminado" en
+// el mismo instante en que arrancaba el trabajo.
+//
+// La señal de "terminó" es el token de versión del `composed_url`, que el
+// worker escribe en su ÚLTIMA escritura —después del adorno, del desglose y del
+// mockup—. Se mira ése y no el del componente: el compositor publica la escena
+// nueva en la fase "recomponiendo" (55%), así que esperar sólo al `asset_url`
+// del cuadro daba por terminado el redibujado con la camiseta todavía mostrando
+// el render anterior.
+//
+// Sólo "cambió" tampoco alcanza: el SSE reenvía fotogramas viejos, y como el
+// token es una marca de tiempo se exige que sea POSTERIOR al que había al
+// pulsar.
+const tokenDe = (url) => {
+  const m = /[?&]v=(\d+)/.exec(String(url || ''))
+  return m ? Number(m[1]) : null
+}
+const composedUrl = computed(() => String(store.design?.composed_url || ''))
+const regenerating = computed(() => Boolean(busyComponent.value))
+const tokenAlPulsar = ref(null)
+watch(composedUrl, (url) => {
+  if (!busyComponent.value || tokenAlPulsar.value == null) return
+  const t = tokenDe(url)
+  if (t != null && t > tokenAlPulsar.value) {
+    busyComponent.value = ''
+    tokenAlPulsar.value = null
   }
 })
 
