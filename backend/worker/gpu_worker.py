@@ -154,6 +154,7 @@ def _publish_live_scene(c, design_id: str, complement_plan: Optional[dict],
 _BUILD_STEPS = (
     ("complement_plan",     5,  "Preparando los complementos"),
     ("layer_compositor",   58,  "Armando las capas"),
+    ("composition_breakdown", 62, "Creando composición"),
     ("color_profile",      64,  "Midiendo los colores"),
     ("narrative_copy",     69,  "Escribiendo la historia"),
     ("print_svg",          77,  "Preparando el archivo de impresión"),
@@ -165,7 +166,8 @@ _BUILD_STEPS = (
 
 
 def _build_progress(c, design_id: str, step: Optional[str] = None,
-                    pct: Optional[int] = None, phase: str = "") -> None:
+                    pct: Optional[int] = None, phase: str = "",
+                    scene: Optional[dict] = None) -> None:
     """Deja el forjado a la vista: % en la BD + fase en el canal en vivo.
 
     Los dos lados se escriben juntos a propósito. La BD es la fuente de verdad
@@ -184,8 +186,12 @@ def _build_progress(c, design_id: str, step: Optional[str] = None,
             c.design_repo.update_progress(design_id, int(pct))
     except Exception:
         pass
+    # `scene` va acá y no en una llamada aparte a propósito: publicar el fase
+    # y el contenido por separado abre una ventana de un solo publish donde el
+    # front ve el progreso sin la imagen (o al revés), y el % se pisa con el
+    # siguiente publish. Una sola publicación = lo que se ve es lo que hay.
     _publish_live_scene(c, design_id, None, [], status="building",
-                        progress=pct, phase=phase)
+                        progress=pct, phase=phase, scene=scene)
 
 
 def _estilizar_titulo(texto: str) -> str:
@@ -2108,6 +2114,8 @@ async def _forge(c, job, design, ctx: _ForgeCtx) -> None:
     # F3: el PNG que se imprime. sale del grafo, no del hero crudo.
     print_flat_path = None
     print_flat_name = f"print_flat_{design_id[:12]}.png"
+    breakdown_name = f"composition_breakdown_{design_id[:12]}.png"
+    breakdown_url = None
     _build_progress(c, design_id, "layer_compositor")
     with L.step("layer_compositor"):
         try:
@@ -2150,6 +2158,60 @@ async def _forge(c, job, design, ctx: _ForgeCtx) -> None:
                         c, design_id, plan_for_meta, graphic_assets,
                         status="generating", scene=scene_json,
                     )
+                    # F3: el desglose. Antes de seguir, se muestra la
+                    # composición ARMADA POR PARTES — la original arriba y un
+                    # cuadro por elemento abajo — para que se lea cada pieza y
+                    # se vea cuál salió vacía. Es la fase donde más puede
+                    # salir mal y era la más opaca.
+                    try:
+                        import io as _io
+                        from PIL import Image as _PILImage
+                        _hero_img = _PILImage.open(flux_path).convert("RGBA")
+                        _hoja = _compositor.build_composition_breakdown(
+                            hero=_hero_img, blueprint=blueprint,
+                            learned_style=learned_style, plan=plan_for_meta,
+                            graphic_assets=graphic_assets, size=job.width,
+                        )
+                        _buf = _io.BytesIO()
+                        _hoja.save(_buf, format="PNG")
+                        (_design_dir / breakdown_name).write_bytes(_buf.getvalue())
+                        try:
+                            c.storage.save_bytes(
+                                f"{design_id}/{breakdown_name}", _buf.getvalue(),
+                                content_type="image/png")
+                        except Exception:
+                            pass
+                        _bd_scene = {
+                            "canvas": job.width,
+                            "layers": [{
+                                "z": 0, "id": "breakdown", "kind": "image",
+                                "name": "desglose de la composicion",
+                                "asset_url": breakdown_name, "visible": True,
+                                "locked": True, "blend": "normal",
+                                "natural_size": [job.width, job.width],
+                                "transform": {"x": 0.5, "y": 0.5,
+                                              "scale": 1.0, "opacity": 1.0,
+                                              "rotation": 0.0},
+                                "fill": [255, 255, 255, 255], "meta": {},
+                            }],
+                        }
+                        # Una sola publicación: fase + imagen juntas. Y una
+                        # espera acotada, porque el compositor entero corre en
+                        # ~400ms — sin esto el desglose es un parpadeo que
+                        # nadie lee, y un desglose que no se lee no sirve.
+                        _dw = float(os.getenv("F3_BREAKDOWN_DWELL", "6"))
+                        _build_progress(
+                            c, design_id, "composition_breakdown",
+                            scene=_bd_scene,
+                        )
+                        breakdown_url = f"{design_id}/{breakdown_name}"
+                        L.ok(
+                            f"Desglose de la composición — {breakdown_name} "
+                            f"({_dw:g}s para leerlo)"
+                        )
+                        await asyncio.sleep(_dw)
+                    except Exception as e_bd:
+                        L.warn(f"desglose de composición fallo (no critico): {e_bd}")
                     # F3: el MISMO grafo, renderizado a PNG transparente, es lo
                     # que se imprime. Antes MADWAYS recibía el hero crudo de
                     # Flux, así que en la camiseta salía la misma imagen
@@ -2444,6 +2506,10 @@ async def _forge(c, job, design, ctx: _ForgeCtx) -> None:
                     print_asset_url = fname,
                     layers_applied  = ["garment_template", "artwork", "text_madways", "vignette"],
                     filters_applied = ["remove_white_bg", "blend_mode", "madways_vignette"],
+                    # F3: el desglose viaja en ESTA escritura. compositor_meta se
+                    # arma de cero acá, así que un update aparte posterior lo
+                    # borraría (y lo borraba).
+                    breakdown       = breakdown_url,
                     # F0: el grafo ya emitido por LayerCompositor. Si el
                     # compositor no corrió (flujo sin madways), el grafo se
                     # construye igual desde los assets para que el creador

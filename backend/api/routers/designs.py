@@ -135,6 +135,22 @@ def _scene_for_api(compositor_meta, design_id: str = "") -> Optional[dict]:
     return out
 
 
+def _breakdown_url(compositor_meta, design_id: str = "") -> Optional[str]:
+    """URL servible del desglose de la composición, o None si no se generó."""
+    if not isinstance(compositor_meta, dict):
+        return None
+    url = compositor_meta.get("breakdown")
+    if not isinstance(url, str) or not url:
+        return None
+    if url.startswith(("http://", "https://", "/")):
+        return url
+    # El valor persistido ya viene como "<design_id>/<archivo>". Prefijarlo
+    # otra vez armaba /api/designs/file/<id>/<id>/<archivo>, que no resuelve.
+    if design_id and url.startswith(f"{design_id}/"):
+        return f"/api/designs/file/{url}"
+    return f"/api/designs/file/{design_id}/{url}" if design_id else f"/api/designs/file/{url}"
+
+
 def _design_response(design) -> dict:
     idea = getattr(design, "idea", None)
     return {
@@ -176,6 +192,10 @@ def _design_response(design) -> dict:
         # F1: el SceneGraph con las URLs de assets YA resueltas a endpoints
         # servibles, para que el creador lo pinte sin conocer el mapeo de rutas.
         "scene":             _scene_for_api(getattr(design, "compositor_meta", None), design.id),
+        # F3: la hoja de contactos de la composición — la original arriba y un
+        # cuadro por elemento. Queda guardada para poder revisarla DESPUÉS del
+        # build, no sólo en los 6 segundos en vivo.
+        "composition_breakdown_url": _breakdown_url(getattr(design, "compositor_meta", None), design.id),
         # F3: reverso independiente — arte de frente derivado + plan de complementos
         "front_art_url":     f"/api/designs/file/{design.front_art_url}" if getattr(design, "front_art_url", None) else None,
         "complement_plan":   getattr(design, "complement_plan", None),

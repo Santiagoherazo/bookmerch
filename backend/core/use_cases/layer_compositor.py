@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import io
 import math
+import re
 import random
 import hashlib
 from pathlib import Path
@@ -1783,6 +1784,166 @@ class LayerCompositor:
         img.save(buf, format="PNG", optimize=True)
         return buf.getvalue()
 
+    # ══════════════════════════════════════════════════════════════════════
+    # F3 — desglose de la composición (hoja de contactos)
+    #
+    # "Creando composición" es la fase donde más cosas pueden salir mal y donde
+    # menos se ve. Antes el forjado publicaba el grafo y el resultado final, y
+    # un compositor roto se veía como "se ve horrible" sin poder señalar qué
+    # parte era. Acá se desarma la composición en las MISMAS piezas que la
+    # arman — se llaman los renderizadores reales, no una copia — y se las
+    # muestra una por una: la original arriba, debajo un cuadro por elemento.
+    #
+    # Un panel vacío es información: dice que ese elemento no se pintó.
+    # ══════════════════════════════════════════════════════════════════════
+    def build_composition_breakdown(
+        self,
+        hero: Image.Image,
+        blueprint,
+        learned_style: Optional[dict] = None,
+        plan: Optional[dict] = None,
+        graphic_assets: Optional[list] = None,
+        size: int = 1024,
+    ) -> Image.Image:
+        """Hoja de contactos cuadrada: original arriba, un cuadro por elemento."""
+        from core.domain.design_blueprint import CompositionMode
+
+        # Misma precedencia que compose(): el blueprint marca el modo y el
+        # estilo de referencia lo pisa si logra inferir uno.
+        mode = CompositionMode.CENTERED_ICON
+        if blueprint:
+            try:
+                mode = blueprint.composition_mode or mode
+            except AttributeError:
+                pass
+        style_params: dict = {}
+        if learned_style:
+            try:
+                inferido, style_params = self._parse_learned_style(learned_style)
+                if inferido is not None:
+                    mode = inferido
+            except Exception:
+                pass
+
+        # ── Juntar los elementos, cada uno por separado ───────────────────
+        panels: list[tuple[str, Optional[Image.Image]]] = []
+
+        def _safe(fn):
+            try:
+                return fn()
+            except Exception:
+                return None
+
+        bg = _safe(lambda: self._build_background_layer(size, blueprint))
+        panels.append(("FONDO", bg))
+
+        title = ""
+        try:
+            title = getattr(blueprint.data_block, "line1", "") or ""
+        except AttributeError:
+            title = ""
+        if not title:
+            try:
+                title = (plan or {}).get("wordmark", {}).get("text", "") or "TITULAR"
+            except Exception:
+                title = "TITULAR"
+        typo_style = style_params.get("typo_style", "clean")
+        typo = _safe(lambda: self._render_giant_typography(
+            text=title.upper(), size=size, style=typo_style,
+            blueprint=blueprint, y_position=0.05))
+        panels.append((f"TIPOGRAFIA ({typo_style})", typo))
+
+        hero_proc = _safe(lambda: self._apply_production_filters_to_hero(
+            hero, blueprint, []))
+        if hero_proc is not None:
+            hero_proc = self._remove_white_background(hero_proc, threshold=240)
+        panels.append(("HERO PROCESADO", hero_proc))
+
+        comp = None
+        if plan:
+            comp = _safe(lambda: self._render_complements(
+                Image.new("RGBA", (size, size), (0, 0, 0, 0)),
+                plan, blueprint, size)[0])
+        panels.append(("COMPLEMENTOS", comp))
+
+        # Cada extra por separado: si uno falla, el panel lo delata.
+        for g in (graphic_assets or []):
+            role = str(g.get("role") or "extra").upper()
+            una = _safe(lambda g=g: self._place_graphic_elements(
+                Image.new("RGBA", (size, size), (0, 0, 0, 0)), [g], size,
+                blueprint)[1])
+            panels.append((f"EXTRA: {role}", una))
+
+        # ── Maquetar: original arriba, paneles en grilla abajo ─────────────
+        sheet = Image.new("RGBA", (size, size), (18, 18, 20, 255))
+        draw = ImageDraw.Draw(sheet)
+        f_head = _load_font(_FONT_BODY, max(14, size // 46))
+        f_cap  = _load_font(_FONT_BODY, max(11, size // 64))
+
+        top_h = int(size * 0.42)
+        pad = max(6, size // 90)
+
+        # ── Arriba: la imagen ORIGINAL tal cual salió de Flux ─────────────
+        orig = hero.convert("RGBA").resize(
+            (max(1, top_h - 2 * pad), max(1, top_h - 2 * pad)), Image.LANCZOS)
+        ox = (size - orig.width) // 2
+        sheet.alpha_composite(orig, (ox, pad))
+        draw.rectangle([ox, pad, ox + orig.width, pad + orig.height],
+                       outline=(255, 255, 255, 60), width=1)
+        draw.text((pad, top_h - pad - f_head.size), "ORIGINAL (Flux)",
+                  font=f_head, fill=(255, 255, 255, 200))
+
+        # ── Abajo: un cuadro por elemento ────────────────────────────────
+        area_y0 = top_h
+        area_h  = size - top_h
+        # Cuantas más columnas, más baja la celda. Con muchos elementos una
+        # grilla de 2 deja cuadros de 124px que no se leen — y un desglose que
+        # no se lee no cumple su propósito. Se prioriza el ancho del cuadro.
+        n = len(panels)
+        cols = 1 if n <= 1 else 2 if n <= 4 else 3
+        rows = (n + cols - 1) // cols
+        cell_w = (size - pad * (cols + 1)) // cols
+        cell_h = (area_h - pad * (rows + 1)) // max(rows, 1)
+
+        for i, (label, img) in enumerate(panels):
+            r, c = divmod(i, cols)
+            x0 = pad + c * (cell_w + pad)
+            y0 = area_y0 + pad + r * (cell_h + pad)
+            # Fondo del cuadro con alfa visible: si el elemento no se pintó,
+            # se ve el checks, no un lienzo en blanco que disimula el fallo.
+            for yy in range(y0, y0 + cell_h, max(4, cell_h // 10)):
+                for xx in range(x0, x0 + cell_w, max(4, cell_w // 10)):
+                    on = ((xx // max(4, cell_w // 10)) + (yy // max(4, cell_h // 10))) % 2
+                    draw.rectangle(
+                        [xx, yy, min(xx + max(4, cell_w // 10), x0 + cell_w),
+                         min(yy + max(4, cell_h // 10), y0 + cell_h)],
+                        fill=(48, 48, 54, 255) if on else (34, 34, 38, 255))
+
+            cap_h = f_cap.size + 6
+            if img is not None and img.width and img.height:
+                box = max(1, cell_w - 8), max(1, cell_h - cap_h - 8)
+                sc = min(box[0] / img.width, box[1] / img.height)
+                thumb = img.resize(
+                    (max(1, int(img.width * sc)), max(1, int(img.height * sc))),
+                    Image.LANCZOS)
+                sheet.alpha_composite(
+                    thumb,
+                    (x0 + (cell_w - thumb.width) // 2,
+                     y0 + (cell_h - cap_h - thumb.height) // 2))
+            else:
+                draw.text((x0 + cell_w // 2 - f_cap.size * 1.5,
+                           y0 + cell_h // 2), "VACIO",
+                          font=f_cap, fill=(255, 90, 90, 230))
+
+            draw.rectangle([x0, y0, x0 + cell_w, y0 + cell_h],
+                           outline=(255, 255, 255, 45), width=1)
+            draw.text((x0 + 4, y0 + cell_h - cap_h), label[:26],
+                      font=f_cap, fill=(255, 255, 255, 215))
+
+        return sheet
+
+
+
 
 # ─────────────────────────────────────────────────────────────────────────────
 # F3 — render del SceneGraph a PNG transparente (el archivo que se imprime)
@@ -1795,6 +1956,53 @@ class LayerCompositor:
 # Este renderizador cierra el circuito: dibuja el MISMO grafo que muestra el
 # canvas, sobre fondo transparente, para que eso sea lo que se imprima.
 # ─────────────────────────────────────────────────────────────────────────────
+# Los assets se nombran con design_id[:12] ("efb37074-cd8": 8 hex + guion + 3).
+# El patrón del short es deliberadamente laxo para no romperse si cambia el
+# largo del prefijo; sólo tiene que distinguir el nombre del asset del short.
+_ASSET_RE = re.compile(
+    r"^(?P<name>.+?)_(?P<short>[0-9a-f][0-9a-f-]{7,15})\.png$", re.I
+)
+
+
+def _asset_sin_fondo(base: Path, filename: str):
+    """Resuelve el asset YA sin fondo de una capa del grafo.
+
+    En el forjado TODO se guarda sin fondo: el compositor deja el `_raw_` que
+    sale de Flux y su versión transparente (`_nobg_`). Una capa puede apuntar al
+    crudo, así que se busca el hermano sin fondo en vez de volver a recortar con
+    umbrales: un recorte ya hecho siempre le gana a un threshold, y repetir el
+    threshold sobre un asset limpio sólo lo degrada (mismo hero, 36% de tinta con
+    threshold contra 33% con el asset real).
+
+    Devuelve (ruta, modo_original) para que el llamador sepa si hay que limpiar
+    algo. Sólo se recorta si de verdad no hay alpha.
+    """
+    cand = base / filename
+    if not cand.exists():
+        return None, None
+
+    from PIL import Image
+    try:
+        modo = Image.open(cand).mode
+    except Exception:
+        modo = None
+    if modo == "RGBA":
+        return cand, modo  # ya viene sin fondo: se respeta tal cual
+
+    m = _ASSET_RE.match(cand.name)
+    if m:
+        name, short = m.group("name"), m.group("short")
+        for cand_nombre in (
+            f"{name}_nobg_{short}.png",
+            f"{name.replace('_raw', '')}_nobg_{short}.png",
+            f"nobg_{name}_{short}.png",
+        ):
+            alt = base / cand_nombre
+            if alt.exists():
+                return alt, Image.open(alt).mode
+    return cand, modo
+
+
 def render_scene_print(scene: Optional[dict], base_dir, size: int = 1024) -> Optional[bytes]:
     """Convierte un SceneGraph en un PNG RGBA para imprimir.
 
@@ -1833,21 +2041,21 @@ def render_scene_print(scene: Optional[dict], base_dir, size: int = 1024) -> Opt
                     continue
                 # asset_url es un nombre suelto dentro del directorio del
                 # diseño; si viniera como ruta de API se usa el nombre.
-                cand = base / Path(str(url)).name
-                if not cand.exists():
+                cand, modo = _asset_sin_fondo(base, Path(str(url)).name)
+                if cand is None:
                     continue
                 im = Image.open(cand).convert("RGBA")
-                # El hero viene con fondo (Flux sale con fondo casi blanco):
-                # sin quitarlo, la camiseta imprimiría un rectángulo opaco.
-                if layer.get("id") == "hero" or im.mode != "RGBA":
+                # Última red de seguridad, y sólo si el asset NO trae alpha:
+                # todo el forjado se guarda sin fondo, así que esto sólo aplica
+                # a un grafo viejo que apunte a un asset sin procesar.
+                if modo != "RGBA":
                     try:
                         from core.use_cases.background_removal import (
                             remove_background_ai)
-                        import io as _io
-                        buf = _io.BytesIO()
-                        im.save(buf, format="PNG")
+                        buf0 = io.BytesIO()
+                        im.save(buf0, format="PNG")
                         im = Image.open(
-                            _io.BytesIO(remove_background_ai(buf.getvalue()))
+                            io.BytesIO(remove_background_ai(buf0.getvalue()))
                         ).convert("RGBA")
                     except Exception:
                         pass

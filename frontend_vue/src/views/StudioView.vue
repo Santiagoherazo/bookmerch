@@ -283,11 +283,27 @@
             <p class="mt-1.5 text-[11px] text-zinc-500">
               Esto tarda unos minutos. Podés seguir mirando; la pantalla se actualiza sola.
             </p>
+            <!-- F3: mientras dice "Creando composición" el canvas muestra el
+                 desglose: la original arriba y un cuadro por elemento abajo. Es
+                 la única forma de ver QUÉ parte de la composición salió mal en
+                 vez de mirar un resultado final y adivinar. -->
+            <p v-if="store.buildPhase === 'Creando composición'"
+               class="mt-1.5 text-[11px] text-amber-400/90">
+              Mirando la composición pieza por pieza: la original arriba y debajo
+              cada elemento por separado.
+            </p>
           </div>
 
           <a v-if="store.catalogUrl" :href="store.catalogUrl" target="_blank" rel="noopener"
             class="block border-t border-zinc-800 px-5 py-3 text-xs font-semibold text-amber-300 hover:text-amber-200">
             Catálogo PDF generado — abrir PDF →
+          </a>
+          <!-- F3: el desglose queda guardado, no se pierde al terminar el
+               forjado. Es el registro de qué se compuso y qué salió vacío. -->
+          <a v-if="store.design.composition_breakdown_url"
+             :href="store.design.composition_breakdown_url" target="_blank" rel="noopener"
+             class="block border-t border-zinc-800 px-5 py-3 text-xs font-semibold text-amber-300 hover:text-amber-200">
+            Ver la composición pieza por pieza — desglose →
           </a>
           <p v-if="store.design.storypoints?.length" class="border-t border-zinc-800 px-5 py-4 text-xs text-zinc-400">
             Línea de composición: {{ store.design.storypoints.join(' → ') }}

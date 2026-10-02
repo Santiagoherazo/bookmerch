@@ -581,11 +581,12 @@ class PostgresDesignRepository(DesignRepository):
         layers_applied:  Optional[list] = None,
         filters_applied: Optional[list] = None,
         scene:           Optional[dict] = None,
+        breakdown:       Optional[str] = None,
     ) -> None:
         _run_sync_worker(self.update_result_composed_async(
             design_id, composed_url, print_asset_url,
             list(layers_applied or []), list(filters_applied or []),
-            scene,
+            scene, breakdown,
         ))
 
     async def update_result_composed_async(
@@ -596,6 +597,7 @@ class PostgresDesignRepository(DesignRepository):
         layers_applied:  Optional[list] = None,
         filters_applied: Optional[list] = None,
         scene:           Optional[dict] = None,
+        breakdown:       Optional[str] = None,
     ) -> None:
         async with get_session() as s:
             _meta = {
@@ -605,6 +607,11 @@ class PostgresDesignRepository(DesignRepository):
             # F0: SceneGraph — lo que leerá el creador para el render en vivo.
             if scene:
                 _meta["scene"] = scene
+            # F3: la hoja de contactos de la composición. Va en la MISMA
+            # escritura y no en una aparte porque esta arma `_meta` de cero:
+            # un segundo update posterior borra lo que se haya escrito antes.
+            if breakdown:
+                _meta["breakdown"] = breakdown
             await s.execute(
                 update(DesignRow).where(DesignRow.id == design_id).values(
                     composed_url    = composed_url,

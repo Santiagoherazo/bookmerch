@@ -915,3 +915,47 @@ def test_madways_imprime_el_grafo_y_no_el_hero_crudo():
     assert "_front_src = _Path(front_art_path) if front_art_path else print_flat_path" in bloque, (
         "el frente debe usar su arte propio y no el mismo que el dorso"
     )
+
+
+def test_el_desglose_muestra_un_cuadro_por_elemento():
+    """La fase "Creando composición" tiene que dejar ver cada pieza.
+
+    Un compositor roto se veía como "se ve horrible" sin poder señalar qué
+    parte era. El desglose existe para eso: la original arriba y un cuadro por
+    elemento abajo, con los elementos dibujados por los MISMOS renderizadores
+    que arman la composición.
+    """
+    import tempfile
+    import numpy as np
+    from PIL import Image
+    from core.use_cases.layer_compositor import LayerCompositor
+
+    hero = Image.new("RGBA", (512, 512), (0, 0, 0, 0))
+    for x in range(64, 448, 16):
+        for y in range(64, 448, 16):
+            hero.putpixel((x, y), (255, 120, 0, 255))
+
+    with tempfile.TemporaryDirectory() as tmp:
+        d = Path(tmp)
+        extra = d / "extra.png"
+        Image.new("RGBA", (128, 128), (0, 200, 255, 255)).save(extra)
+        g = {"role": "badge", "path": str(extra), "filename": extra.name,
+             "side": "both", "scale": 0.3}
+
+        hoja = LayerCompositor().build_composition_breakdown(
+            hero=hero, blueprint=None, learned_style=None,
+            plan={"wordmark": {"text": "Titular"}},
+            graphic_assets=[g, dict(g, role="motif")],
+            size=512)
+
+    assert hoja.size == (512, 512), f"la hoja deberia ser cuadrada: {hoja.size}"
+    a = np.asarray(hoja.convert("RGBA"))
+
+    # La banda de arriba tiene que traer la original (naranja del hero).
+    top = a[:int(512 * 0.42)]
+    assert (top[:, :, 0] > 200).any(), "la original no esta arriba"
+
+    # Y tiene que haber grilla abajo: si solo hay una imagen, no hay desglose.
+    abajo = a[int(512 * 0.42):]
+    filas = np.where(abajo[:, :, :3].std(axis=2).max(axis=1) > 4)[0]
+    assert len(filas) > 20, "abajo no hay contenido: no se ve ningun elemento"
