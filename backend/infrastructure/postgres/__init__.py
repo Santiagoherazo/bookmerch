@@ -765,6 +765,22 @@ class PostgresDesignRepository(DesignRepository):
             await s.execute(update(DesignRow).where(DesignRow.id == design_id).values(**vals))
             await s.commit()
 
+    # F3 Asset Forge: annotate a partial failure WITHOUT moving the design to
+    # ERROR. The forge is deliberately "keep whatever arrived": the raw artwork
+    # and the layers that did get built are still perfectly usable, and clicking
+    # "Construir camiseta" again tops up what is missing. Forcing status=ERROR
+    # would throw away minutes of work over a single failed extra, so the status
+    # stays where the person can act on it and the reason lives in `error`.
+    def update_build_error(self, design_id: str, error: str) -> None:
+        _run_sync_worker(self.update_build_error_async(design_id, error))
+
+    async def update_build_error_async(self, design_id: str, error: str) -> None:
+        async with get_session() as s:
+            await s.execute(
+                update(DesignRow).where(DesignRow.id == design_id).values(error=error)
+            )
+            await s.commit()
+
     async def update_result_async(self, design_id: str, image_url: str, prompt_used: str) -> None:
         async with get_session() as s:
             await s.execute(

@@ -53,6 +53,13 @@ LOG_DIR   = os.getenv("LOG_DIR",   "/logs")
 
 L = get_logger("worker", log_dir=LOG_DIR, redis_url=REDIS_URL)
 
+# F3: lado mayor, en px, con el que se piden los elementos pequeños del forge
+# (insignias, sellos, bordes). Vacío = PRINT_SIZE, o sea el comportamiento de
+# siempre. Ponerlo (p.ej. 512) abarata esos Flux ~4x y baja el riesgo de OOM en
+# VAEDecode, a cambio de un asset de impresión algo más suave: por eso NO viene
+# puesto. El arte central y el frente no se tocan: siempre a tamaño de impresión.
+_FORGE_EXTRAS_SIZE = int(os.getenv("FORGE_EXTRAS_SIZE", "").strip() or 0) or None
+
 # ══════════════════════════════════════════════════════════════════════════
 #  HELPERS EJ-7 — calidad y completitud de metadata e ideas del analyze
 # ══════════════════════════════════════════════════════════════════════════
@@ -332,8 +339,11 @@ _STUCK_STATUSES = {s.value for s in (
 )}
 # AWAITING_APPROVAL NO va acá a propósito: es un estado de reposo legítimo
 # (el render terminó y espera a la persona), no un job muerto.
+# BUILDING sí va: si el worker murió a mitad del forge, el diseño queda
+# esperando un job que ya no existe.
 _STUCK_DESIGN_STATUSES = {s.value for s in (
     DesignStatus.QUEUED, DesignStatus.REFINING_PROMPT, DesignStatus.GENERATING,
+    DesignStatus.BUILDING,
 )}
 # un libro recién creado no se toca (evita carreras en el primer arranque)
 _STUCK_MIN_AGE_S = 600.0
@@ -375,6 +385,7 @@ async def _drain_teacher_tasks() -> None:
 _PIPELINE_JOB_TYPES = frozenset({
     JobType.ANALYZE, JobType.MORE_IDEAS,
     JobType.VARIATIONS, JobType.GENERATE,
+    JobType.BUILD,
 })
 
 
@@ -1214,11 +1225,16 @@ async def handle_variations(job, c) -> None:
 
 
 async def handle_generate(job, c) -> None:
+    """GENERATE — refina el prompt y pinta el arte crudo. Y nada más.
+
+    F3: hasta acá llegaba la fase de generación. El compositor, los extras, el
+    print.svg y el mockup viven en `_forge`, que corre como job aparte (BUILD)
+    cuando la persona aprieta "Construir camiseta". Ver handle_build.
+    """
     design_id    = job.design_id
     # FIX-DESIGNDIR: path al directorio exclusivo de esta generación.
-    # Se crea en el paso flux_generate pero se declara aquí para que todos
-    # los pasos posteriores (compositor, color_profile, print_svg, madways)
-    # puedan usarlo sin recalcular el path.
+    # Se crea en el paso flux_generate pero se declara aquí para que el forge
+    # (_load_forge_ctx) pueda recalcular el mismo path desde la DB.
     _outputs_dir = os.getenv("OUTPUTS_DIR", os.getenv("DATA_DIR", "/app/outputs"))
     _design_dir  = _Path(_outputs_dir) / design_id
     job_ctx   = f"job={job.id} design={design_id}"
@@ -1570,609 +1586,21 @@ async def handle_generate(job, c) -> None:
             c.design_repo.update_progress(design_id, 100)
             L.ok(f"Resultado guardado en DB — design_id={design_id} imagen={fname}")
 
-        # ── Paso 4-A.5: ComplementPlan (Fase 2) ──────────────────────────
-        # Va ANTES del compositor: el LLM ve el render ya generado y decide
-        # wordmark / seal / body_copy / estrategia del frente, y el compositor
-        # necesita ese plan para renderizar los complementos como capas. Antes
-        # el plan se calculaba en 4-D.5 (después del compositor), así que los
-        # complementos se planificaban y se descartaban.
-        front_art_path = None
-        plan_for_meta = None
-        # Fase 2B: se declara FUERA del try porque layer_compositor (step 4-A,
-        # fuera de este bloque) lo consume. Antes vivía dentro del try y, si
-        # complement_plan fallaba, el compositor reventaba con
-        # "cannot access free variable 'graphic_assets'".
-        graphic_assets: list[dict] = []
-        with L.step("complement_plan"):
-            try:
-                _did_short_c = design_id[:12]
-                flux_cp_path = _Path(fname) if _Path(fname).is_absolute() else _Path(
-                    _outputs_dir, fname
-                )
-                _garment_cp = design.garment.value if design.garment else "tshirt"
-                plan = None
-                if flux_cp_path.exists():
-                    plan = await c.llm.plan_complements(
-                        render_image    = flux_cp_path.read_bytes(),
-                        garment         = _garment_cp,
-                        style           = design.style.value,
-                        analysis        = analysis,
-                        idea            = design.idea,
-                        diptych_hint    = blueprint.narrative_diptych.to_prompt_directive()
-                                         if (blueprint and getattr(blueprint, "narrative_diptych", None)) else "",
-                        typography_hint = blueprint.typography.to_prompt_directive()
-                                         if (blueprint and getattr(blueprint, "typography", None)) else "",
-                    )
-                plan_for_meta = plan.to_dict() if plan else None
-
-                # Arte independiente del frente según el plan (CROP / GENERATE / fallback)
-                if plan and plan.front_design and plan.front_design.strategy.value != "none":
-                    from core.use_cases.front_art import crop_front_art
-
-                    if plan.front_design.strategy.value == "generate" and plan.front_design.generate_hint:
-                        try:
-                            # El motivo del frente hereda la directiva de color del
-                            # estilo para no salir de otra paleta (o en gris).
-                            _front_prompt = plan.front_design.generate_hint
-                            if _color_directive:
-                                _front_prompt = f"{_front_prompt} {_color_directive}"
-                            _fname_front = await c.flux.generate(
-                                prompt     = _front_prompt,
-                                negative   = negative,
-                                width      = job.width,
-                                height     = job.height,
-                                design_dir = _design_dir,
-                            )
-                            _front_cand = _Path(_fname_front) if _Path(_fname_front).is_absolute() else _Path(
-                                _outputs_dir, _fname_front
-                            )
-                            if _front_cand.exists():
-                                front_art_path = _front_cand
-                        except Exception as _genf:
-                            L.warn(f"complement_plan: GENERATE falló ({_genf}) — degradando a CROP")
-
-                    if not front_art_path:
-                        _front_bytes = await asyncio.get_running_loop().run_in_executor(
-                            None,
-                            lambda: crop_front_art(
-                                flux_bytes = flux_cp_path.read_bytes(),
-                                crop_hint  = plan.front_design.crop_hint or "",
-                            ),
-                        )
-                        front_art_path = _design_dir / f"front_art_{_did_short_c}.png"
-                        front_art_path.write_bytes(_front_bytes)
-                        try:
-                            c.storage.save_bytes(
-                                f"{design_id}/front_art_{_did_short_c}.png",
-                                _front_bytes,
-                                content_type="image/png",
-                            )
-                        except Exception:
-                            pass
-
-                # ── Fase 2B: elementos gráficos extra, cada uno con su
-                # propio lienzo Flux, en la misma paleta que el arte central.
-                if plan and getattr(plan, "graphic_elements", None):
-                    for _i, _el in enumerate(plan.graphic_elements[:3], start=1):
-                        try:
-                            # El estilo/paleta se inyecta para que el extra no
-                            # salga de otra paleta (ni en gris).
-                            _el_prompt = _el.prompt
-                            if _color_directive:
-                                _el_prompt = f"{_el_prompt} {_color_directive}"
-                            # Cada extra necesita SU propio archivo: sin name_hint
-                            # el cliente Flux guardaría todas las llamadas en
-                            # artwork_<design_id>.png y este extra terminaría siendo
-                            # una copia del arte central.
-                            _el_prefix = f"graphic_{_i}_{_el.role.value}_raw"
-                            # Aislamiento: el extra se pega ENCIMA del arte, así que
-                            # tiene que llegar como recorte, no como escena. Sin
-                            # esto Flux devuelve un paisaje a sangre y la quitarre
-                            # de fondo por umbral (que asume fondo casi blanco y
-                            # uniforme) no toca nada: el extra queda opaco y se
-                            # pega como un rectángulo sobre la camiseta.
-                            _el_prompt = (
-                                f"{_el_prompt}. {_ISOLATED_SUBJECT}, "
-                                "filling the frame, flat cutout, no background context"
-                            )
-                            _el_negative = (
-                                f"{negative}, scenery, landscape, environment, "
-                                "background context, ground, floor, table surface, "
-                                "cast shadow, drop shadow, vignette, border frame"
-                            )
-                            _fname_el = await c.flux.generate(
-                                prompt     = _el_prompt,
-                                negative   = _el_negative,
-                                width      = job.width,
-                                height     = job.height,
-                                design_dir = _design_dir,
-                                name_hint  = _el_prefix,
-                            )
-                            _el_cand = _Path(_fname_el) if _Path(_fname_el).is_absolute() else _Path(
-                                _outputs_dir, _fname_el
-                            )
-                            if not _el_cand.exists():
-                                continue
-                            # Sin fondo: los extras se pegan sobre el arte, no
-                            # deben traer su propio rectángulo blanco.
-                            from core.use_cases.background_removal import remove_background_ai
-                            _el_bytes = await asyncio.get_running_loop().run_in_executor(
-                                None, lambda _b=_el_cand.read_bytes(): remove_background_ai(_b),
-                            )
-                            _el_name = f"graphic_{_i}_{_el.role.value}_{_did_short_c}.png"
-                            _el_path = _design_dir / _el_name
-                            _el_path.write_bytes(_el_bytes)
-                            try:
-                                c.storage.save_bytes(
-                                    f"{design_id}/{_el_name}", _el_bytes, content_type="image/png",
-                                )
-                            except Exception:
-                                pass
-                            graphic_assets.append({
-                                "role": _el.role.value, "side": _el.side.value,
-                                "scale": _el.scale, "path": str(_el_path),
-                                "filename": _el_name, "caption": _el.caption,
-                            })
-                            # F1: cada extra nuevo aparece en vivo en el canvas.
-                            _publish_live_scene(c, design_id, plan_for_meta, graphic_assets)
-                        except Exception as _ele:
-                            L.warn(f"graphic_elements[{_i}] ({_el.role.value}) falló: {_ele}")
-
-                _update_cp = getattr(c.design_repo, "update_result_complement", None)
-                if _update_cp and callable(_update_cp):
-                    _update_cp(
-                        design_id,
-                        plan_for_meta or {},
-                        f"{design_id}/front_art_{_did_short_c}.png" if front_art_path else "",
-                    )
-                L.ok(
-                    f"ComplementPlan OK — front_strategy="
-                    f"{plan.front_design.strategy.value if plan and plan.front_design else 'none'} "
-                    f"front_art={'yes' if front_art_path else 'no'} "
-                    f"wordmark={bool(plan and plan.wordmark and plan.wordmark.text)} "
-                    f"seal={bool(plan and plan.seal and plan.seal.text)} "
-                    f"copy={bool(plan and plan.body_copy)} "
-                    f"graphics={len(graphic_assets)}"
-                )
-                if graphic_assets:
-                    for _ga in graphic_assets:
-                        L.info(
-                            f"  ↳ graphic {_ga['role']} ({_ga['side']}, "
-                            f"scale={_ga['scale']:.2f}) → {_ga['filename']}"
-                        )
-                # F1: el plan (texto) ya está decidido → mostrarlo en vivo aunque
-                # no haya extras gráficos.
-                _publish_live_scene(c, design_id, plan_for_meta, graphic_assets)
-            except Exception as e_cp2:
-                L.warn(f"complement_plan falló (no crítico) — reverso usa arte completo: {e_cp2}")
-                L.warn(f"complement_plan traceback:\n{traceback.format_exc()}")
-
-        # ── Paso 4-A: LayerCompositor — 4 capas + filtros de producción ───
-        compositor_result = None
-        scene_json: Optional[dict] = None
-        with L.step("layer_compositor"):
-            try:
-                # FIX BUG-NEW-15: LayerCompositor ya importado en el módulo (línea 41), no reimportar aquí
-                _compositor = _LayerCompositor()
-                # fname es la ruta relativa; construir path absoluto desde _design_dir
-                flux_path = _Path(fname) if _Path(fname).is_absolute() else _Path(
-                    _outputs_dir, fname
-                )
-                if flux_path.exists():
-                    compositor_result = await asyncio.get_running_loop().run_in_executor(
-                        None,
-                        lambda: _compositor.compose(
-                            flux_image_path       = flux_path,
-                            blueprint             = blueprint,
-                            target_size           = job.width,
-                            generate_print_asset  = True,
-                            learned_style         = learned_style,
-                            complement_plan       = plan_for_meta,
-                            graphic_assets        = graphic_assets,
-                            side                  = "back",
-                        )
-                    )
-                    L.ok(
-                        f"LayerCompositor OK — capas: {compositor_result.layers_applied} "
-                        f"filtros: {compositor_result.filters_applied}"
-                    )
-                    # F0: el grafo del diseño viaja a la DB dentro de
-                    # compositor_meta. Es lo que va a leer el creador para
-                    # mostrar las capas y lo que la IA va a mutar en vivo.
-                    if compositor_result.scene_json:
-                        scene_json = compositor_result.scene_json
-                        L.ok(
-                            f"SceneGraph emitido — {len(scene_json.get('layers', []))} "
-                            f"capas listas para el creador"
-                        )
-                        # F1: el grafo definitivo del compositor reemplaza al
-                        # parcial en el canvas en vivo.
-                        _publish_live_scene(
-                            c, design_id, plan_for_meta, graphic_assets,
-                            status="generating", scene=scene_json,
-                        )
-                else:
-                    L.warn(f"LayerCompositor: archivo no encontrado en {flux_path} (no crítico)")
-            except Exception as e_comp:
-                L.warn(f"LayerCompositor falló (no crítico): {e_comp}")
-                L.warn(f"layer_compositor traceback:\n{traceback.format_exc()}")
-
-        # ── Paso 4-B: ColorProfileGenerator — Pantone TPX ────────────────
-        color_profile = None
-        with L.step("color_profile"):
-            try:
-                if compositor_result and compositor_result.composed_png:
-                    from core.use_cases.color_profile import ColorProfileGenerator as _CPGen
-                    _cp_gen = _CPGen(n_colors=5)
-                    color_profile = await asyncio.get_running_loop().run_in_executor(
-                        None,
-                        lambda: _cp_gen.from_png_bytes(compositor_result.composed_png)
-                    )
-                    L.ok(
-                        f"ColorProfile OK — {color_profile.ink_count} tintas: "
-                        f"{color_profile.pantone_string}"
-                    )
-                    # ── FIX brecha-1: persistir SVG de paleta en storage + DB ──
-                    if color_profile.svg_bytes:
-                        # FIX-DESIGNDIR: guardar palette.svg dentro del directorio del design
-                        cp_svg_fname = f"{design_id}/palette.svg"
-                        cp_svg_path  = _design_dir / "palette.svg"
-                        try:
-                            c.storage.save_bytes(cp_svg_fname, color_profile.svg_bytes, content_type="image/svg+xml")
-                        except AttributeError:
-                            import tempfile as _tf
-                            with _tf.NamedTemporaryFile(delete=False, suffix="_palette.svg") as _f:
-                                _f.write(color_profile.svg_bytes)
-                            c.storage.save_file(_f.name, cp_svg_fname)
-                        # También escribir directamente en disco como fallback
-                        try:
-                            cp_svg_path.write_bytes(color_profile.svg_bytes)
-                        except Exception:
-                            pass
-                        _update_cp = getattr(c.design_repo, "update_result_color_profile", None)
-                        if _update_cp and callable(_update_cp):
-                            _update_cp(design_id, cp_svg_fname, {
-                                "ink_count":     color_profile.ink_count,
-                                "pantone_string": color_profile.pantone_string,
-                                "swatches": [
-                                    {
-                                        "hex":          sw.hex,
-                                        "pantone_name": sw.pantone_code,
-                                        "pantone_code": sw.pantone_code,
-                                        "weight":       sw.weight_pct,
-                                    }
-                                    for sw in color_profile.swatches
-                                ],
-                            })
-                            L.ok(f"ColorProfile SVG persistido → {cp_svg_fname}")
-            except Exception as e_cp:
-                L.warn(f"ColorProfile falló (no crítico): {e_cp}")
-
-        # ── Paso 4-C: NarrativeCopyGenerator — copy editorial ────────────
-        with L.step("narrative_copy"):
-            try:
-                if design.idea:
-                    from core.use_cases.narrative_copy import NarrativeCopyGenerator as _NCGen
-                    _nc_gen = _NCGen(
-                        ollama_url = os.getenv("OLLAMA_LOCAL_URL", "http://ollama:11434"),
-                        model      = os.getenv("OLLAMA_MODEL", "llama3.1:8b"),
-                        use_llm    = True,
-                    )
-                    # BUG-3 FIX: era 3 llamadas find_by_id al mismo libro → 1 sola
-                    book_title = ""
-                    author     = ""
-                    if design.book_id:
-                        _bk_narr = c.book_repo.find_by_id(design.book_id)
-                        if _bk_narr and _bk_narr.analysis:
-                            book_title = _bk_narr.analysis.titulo
-                            author     = _bk_narr.analysis.autor
-                    book_title = book_title or getattr(design.idea, "nombre", "")
-                    narrative = await _nc_gen.generate(
-                        book_title    = book_title,
-                        author        = author,
-                        blueprint     = blueprint,
-                        color_profile = color_profile,
-                        language      = "es",
-                    )
-                    # Guardar narrative en DB si el repo lo soporta
-                    _update_narrative = getattr(c.design_repo, "update_result_narrative", None)
-                    if _update_narrative and callable(_update_narrative):
-                        narrative_dict = {
-                            "headline":     narrative.headline,
-                            "tagline":      narrative.tagline,
-                            "body_copy":    narrative.body_copy,
-                            "pitch_line":   narrative.pitch_line,
-                            "hashtags":     narrative.hashtags,
-                            "generated_by": narrative.generated_by,
-                        }
-                        _update_narrative(design_id, narrative_dict)
-                    L.ok(
-                        f"NarrativeCopy OK ({narrative.generated_by}) — "
-                        f'headline: {narrative.headline!r:.60}'
-                    )
-            except Exception as e_nc:
-                L.warn(f"NarrativeCopy falló (no crítico): {e_nc}")
-
-        # ── Paso 4-D: PrintSVGGenerator — archivo de serigrafía ──────────
-        with L.step("print_svg"):
-            try:
-                if color_profile and compositor_result and compositor_result.print_asset_png:
-                    from core.use_cases.print_svg import PrintSVGGenerator as _SVGGen
-                    _svg_gen = _SVGGen()
-                    _bk2 = c.book_repo.find_by_id(design.book_id) if design.book_id else None
-                    _title_svg  = (_bk2.analysis.titulo if _bk2 and _bk2.analysis else "")
-                    _author_svg = (_bk2.analysis.autor  if _bk2 and _bk2.analysis else "")
-                    svg_result = await asyncio.get_running_loop().run_in_executor(
-                        None,
-                        lambda: _svg_gen.from_print_asset(
-                            png_bytes     = compositor_result.print_asset_png,
-                            color_profile = color_profile,
-                            design_id     = design_id,
-                            book_title    = _title_svg,
-                            author        = _author_svg,
-                        )
-                    )
-                    # FIX-DESIGNDIR: guardar print.svg dentro del directorio del design
-                    print_svg_fname = f"{design_id}/print.svg"
-                    print_svg_path  = _design_dir / "print.svg"
-                    try:
-                        c.storage.save_bytes(
-                            print_svg_fname,
-                            svg_result.svg_bytes,
-                            content_type="image/svg+xml",
-                        )
-                    except Exception:
-                        import tempfile
-                        with tempfile.NamedTemporaryFile(suffix=".svg", delete=False) as tf:
-                            tf.write(svg_result.svg_bytes)
-                            tf_path = tf.name
-                        c.storage.save_file(tf_path, print_svg_fname)
-                    # También escribir directamente en disco como fallback
-                    try:
-                        print_svg_path.write_bytes(svg_result.svg_bytes)
-                    except Exception:
-                        pass
-                    _update_svg = getattr(c.design_repo, "update_result_print_svg", None)
-                    if _update_svg and callable(_update_svg):
-                        _update_svg(
-                            design_id     = design_id,
-                            print_svg_url = print_svg_fname,
-                            ink_layers    = [
-                                {
-                                    "pantone_code": l.pantone_code,
-                                    "hex_color":    l.hex_color,
-                                    "label":        l.label,
-                                    "is_substrate": l.is_substrate,
-                                    "path_count":   l.path_count,
-                                    "coverage_pct": l.coverage_pct,
-                                }
-                                for l in svg_result.ink_layers
-                            ],
-                            has_outlines  = svg_result.has_outlines,
-                            canvas_mm     = svg_result.canvas_mm,
-                        )
-                    L.ok(
-                        f"PrintSVG OK — {svg_result.ink_count} tintas, "
-                        f"{svg_result.path_count} paths → {print_svg_fname}"
-                    )
-            except Exception as e_svg:
-                L.warn(f"PrintSVG falló (no crítico): {e_svg}")
-
-        # ── Paso 4-E: compositor MADWAYS — mockup real sobre prenda ─────
-        with L.step("madways_compositor"):
-            try:
-                c.design_repo.update_status(design_id, DesignStatus.GENERATING, progress=95)
-                L.info("Compositor MADWAYS: generando mockup real sobre prenda...")
-
-                from api.routers.mockup import compose_madways_mockup, TextConfig
-
-                flux_path = _Path(fname) if _Path(fname).is_absolute() else _Path(_outputs_dir) / fname
-
-                if not flux_path.exists():
-                    raise FileNotFoundError(f"Artwork no encontrado: {flux_path}")
-
-                garment_val   = design.garment.value if design.garment else "tshirt"
-                garment_color = getattr(job, "garment_color", None) or "1A1A1A"
-
-                # Texto tipográfico desde el libro
-                book_title_txt = ""
-                author_txt     = ""
-                if design.book_id:
-                    try:
-                        _bk = c.book_repo.find_by_id(design.book_id)
-                        if _bk and _bk.analysis:
-                            book_title_txt = getattr(_bk.analysis, "titulo", "") or ""
-                            author_txt     = getattr(_bk.analysis, "autor",  "") or ""
-                    except Exception:
-                        pass
-
-                text_cfg = TextConfig(
-                    line1    = book_title_txt[:60],
-                    line2    = author_txt[:60],
-                    line3    = "MADWAYS",
-                    position = "back_bottom",
-                )
-
-                # Generar mockup de frente y reverso
-                loop = asyncio.get_running_loop()
-
-                # FIX v58: frente — artwork dominante sin texto. La zona del
-                # frente es 'center_chest' (era "back_center", que NO existe en
-                # PRINT_ZONES: _resolve_position lo disolvía en silencio a
-                # _SIDE_DEFAULT["front"] y el tamaño pedido se perdía).
-                composed_front = await loop.run_in_executor(
-                    None,
-                    lambda: compose_madways_mockup(
-                        design_path=str(front_art_path) if front_art_path else flux_path,
-                        color_hex=garment_color,
-                        garment=garment_val,
-                        position="center_chest",
-                        canvas_size=job.width,
-                        text_cfg=None,  # FIX v58: sin texto en frente — artwork habla solo
-                    )
-                )
-                # FIX v58: reverso — artwork grande + texto editorial con título y autor
-                composed_back = await loop.run_in_executor(
-                    None,
-                    lambda: compose_madways_mockup(
-                        design_path=flux_path,
-                        color_hex=garment_color,
-                        garment=garment_val,
-                        position="full_back",
-                        canvas_size=job.width,
-                        text_cfg=text_cfg,  # FIX v58: texto solo en reverso
-                    )
-                )
-
-                # v58.8: nombres incluyen design_id[:12] para ser identificables
-                # fuera de su directorio y no colisionar en caché del browser.
-                _did_short = design_id[:12]
-                fname_composed      = f"{design_id}/mockup_front_{_did_short}.png"
-                fname_composed_back = f"{design_id}/mockup_back_{_did_short}.png"
-
-                (_design_dir / f"mockup_front_{_did_short}.png").write_bytes(composed_front)
-                (_design_dir / f"mockup_back_{_did_short}.png").write_bytes(composed_back)
-
-                c.design_repo.update_result_back(design_id, image_url_back=fname_composed_back)
-
-                _update_composed = getattr(c.design_repo, "update_result_composed", None)
-                if _update_composed and callable(_update_composed):
-                    _update_composed(
-                        design_id,
-                        composed_url    = fname_composed,
-                        print_asset_url = fname,
-                        layers_applied  = ["garment_template", "artwork", "text_madways", "vignette"],
-                        filters_applied = ["remove_white_bg", "blend_mode", "madways_vignette"],
-                        # F0: el grafo ya emitido por LayerCompositor. Si el
-                        # compositor no corrió (flujo sin madways), el grafo se
-                        # construye igual desde los assets para que el creador
-                        # nunca se quede sin capas que mostrar.
-                        scene = scene_json or _scene_fallback(
-                            design_id, plan_for_meta, graphic_assets
-                        ),
-                    )
-
-                L.ok(
-                    f"Compositor MADWAYS OK — "
-                    f"frente: {fname_composed} | "
-                    f"reverso: {fname_composed_back} | "
-                    f"{len(composed_front)//1024}KB + {len(composed_back)//1024}KB"
-                )
-
-            except Exception as e_back:
-                L.warn(f"Compositor MADWAYS falló (no crítico): {e_back} — continuando sin mockup")
-
-        # ── Paso 4-E.5: versión SIN FONDO (PNG transparente) ─────────────
-        # El render crudo (image_url) es la versión "con fondo" para aprobación;
-        # el asset de impresión sin fondo (print_asset_url) se generaba recién
-        # al aprobar. Ahora se genera acá, tras el compositor, para que desde
-        # la generación existan AMBAS versiones (con y sin fondo).
-        with L.step("version_sin_fondo"):
-            try:
-                from core.use_cases.background_removal import remove_background_ai
-                flux_bytes = flux_path.read_bytes()
-                nobg_bytes = await asyncio.get_running_loop().run_in_executor(
-                    None, lambda: remove_background_ai(flux_bytes)
-                )
-                nobg_fname = f"{design_id}/artwork_nobg_{design_id[:12]}.png"
-                (_design_dir / f"artwork_nobg_{design_id[:12]}.png").write_bytes(nobg_bytes)
-                try:
-                    c.storage.save_bytes(nobg_fname, nobg_bytes, content_type="image/png")
-                except Exception:
-                    pass
-                _update_asset = getattr(c.design_repo, "update_result_print_asset", None)
-                if _update_asset and callable(_update_asset):
-                    _update_asset(design_id, nobg_fname)
-                else:
-                    _cur = c.design_repo.find_by_id(design_id) if hasattr(c.design_repo, "find_by_id") else None
-                    _upd_c = getattr(c.design_repo, "update_result_composed", None)
-                    if _upd_c and callable(_upd_c):
-                        _upd_c(design_id, getattr(_cur, "composed_url", "") or "", nobg_fname)
-                L.ok(f"Versión sin fondo OK — {len(nobg_bytes)//1024}KB → {nobg_fname}")
-            except Exception as e_nobg:
-                L.warn(f"Versión sin fondo falló (no crítico): {e_nobg}")
-
-        # ── Paso 4-F: asegurar estado AWAITING_APPROVAL (fix auditoría) ────
-        # update_result (Paso 3) ya puso AWAITING_APPROVAL/100 tras el render
-        # Flux, pero el paso madways_compositor lo pisa con GENERATING/95 →
-        # el diseño quedaba atascado en "generating" y nunca llegaba a la
-        # pantalla de aprobación del frontend. Restauramos el estado final.
-        _approved_ok = True
-        with L.step("marcar_aprobacion_pendiente"):
-            try:
-                c.design_repo.update_status(design_id, DesignStatus.AWAITING_APPROVAL, progress=100)
-                L.ok(f"Diseño listo para aprobación — status=awaiting_approval (100%)")
-            except Exception as e_aa:
-                L.warn(f"No se pudo marcar aprobación pendiente (no crítico): {e_aa}")
-
-        # ── Paso 4-F.5 (F2): el agente afina la composición EN VIVO ────────
-        # Corre ANTES de cerrar el stream, a propósito: así la persona ve a la
-        # IA ajustando sobre el mismo grafo que tiene delante, no una versión
-        # distinta que aparece recién al recargar. Usa el mismo
-        # MutateSceneUseCase que el arrastre manual —una sola verdad— y cada
-        # ajuste viaja por SSE con su motivo, para que se pueda discutir.
-        # Es best-effort: si el LLM falla o tarda, el diseño ya está listo.
-        _passes = int(getattr(settings, "agent_refine_passes", 0) or 0)
-        if _passes > 0 and scene_json:
-            with L.step("agente_afina_composicion"):
-                _ag_analysis = locals().get("analysis")
-                _notas: list[str] = []
-                for _i in range(_passes):
-                    try:
-                        _cur = await c.mutate_scene.load_scene_async(design_id)
-                        # `_cur` sale de la base: si el jsonb está corrupto puede
-                        # ser una lista y `_cur.get` reventaría con
-                        # AttributeError, que el except de abajo se comería como
-                        # "el LLM falló". Un dato feo se dice como tal.
-                        if not isinstance(_cur, dict) or len(_cur.get("layers") or []) < 2:
-                            if _cur is not None and not isinstance(_cur, dict):
-                                L.warn(f"El diseño {design_id} tiene la escena corrupta; el agente no afina")
-                            break
-                        _deltas = await c.llm.refine_composition(
-                            scene=_cur,
-                            idea=getattr(design, "idea", None),
-                            garment=design.garment.value if getattr(design, "garment", None) else "tshirt",
-                            style=design.style.value if getattr(design, "style", None) else "lineart",
-                            visual_tone=getattr(_ag_analysis, "tono_dominante", "") if _ag_analysis else "",
-                            notas_previas=_notas,
-                        )
-                        if not _deltas:
-                            L.ok(f"Agente pase {_i + 1}: la composición ya está bien — sin cambios")
-                            break
-                        # El lock de escena puede estar tomado por la persona
-                        # arrastrando en ese instante. Se reintenta: abandonar el
-                        # pase entero por eso sería darle la razón a la carrera.
-                        _res = None
-                        for _try in range(3):
-                            try:
-                                _res = await c.mutate_scene.execute_async(
-                                    design_id, _deltas, source="agente")
-                                break
-                            except ConflictError as e_conf:
-                                if _try == 2:
-                                    raise e_conf
-                                await asyncio.sleep(0.2 * (_try + 1))
-                        if _res is None:
-                            continue
-                        # Si no refrescáramos scene_json, el publish de cierre
-                        # (done=True, más abajo) republicaría el grafo viejo y
-                        # el canvas vería los ajustes del agente desaparecer.
-                        if _res.get("scene"):
-                            scene_json = _res["scene"]
-                        _n = len(_res.get("applied") or [])
-                        for _d in _deltas:
-                            if _d.get("reason"):
-                                _notas.append(_d["reason"])
-                        L.ok(f"Agente pase {_i + 1}: {_n} ajuste(s) aplicados en vivo")
-                    except Exception as e_ag:
-                        L.warn(f"Agente pase {_i + 1} falló (no crítico): {e_ag}")
-                        break
-
-        # F1: cerrar el stream en vivo — el canvas deja de escuchar.
-        _publish_live_scene(
-            c, design_id, plan_for_meta, graphic_assets,
-            status="awaiting_approval", done=True, scene=scene_json,
-        )
+        # ── F3: la generación se detiene acá ────────────────────────────
+        # El render crudo ya está guardado y es lo primero que se ve. A partir
+        # de este punto la camiseta la construye la persona con el botón
+        # "Construir camiseta" (JobType.BUILD → handle_build). Antes el mismo
+        # guion seguía ~10 min por el plan, los extras y el mockup sin que la
+        # persona hubiera visto nada: la espera era el problema, no el
+        # trabajo. El forge sigue publicando cada capa en vivo, así que ahora
+        # se ve crecer en vez de esperar a que termine.
+        _design_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            c.design_repo.update_status(design_id, DesignStatus.AWAITING_APPROVAL, progress=100)
+        except Exception as e_st:
+            L.warn(f"No se pudo marcar awaiting_approval tras la imagen: {e_st}")
+        _publish_live_scene(c, design_id, None, [], status="awaiting_approval", done=True)
+        L.ok(f"F3: imagen lista — esperando 'Construir camiseta' (design={design_id})")
 
     except Exception as e:
         L.error(f"ERROR en GENERATE design={design_id}: {type(e).__name__}: {e}", exc=e)
@@ -2229,6 +1657,798 @@ async def handle_generate(job, c) -> None:
                    "contenedor; el watchdog del host lo confirma cada 60 s")
         else:
             L.warn("No se pudo liberar ComfyUI con /free (error)")
+
+
+async def handle_build(job, c) -> None:
+    """F3 Asset Forge — entrada del job BUILD.
+
+    Corre el forge sobre una imagen que YA existe: no regenera el arte crudo.
+    Si algo falla a mitad, se conserva lo que alcanzó a salir (el catch del
+    handler marca error sin borrar la escena ni los assets ya compuestos).
+    """
+    design_id = job.design_id
+    L.phase(f"BUILD — job={job.id} design={design_id}")
+
+    with L.step("validate_design"):
+        design = c.design_repo.find_by_id(design_id)
+        if not design:
+            L.warn(f"Design {design_id} no encontrado en DB — descartando")
+            return
+        L.ok(f"Design encontrado: id={design_id} "
+             f"garment={getattr(design, 'garment', '?')} "
+             f"style={getattr(design, 'style', '?')}")
+        # Sin arte crudo no hay nada que forjar. Se corta ANTES de marcar
+        # 'building': si se marcara después y fallara, el diseño quedaría en un
+        # estado que promete un forjado que nunca empezó, esperando que lo
+        # rescate el sweeper. Mejor no entrar.
+        if not getattr(design, "image_url", ""):
+            raise RuntimeError(
+                f"el diseño {design_id} no tiene image_url — no hay arte crudo "
+                f"para forjar (no debería encolar un BUILD así)"
+            )
+
+    # El API ya lo marcó al encolar; se repite acá porque un job reencolado
+    # desde Redis puede haber pasado por un reinicio del worker en el medio.
+    try:
+        c.design_repo.update_status(design_id, DesignStatus.BUILDING, progress=5)
+    except Exception as e_bs:
+        L.warn(f"No se pudo marcar el diseño como 'en construcción': {e_bs}")
+
+    try:
+        ctx = _load_forge_ctx(c, job, design)
+        await _forge(c, job, design, ctx)
+    except Exception as e_bld:
+        # F3 "dejar lo que llegó": el forge no borra nada. Los pasos internos ya
+        # son best-effort (complement_plan, cada extra, el compositor…), así que
+        # un fallo acá es del esqueleto. Lo que importa es no dejar el diseño
+        # clavado en "generating" —madways_compositor pone GENERATING/95 antes de
+        # morir— y no colgar al canvas esperando frames que no van a llegar.
+        L.error(f"ERROR en BUILD design={design_id}: {type(e_bld).__name__}: {e_bld}",
+                exc=e_bld)
+        _msg = f"Forjado a medias: {type(e_bld).__name__}: {e_bld}"
+        try:
+            # El diseño sigue siendo usable: hay imagen y hay capas. Se devuelve
+            # a awaiting_approval para que el botón vuelva a estar disponible y
+            # un relanzamiento complete lo que falte, en vez de perder el trabajo.
+            if getattr(design, "image_url", ""):
+                c.design_repo.update_status(
+                    design_id, DesignStatus.AWAITING_APPROVAL, progress=100)
+            _upd = getattr(c.design_repo, "update_build_error", None)
+            if _upd and callable(_upd):
+                _upd(design_id, _msg)
+            else:
+                L.warn("update_build_error no disponible — el motivo queda sólo en el log")
+        except Exception as db_err:
+            L.error(f"  Ademas fallo el marcado de error parcial en DB: {db_err}")
+        try:
+            _publish_live_scene(c, design_id, None, [], status="error", done=True)
+        except Exception:
+            pass
+        # El job se marca fallido igual: el job falló, aunque el diseño no.
+        raise
+    finally:
+        try:
+            await c.gpu_state.set_idle()
+        except Exception:
+            pass
+
+@dataclasses.dataclass
+class _ForgeCtx:
+    """Todo lo que el forge necesita para correr, re-derivado desde el design.
+
+    F3: al separar el forge de la generación, el forge deja de depender de
+    variables vivas en handle_generate. Cada campo se recupera de la DB, así
+    que un BUILD se puede encolar en cualquier momento y corre igual — no hace
+    falta que la generación siga caliente en memoria.
+    """
+    design_id:    str
+    hero_fname:   str                 # image_url (el render crudo que ve la persona)
+    negative:     str                 # negative del idea, enriquecido con el blueprint
+    blueprint:    object              # DesignBlueprint re-derivado del análisis del libro
+    analysis:     object              # análisis del libro (lo usa plan_complements y el agente)
+    learned_style: dict               # estilo aprendido (puede ser None)
+    color_directive: str              # directiva de color derivada del estilo
+    prompt:       str                 # prompt refinado+enriquecido (design.prompt_used)
+    outputs_dir:  _Path
+    design_dir:   _Path
+
+
+def _load_forge_ctx(c, job, design) -> "_ForgeCtx":
+    """Re-construye el contexto del forge desde la DB.
+
+    Todo lo que la fase de generación tenía en memoria vive persistido o es
+    derivable: el blueprint sale de build_blueprint(book.analysis) —el mismo
+    camino que usa el enqueue—, el estilo de learned_style_id, y el prompt
+    final en design.prompt_used. Si algo falta, se degrada a vacío en vez de
+    tumbar el trabajo: el forge igual puede pintar el arte solo.
+    """
+    design_id = design.id
+    book   = c.book_repo.find_by_id(design.book_id) if design.book_id else None
+    analysis = getattr(book, "analysis", None) if book else None
+
+    blueprint = None
+    if analysis:
+        try:
+            from core.use_cases.blueprint_integration import build_blueprint
+            blueprint = build_blueprint(analysis)
+        except Exception as e_bp:
+            L.warn(f"F3: no se pudo re-derivar el blueprint ({e_bp}) — el forge sigue sin él")
+
+    learned_style = None
+    if getattr(design, "learned_style_id", None):
+        try:
+            data_dir = _Path(os.getenv("DATA_DIR", "/app/uploads"))
+            from infrastructure.skills import StyleLearnerDB
+            learned_style = StyleLearnerDB(data_dir).get_style(design.learned_style_id)
+            if not learned_style:
+                L.warn(f"F3: estilo aprendido {design.learned_style_id} no está en la DB")
+        except Exception as e_st:
+            L.warn(f"F3: no se pudo cargar el estilo aprendido ({e_st})")
+
+    color_directive = ""
+    if learned_style:
+        try:
+            from core.use_cases.color_directive import build_color_directive
+            color_directive = build_color_directive(learned_style)
+        except Exception as e_cd:
+            L.debug(f"build_color_directive no disponible: {e_cd}")
+
+    negative = getattr(job, "negative", "") or (
+        getattr(design.idea, "negative_prompt", "") if getattr(design, "idea", None) else ""
+    )
+    if blueprint:
+        try:
+            negative = enrich_negative_with_blueprint(negative, blueprint)
+        except Exception:
+            pass
+
+    hero = getattr(design, "image_url", "") or ""
+    outputs_dir = _Path(os.getenv("OUTPUTS_DIR", os.getenv("DATA_DIR", "/app/outputs")))
+    if not hero:
+        raise RuntimeError(
+            f"el diseño {design_id} no tiene image_url — no hay arte crudo para forjar"
+        )
+    return _ForgeCtx(
+        design_id       = design_id,
+        hero_fname      = hero,
+        negative        = negative,
+        blueprint       = blueprint,
+        analysis        = analysis,
+        learned_style   = learned_style,
+        color_directive = color_directive,
+        prompt          = getattr(design, "prompt_used", "") or "",
+        outputs_dir     = outputs_dir,
+        design_dir      = outputs_dir / design_id,
+    )
+
+
+async def _forge(c, job, design, ctx: _ForgeCtx) -> None:
+    """F3 Asset Forge — ComplementPlan → compositor → producción → agente.
+
+    Acá vive todo lo que pasaba después de la imagen: el plan de
+    complementos (que ve el render crudo), el arte de frente, los extras
+    gráficos, el compositor con el SceneGraph, los artefactos de producción
+    (paleta Pantone, print.svg, mockup MADWAYS) y el pase final del agente.
+
+    Cada extra cae como capa nueva en vivo apenas está listo, para que la
+    camiseta se vea tomando forma mientras se forja.
+    """
+    design_id     = ctx.design_id
+    _outputs_dir  = ctx.outputs_dir
+    _design_dir   = ctx.design_dir
+    fname         = ctx.hero_fname
+    negative      = ctx.negative
+    blueprint     = ctx.blueprint
+    analysis      = ctx.analysis
+    learned_style = ctx.learned_style
+    _color_directive = ctx.color_directive
+    prompt        = ctx.prompt
+
+    # ── Paso 4-A.5: ComplementPlan (Fase 2) ──────────────────────────
+    # Va ANTES del compositor: el LLM ve el render ya generado y decide
+    # wordmark / seal / body_copy / estrategia del frente, y el compositor
+    # necesita ese plan para renderizar los complementos como capas. Antes
+    # el plan se calculaba en 4-D.5 (después del compositor), así que los
+    # complementos se planificaban y se descartaban.
+    front_art_path = None
+    plan_for_meta = None
+    # Fase 2B: se declara FUERA del try porque layer_compositor (step 4-A,
+    # fuera de este bloque) lo consume. Antes vivía dentro del try y, si
+    # complement_plan fallaba, el compositor reventaba con
+    # "cannot access free variable 'graphic_assets'".
+    graphic_assets: list[dict] = []
+    with L.step("complement_plan"):
+        try:
+            _did_short_c = design_id[:12]
+            flux_cp_path = _Path(fname) if _Path(fname).is_absolute() else _Path(
+                _outputs_dir, fname
+            )
+            _garment_cp = design.garment.value if design.garment else "tshirt"
+            plan = None
+            if flux_cp_path.exists():
+                plan = await c.llm.plan_complements(
+                    render_image    = flux_cp_path.read_bytes(),
+                    garment         = _garment_cp,
+                    style           = design.style.value,
+                    analysis        = analysis,
+                    idea            = design.idea,
+                    diptych_hint    = blueprint.narrative_diptych.to_prompt_directive()
+                                     if (blueprint and getattr(blueprint, "narrative_diptych", None)) else "",
+                    typography_hint = blueprint.typography.to_prompt_directive()
+                                     if (blueprint and getattr(blueprint, "typography", None)) else "",
+                )
+            plan_for_meta = plan.to_dict() if plan else None
+
+            # Arte independiente del frente según el plan (CROP / GENERATE / fallback)
+            if plan and plan.front_design and plan.front_design.strategy.value != "none":
+                from core.use_cases.front_art import crop_front_art
+
+                if plan.front_design.strategy.value == "generate" and plan.front_design.generate_hint:
+                    try:
+                        # El motivo del frente hereda la directiva de color del
+                        # estilo para no salir de otra paleta (o en gris).
+                        _front_prompt = plan.front_design.generate_hint
+                        if _color_directive:
+                            _front_prompt = f"{_front_prompt} {_color_directive}"
+                        _fname_front = await c.flux.generate(
+                            prompt     = _front_prompt,
+                            negative   = negative,
+                            width      = job.width,
+                            height     = job.height,
+                            design_dir = _design_dir,
+                        )
+                        _front_cand = _Path(_fname_front) if _Path(_fname_front).is_absolute() else _Path(
+                            _outputs_dir, _fname_front
+                        )
+                        if _front_cand.exists():
+                            front_art_path = _front_cand
+                    except Exception as _genf:
+                        L.warn(f"complement_plan: GENERATE falló ({_genf}) — degradando a CROP")
+
+                if not front_art_path:
+                    _front_bytes = await asyncio.get_running_loop().run_in_executor(
+                        None,
+                        lambda: crop_front_art(
+                            flux_bytes = flux_cp_path.read_bytes(),
+                            crop_hint  = plan.front_design.crop_hint or "",
+                        ),
+                    )
+                    front_art_path = _design_dir / f"front_art_{_did_short_c}.png"
+                    front_art_path.write_bytes(_front_bytes)
+                    try:
+                        c.storage.save_bytes(
+                            f"{design_id}/front_art_{_did_short_c}.png",
+                            _front_bytes,
+                            content_type="image/png",
+                        )
+                    except Exception:
+                        pass
+
+            # ── Fase 2B: elementos gráficos extra, cada uno con su
+            # propio lienzo Flux, en la misma paleta que el arte central.
+            if plan and getattr(plan, "graphic_elements", None):
+                for _i, _el in enumerate(plan.graphic_elements[:3], start=1):
+                    try:
+                        # El estilo/paleta se inyecta para que el extra no
+                        # salga de otra paleta (ni en gris).
+                        _el_prompt = _el.prompt
+                        if _color_directive:
+                            _el_prompt = f"{_el_prompt} {_color_directive}"
+                        # Cada extra necesita SU propio archivo: sin name_hint
+                        # el cliente Flux guardaría todas las llamadas en
+                        # artwork_<design_id>.png y este extra terminaría siendo
+                        # una copia del arte central.
+                        _el_prefix = f"graphic_{_i}_{_el.role.value}_raw"
+                        # Aislamiento: el extra se pega ENCIMA del arte, así que
+                        # tiene que llegar como recorte, no como escena. Sin
+                        # esto Flux devuelve un paisaje a sangre y la quitarre
+                        # de fondo por umbral (que asume fondo casi blanco y
+                        # uniforme) no toca nada: el extra queda opaco y se
+                        # pega como un rectángulo sobre la camiseta.
+                        _el_prompt = (
+                            f"{_el_prompt}. {_ISOLATED_SUBJECT}, "
+                            "filling the frame, flat cutout, no background context"
+                        )
+                        _el_negative = (
+                            f"{negative}, scenery, landscape, environment, "
+                            "background context, ground, floor, table surface, "
+                            "cast shadow, drop shadow, vignette, border frame"
+                        )
+                        _fname_el = await c.flux.generate(
+                            prompt      = _el_prompt,
+                            negative    = _el_negative,
+                            width       = job.width,
+                            height      = job.height,
+                            design_dir  = _design_dir,
+                            name_hint   = _el_prefix,
+                            target_size = _FORGE_EXTRAS_SIZE,
+                        )
+                        _el_cand = _Path(_fname_el) if _Path(_fname_el).is_absolute() else _Path(
+                            _outputs_dir, _fname_el
+                        )
+                        if not _el_cand.exists():
+                            continue
+                        # Sin fondo: los extras se pegan sobre el arte, no
+                        # deben traer su propio rectángulo blanco.
+                        from core.use_cases.background_removal import remove_background_ai
+                        _el_bytes = await asyncio.get_running_loop().run_in_executor(
+                            None, lambda _b=_el_cand.read_bytes(): remove_background_ai(_b),
+                        )
+                        _el_name = f"graphic_{_i}_{_el.role.value}_{_did_short_c}.png"
+                        _el_path = _design_dir / _el_name
+                        _el_path.write_bytes(_el_bytes)
+                        try:
+                            c.storage.save_bytes(
+                                f"{design_id}/{_el_name}", _el_bytes, content_type="image/png",
+                            )
+                        except Exception:
+                            pass
+                        graphic_assets.append({
+                            "role": _el.role.value, "side": _el.side.value,
+                            "scale": _el.scale, "path": str(_el_path),
+                            "filename": _el_name, "caption": _el.caption,
+                        })
+                        # F1: cada extra nuevo aparece en vivo en el canvas.
+                        _publish_live_scene(c, design_id, plan_for_meta, graphic_assets)
+                    except Exception as _ele:
+                        L.warn(f"graphic_elements[{_i}] ({_el.role.value}) falló: {_ele}")
+
+            _update_cp = getattr(c.design_repo, "update_result_complement", None)
+            if _update_cp and callable(_update_cp):
+                _update_cp(
+                    design_id,
+                    plan_for_meta or {},
+                    f"{design_id}/front_art_{_did_short_c}.png" if front_art_path else "",
+                )
+            L.ok(
+                f"ComplementPlan OK — front_strategy="
+                f"{plan.front_design.strategy.value if plan and plan.front_design else 'none'} "
+                f"front_art={'yes' if front_art_path else 'no'} "
+                f"wordmark={bool(plan and plan.wordmark and plan.wordmark.text)} "
+                f"seal={bool(plan and plan.seal and plan.seal.text)} "
+                f"copy={bool(plan and plan.body_copy)} "
+                f"graphics={len(graphic_assets)}"
+            )
+            if graphic_assets:
+                for _ga in graphic_assets:
+                    L.info(
+                        f"  ↳ graphic {_ga['role']} ({_ga['side']}, "
+                        f"scale={_ga['scale']:.2f}) → {_ga['filename']}"
+                    )
+            # F1: el plan (texto) ya está decidido → mostrarlo en vivo aunque
+            # no haya extras gráficos.
+            _publish_live_scene(c, design_id, plan_for_meta, graphic_assets)
+        except Exception as e_cp2:
+            L.warn(f"complement_plan falló (no crítico) — reverso usa arte completo: {e_cp2}")
+            L.warn(f"complement_plan traceback:\n{traceback.format_exc()}")
+
+    # ── Paso 4-A: LayerCompositor — 4 capas + filtros de producción ───
+    compositor_result = None
+    scene_json: Optional[dict] = None
+    with L.step("layer_compositor"):
+        try:
+            # FIX BUG-NEW-15: LayerCompositor ya importado en el módulo (línea 41), no reimportar aquí
+            _compositor = _LayerCompositor()
+            # fname es la ruta relativa; construir path absoluto desde _design_dir
+            flux_path = _Path(fname) if _Path(fname).is_absolute() else _Path(
+                _outputs_dir, fname
+            )
+            if flux_path.exists():
+                compositor_result = await asyncio.get_running_loop().run_in_executor(
+                    None,
+                    lambda: _compositor.compose(
+                        flux_image_path       = flux_path,
+                        blueprint             = blueprint,
+                        target_size           = job.width,
+                        generate_print_asset  = True,
+                        learned_style         = learned_style,
+                        complement_plan       = plan_for_meta,
+                        graphic_assets        = graphic_assets,
+                        side                  = "back",
+                    )
+                )
+                L.ok(
+                    f"LayerCompositor OK — capas: {compositor_result.layers_applied} "
+                    f"filtros: {compositor_result.filters_applied}"
+                )
+                # F0: el grafo del diseño viaja a la DB dentro de
+                # compositor_meta. Es lo que va a leer el creador para
+                # mostrar las capas y lo que la IA va a mutar en vivo.
+                if compositor_result.scene_json:
+                    scene_json = compositor_result.scene_json
+                    L.ok(
+                        f"SceneGraph emitido — {len(scene_json.get('layers', []))} "
+                        f"capas listas para el creador"
+                    )
+                    # F1: el grafo definitivo del compositor reemplaza al
+                    # parcial en el canvas en vivo.
+                    _publish_live_scene(
+                        c, design_id, plan_for_meta, graphic_assets,
+                        status="generating", scene=scene_json,
+                    )
+            else:
+                L.warn(f"LayerCompositor: archivo no encontrado en {flux_path} (no crítico)")
+        except Exception as e_comp:
+            L.warn(f"LayerCompositor falló (no crítico): {e_comp}")
+            L.warn(f"layer_compositor traceback:\n{traceback.format_exc()}")
+
+    # ── Paso 4-B: ColorProfileGenerator — Pantone TPX ────────────────
+    color_profile = None
+    with L.step("color_profile"):
+        try:
+            if compositor_result and compositor_result.composed_png:
+                from core.use_cases.color_profile import ColorProfileGenerator as _CPGen
+                _cp_gen = _CPGen(n_colors=5)
+                color_profile = await asyncio.get_running_loop().run_in_executor(
+                    None,
+                    lambda: _cp_gen.from_png_bytes(compositor_result.composed_png)
+                )
+                L.ok(
+                    f"ColorProfile OK — {color_profile.ink_count} tintas: "
+                    f"{color_profile.pantone_string}"
+                )
+                # ── FIX brecha-1: persistir SVG de paleta en storage + DB ──
+                if color_profile.svg_bytes:
+                    # FIX-DESIGNDIR: guardar palette.svg dentro del directorio del design
+                    cp_svg_fname = f"{design_id}/palette.svg"
+                    cp_svg_path  = _design_dir / "palette.svg"
+                    try:
+                        c.storage.save_bytes(cp_svg_fname, color_profile.svg_bytes, content_type="image/svg+xml")
+                    except AttributeError:
+                        import tempfile as _tf
+                        with _tf.NamedTemporaryFile(delete=False, suffix="_palette.svg") as _f:
+                            _f.write(color_profile.svg_bytes)
+                        c.storage.save_file(_f.name, cp_svg_fname)
+                    # También escribir directamente en disco como fallback
+                    try:
+                        cp_svg_path.write_bytes(color_profile.svg_bytes)
+                    except Exception:
+                        pass
+                    _update_cp = getattr(c.design_repo, "update_result_color_profile", None)
+                    if _update_cp and callable(_update_cp):
+                        _update_cp(design_id, cp_svg_fname, {
+                            "ink_count":     color_profile.ink_count,
+                            "pantone_string": color_profile.pantone_string,
+                            "swatches": [
+                                {
+                                    "hex":          sw.hex,
+                                    "pantone_name": sw.pantone_code,
+                                    "pantone_code": sw.pantone_code,
+                                    "weight":       sw.weight_pct,
+                                }
+                                for sw in color_profile.swatches
+                            ],
+                        })
+                        L.ok(f"ColorProfile SVG persistido → {cp_svg_fname}")
+        except Exception as e_cp:
+            L.warn(f"ColorProfile falló (no crítico): {e_cp}")
+
+    # ── Paso 4-C: NarrativeCopyGenerator — copy editorial ────────────
+    with L.step("narrative_copy"):
+        try:
+            if design.idea:
+                from core.use_cases.narrative_copy import NarrativeCopyGenerator as _NCGen
+                _nc_gen = _NCGen(
+                    ollama_url = os.getenv("OLLAMA_LOCAL_URL", "http://ollama:11434"),
+                    model      = os.getenv("OLLAMA_MODEL", "llama3.1:8b"),
+                    use_llm    = True,
+                )
+                # BUG-3 FIX: era 3 llamadas find_by_id al mismo libro → 1 sola
+                book_title = ""
+                author     = ""
+                if design.book_id:
+                    _bk_narr = c.book_repo.find_by_id(design.book_id)
+                    if _bk_narr and _bk_narr.analysis:
+                        book_title = _bk_narr.analysis.titulo
+                        author     = _bk_narr.analysis.autor
+                book_title = book_title or getattr(design.idea, "nombre", "")
+                narrative = await _nc_gen.generate(
+                    book_title    = book_title,
+                    author        = author,
+                    blueprint     = blueprint,
+                    color_profile = color_profile,
+                    language      = "es",
+                )
+                # Guardar narrative en DB si el repo lo soporta
+                _update_narrative = getattr(c.design_repo, "update_result_narrative", None)
+                if _update_narrative and callable(_update_narrative):
+                    narrative_dict = {
+                        "headline":     narrative.headline,
+                        "tagline":      narrative.tagline,
+                        "body_copy":    narrative.body_copy,
+                        "pitch_line":   narrative.pitch_line,
+                        "hashtags":     narrative.hashtags,
+                        "generated_by": narrative.generated_by,
+                    }
+                    _update_narrative(design_id, narrative_dict)
+                L.ok(
+                    f"NarrativeCopy OK ({narrative.generated_by}) — "
+                    f'headline: {narrative.headline!r:.60}'
+                )
+        except Exception as e_nc:
+            L.warn(f"NarrativeCopy falló (no crítico): {e_nc}")
+
+    # ── Paso 4-D: PrintSVGGenerator — archivo de serigrafía ──────────
+    with L.step("print_svg"):
+        try:
+            if color_profile and compositor_result and compositor_result.print_asset_png:
+                from core.use_cases.print_svg import PrintSVGGenerator as _SVGGen
+                _svg_gen = _SVGGen()
+                _bk2 = c.book_repo.find_by_id(design.book_id) if design.book_id else None
+                _title_svg  = (_bk2.analysis.titulo if _bk2 and _bk2.analysis else "")
+                _author_svg = (_bk2.analysis.autor  if _bk2 and _bk2.analysis else "")
+                svg_result = await asyncio.get_running_loop().run_in_executor(
+                    None,
+                    lambda: _svg_gen.from_print_asset(
+                        png_bytes     = compositor_result.print_asset_png,
+                        color_profile = color_profile,
+                        design_id     = design_id,
+                        book_title    = _title_svg,
+                        author        = _author_svg,
+                    )
+                )
+                # FIX-DESIGNDIR: guardar print.svg dentro del directorio del design
+                print_svg_fname = f"{design_id}/print.svg"
+                print_svg_path  = _design_dir / "print.svg"
+                try:
+                    c.storage.save_bytes(
+                        print_svg_fname,
+                        svg_result.svg_bytes,
+                        content_type="image/svg+xml",
+                    )
+                except Exception:
+                    import tempfile
+                    with tempfile.NamedTemporaryFile(suffix=".svg", delete=False) as tf:
+                        tf.write(svg_result.svg_bytes)
+                        tf_path = tf.name
+                    c.storage.save_file(tf_path, print_svg_fname)
+                # También escribir directamente en disco como fallback
+                try:
+                    print_svg_path.write_bytes(svg_result.svg_bytes)
+                except Exception:
+                    pass
+                _update_svg = getattr(c.design_repo, "update_result_print_svg", None)
+                if _update_svg and callable(_update_svg):
+                    _update_svg(
+                        design_id     = design_id,
+                        print_svg_url = print_svg_fname,
+                        ink_layers    = [
+                            {
+                                "pantone_code": l.pantone_code,
+                                "hex_color":    l.hex_color,
+                                "label":        l.label,
+                                "is_substrate": l.is_substrate,
+                                "path_count":   l.path_count,
+                                "coverage_pct": l.coverage_pct,
+                            }
+                            for l in svg_result.ink_layers
+                        ],
+                        has_outlines  = svg_result.has_outlines,
+                        canvas_mm     = svg_result.canvas_mm,
+                    )
+                L.ok(
+                    f"PrintSVG OK — {svg_result.ink_count} tintas, "
+                    f"{svg_result.path_count} paths → {print_svg_fname}"
+                )
+        except Exception as e_svg:
+            L.warn(f"PrintSVG falló (no crítico): {e_svg}")
+
+    # ── Paso 4-E: compositor MADWAYS — mockup real sobre prenda ─────
+    with L.step("madways_compositor"):
+        try:
+            c.design_repo.update_status(design_id, DesignStatus.GENERATING, progress=95)
+            L.info("Compositor MADWAYS: generando mockup real sobre prenda...")
+
+            from api.routers.mockup import compose_madways_mockup, TextConfig
+
+            flux_path = _Path(fname) if _Path(fname).is_absolute() else _Path(_outputs_dir) / fname
+
+            if not flux_path.exists():
+                raise FileNotFoundError(f"Artwork no encontrado: {flux_path}")
+
+            garment_val   = design.garment.value if design.garment else "tshirt"
+            garment_color = getattr(job, "garment_color", None) or "1A1A1A"
+
+            # Texto tipográfico desde el libro
+            book_title_txt = ""
+            author_txt     = ""
+            if design.book_id:
+                try:
+                    _bk = c.book_repo.find_by_id(design.book_id)
+                    if _bk and _bk.analysis:
+                        book_title_txt = getattr(_bk.analysis, "titulo", "") or ""
+                        author_txt     = getattr(_bk.analysis, "autor",  "") or ""
+                except Exception:
+                    pass
+
+            text_cfg = TextConfig(
+                line1    = book_title_txt[:60],
+                line2    = author_txt[:60],
+                line3    = "MADWAYS",
+                position = "back_bottom",
+            )
+
+            # Generar mockup de frente y reverso
+            loop = asyncio.get_running_loop()
+
+            # FIX v58: frente — artwork dominante sin texto. La zona del
+            # frente es 'center_chest' (era "back_center", que NO existe en
+            # PRINT_ZONES: _resolve_position lo disolvía en silencio a
+            # _SIDE_DEFAULT["front"] y el tamaño pedido se perdía).
+            composed_front = await loop.run_in_executor(
+                None,
+                lambda: compose_madways_mockup(
+                    design_path=str(front_art_path) if front_art_path else flux_path,
+                    color_hex=garment_color,
+                    garment=garment_val,
+                    position="center_chest",
+                    canvas_size=job.width,
+                    text_cfg=None,  # FIX v58: sin texto en frente — artwork habla solo
+                )
+            )
+            # FIX v58: reverso — artwork grande + texto editorial con título y autor
+            composed_back = await loop.run_in_executor(
+                None,
+                lambda: compose_madways_mockup(
+                    design_path=flux_path,
+                    color_hex=garment_color,
+                    garment=garment_val,
+                    position="full_back",
+                    canvas_size=job.width,
+                    text_cfg=text_cfg,  # FIX v58: texto solo en reverso
+                )
+            )
+
+            # v58.8: nombres incluyen design_id[:12] para ser identificables
+            # fuera de su directorio y no colisionar en caché del browser.
+            _did_short = design_id[:12]
+            fname_composed      = f"{design_id}/mockup_front_{_did_short}.png"
+            fname_composed_back = f"{design_id}/mockup_back_{_did_short}.png"
+
+            (_design_dir / f"mockup_front_{_did_short}.png").write_bytes(composed_front)
+            (_design_dir / f"mockup_back_{_did_short}.png").write_bytes(composed_back)
+
+            c.design_repo.update_result_back(design_id, image_url_back=fname_composed_back)
+
+            _update_composed = getattr(c.design_repo, "update_result_composed", None)
+            if _update_composed and callable(_update_composed):
+                _update_composed(
+                    design_id,
+                    composed_url    = fname_composed,
+                    print_asset_url = fname,
+                    layers_applied  = ["garment_template", "artwork", "text_madways", "vignette"],
+                    filters_applied = ["remove_white_bg", "blend_mode", "madways_vignette"],
+                    # F0: el grafo ya emitido por LayerCompositor. Si el
+                    # compositor no corrió (flujo sin madways), el grafo se
+                    # construye igual desde los assets para que el creador
+                    # nunca se quede sin capas que mostrar.
+                    scene = scene_json or _scene_fallback(
+                        design_id, plan_for_meta, graphic_assets
+                    ),
+                )
+
+            L.ok(
+                f"Compositor MADWAYS OK — "
+                f"frente: {fname_composed} | "
+                f"reverso: {fname_composed_back} | "
+                f"{len(composed_front)//1024}KB + {len(composed_back)//1024}KB"
+            )
+
+        except Exception as e_back:
+            L.warn(f"Compositor MADWAYS falló (no crítico): {e_back} — continuando sin mockup")
+
+    # ── Paso 4-E.5: versión SIN FONDO (PNG transparente) ─────────────
+    # El render crudo (image_url) es la versión "con fondo" para aprobación;
+    # el asset de impresión sin fondo (print_asset_url) se generaba recién
+    # al aprobar. Ahora se genera acá, tras el compositor, para que desde
+    # la generación existan AMBAS versiones (con y sin fondo).
+    with L.step("version_sin_fondo"):
+        try:
+            from core.use_cases.background_removal import remove_background_ai
+            flux_bytes = flux_path.read_bytes()
+            nobg_bytes = await asyncio.get_running_loop().run_in_executor(
+                None, lambda: remove_background_ai(flux_bytes)
+            )
+            nobg_fname = f"{design_id}/artwork_nobg_{design_id[:12]}.png"
+            (_design_dir / f"artwork_nobg_{design_id[:12]}.png").write_bytes(nobg_bytes)
+            try:
+                c.storage.save_bytes(nobg_fname, nobg_bytes, content_type="image/png")
+            except Exception:
+                pass
+            _update_asset = getattr(c.design_repo, "update_result_print_asset", None)
+            if _update_asset and callable(_update_asset):
+                _update_asset(design_id, nobg_fname)
+            else:
+                _cur = c.design_repo.find_by_id(design_id) if hasattr(c.design_repo, "find_by_id") else None
+                _upd_c = getattr(c.design_repo, "update_result_composed", None)
+                if _upd_c and callable(_upd_c):
+                    _upd_c(design_id, getattr(_cur, "composed_url", "") or "", nobg_fname)
+            L.ok(f"Versión sin fondo OK — {len(nobg_bytes)//1024}KB → {nobg_fname}")
+        except Exception as e_nobg:
+            L.warn(f"Versión sin fondo falló (no crítico): {e_nobg}")
+
+    # ── Paso 4-F: asegurar estado AWAITING_APPROVAL (fix auditoría) ────
+    # update_result (Paso 3) ya puso AWAITING_APPROVAL/100 tras el render
+    # Flux, pero el paso madways_compositor lo pisa con GENERATING/95 →
+    # el diseño quedaba atascado en "generating" y nunca llegaba a la
+    # pantalla de aprobación del frontend. Restauramos el estado final.
+    _approved_ok = True
+    with L.step("marcar_aprobacion_pendiente"):
+        try:
+            c.design_repo.update_status(design_id, DesignStatus.AWAITING_APPROVAL, progress=100)
+            L.ok(f"Diseño listo para aprobación — status=awaiting_approval (100%)")
+        except Exception as e_aa:
+            L.warn(f"No se pudo marcar aprobación pendiente (no crítico): {e_aa}")
+
+    # ── Paso 4-F.5 (F2): el agente afina la composición EN VIVO ────────
+    # Corre ANTES de cerrar el stream, a propósito: así la persona ve a la
+    # IA ajustando sobre el mismo grafo que tiene delante, no una versión
+    # distinta que aparece recién al recargar. Usa el mismo
+    # MutateSceneUseCase que el arrastre manual —una sola verdad— y cada
+    # ajuste viaja por SSE con su motivo, para que se pueda discutir.
+    # Es best-effort: si el LLM falla o tarda, el diseño ya está listo.
+    _passes = int(getattr(settings, "agent_refine_passes", 0) or 0)
+    if _passes > 0 and scene_json:
+        with L.step("agente_afina_composicion"):
+            _ag_analysis = locals().get("analysis")
+            _notas: list[str] = []
+            for _i in range(_passes):
+                try:
+                    _cur = await c.mutate_scene.load_scene_async(design_id)
+                    # `_cur` sale de la base: si el jsonb está corrupto puede
+                    # ser una lista y `_cur.get` reventaría con
+                    # AttributeError, que el except de abajo se comería como
+                    # "el LLM falló". Un dato feo se dice como tal.
+                    if not isinstance(_cur, dict) or len(_cur.get("layers") or []) < 2:
+                        if _cur is not None and not isinstance(_cur, dict):
+                            L.warn(f"El diseño {design_id} tiene la escena corrupta; el agente no afina")
+                        break
+                    _deltas = await c.llm.refine_composition(
+                        scene=_cur,
+                        idea=getattr(design, "idea", None),
+                        garment=design.garment.value if getattr(design, "garment", None) else "tshirt",
+                        style=design.style.value if getattr(design, "style", None) else "lineart",
+                        visual_tone=getattr(_ag_analysis, "tono_dominante", "") if _ag_analysis else "",
+                        notas_previas=_notas,
+                    )
+                    if not _deltas:
+                        L.ok(f"Agente pase {_i + 1}: la composición ya está bien — sin cambios")
+                        break
+                    # El lock de escena puede estar tomado por la persona
+                    # arrastrando en ese instante. Se reintenta: abandonar el
+                    # pase entero por eso sería darle la razón a la carrera.
+                    _res = None
+                    for _try in range(3):
+                        try:
+                            _res = await c.mutate_scene.execute_async(
+                                design_id, _deltas, source="agente")
+                            break
+                        except ConflictError as e_conf:
+                            if _try == 2:
+                                raise e_conf
+                            await asyncio.sleep(0.2 * (_try + 1))
+                    if _res is None:
+                        continue
+                    # Si no refrescáramos scene_json, el publish de cierre
+                    # (done=True, más abajo) republicaría el grafo viejo y
+                    # el canvas vería los ajustes del agente desaparecer.
+                    if _res.get("scene"):
+                        scene_json = _res["scene"]
+                    _n = len(_res.get("applied") or [])
+                    for _d in _deltas:
+                        if _d.get("reason"):
+                            _notas.append(_d["reason"])
+                    L.ok(f"Agente pase {_i + 1}: {_n} ajuste(s) aplicados en vivo")
+                except Exception as e_ag:
+                    L.warn(f"Agente pase {_i + 1} falló (no crítico): {e_ag}")
+                    break
+
+    # F1: cerrar el stream en vivo — el canvas deja de escuchar.
+    _publish_live_scene(
+        c, design_id, plan_for_meta, graphic_assets,
+        status="awaiting_approval", done=True, scene=scene_json,
+    )
+
 
 
 async def _comfyui_free_memory() -> bool:
@@ -2456,19 +2676,42 @@ async def _recover_stuck_designs(c, r) -> int:
             if did in active_dids:
                 continue
             try:
-                c.design_repo.update_status(did, DesignStatus.ERROR)
-                c.live_scene.publish(did, None, status="error", done=True, notes=[{
-                    "source": "sistema",
-                    "op": "design_stuck",
-                    "layer": "",
-                    "reason": "El render se interrumpió (el worker se reinició). "
-                              "Podés regenerarlo.",
-                }])
+                # F3: un diseño atascado.forjándose conserva la imagen y las
+                # capas que salieron, así que no se tira a la basura: vuelve a
+                # "listo para construir" y el botón retoma lo que falte. Sólo se
+                # marca ERROR cuando no hay ni arte crudo que salvar.
+                _has_art = False
+                _was_building = False
+                try:
+                    _d = c.design_repo.find_by_id(did)
+                    _has_art = bool(getattr(_d, "image_url", ""))
+                    _was_building = getattr(_d, "status", None) == DesignStatus.BUILDING
+                except Exception:
+                    pass
+                if _has_art and _was_building:
+                    c.design_repo.update_status(did, DesignStatus.AWAITING_APPROVAL, progress=100)
+                    c.live_scene.publish(did, None, status="awaiting_approval", done=True, notes=[{
+                        "source": "sistema",
+                        "op":     "design_stuck",
+                        "layer":  "",
+                        "reason": "El forjado se interrumpió (el worker se reinició). "
+                                  "Podés volver a construir la camiseta: conserva lo "
+                                  "que ya salió.",
+                    }])
+                else:
+                    c.design_repo.update_status(did, DesignStatus.ERROR)
+                    c.live_scene.publish(did, None, status="error", done=True, notes=[{
+                        "source": "sistema",
+                        "op":     "design_stuck",
+                        "layer":  "",
+                        "reason": "El render se interrumpió (el worker se reinició). "
+                                  "Podés regenerarlo.",
+                    }])
             except Exception as e:
                 L.warn(f"  No se pudo marcar el design {did} como fallido: {e}")
                 continue
             recovered += 1
-            L.warn(f"  Design huérfano marcado como fallido: {did}")
+            L.warn(f"  Design huérfano recuperado: {did}")
     except Exception as e:
         L.warn(f"Rescate de designs atascados: no se pudo verificar — {e}")
     return recovered
@@ -2782,6 +3025,19 @@ async def main():
             elif job.type == JobType.GENERATE:
                 try:
                     await handle_generate(job, c)
+                    jobs_done += 1
+                    await c.job_repo.update_job_status(job.id, "done", ttl_seconds=86400)
+                except Exception as e:
+                    jobs_failed += 1
+                    await c.job_repo.update_job_error(job.id, str(e))
+            elif job.type == JobType.BUILD:
+                # F3 Asset Forge. A diferencia de GENERATE, un fallo acá NO
+                # invalida el trabajo ya hecho: la imagen existe y las capas que
+                # salieron bien siguen en la escena. handle_build reporta el
+                # error en el diseño sin borrar nada, así que relanzar el forge
+                # completa lo que faltaba en vez de arrancar de cero.
+                try:
+                    await handle_build(job, c)
                     jobs_done += 1
                     await c.job_repo.update_job_status(job.id, "done", ttl_seconds=86400)
                 except Exception as e:

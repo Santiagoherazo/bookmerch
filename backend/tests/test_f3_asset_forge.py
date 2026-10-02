@@ -1,0 +1,613 @@
+"""Regresiones de F3 — Asset Forge (botón "Construir camiseta").
+
+F3 partió el guion de generación en dos: GENERATE se detiene en la imagen cruda
+y BUILD la convierte en camiseta. El motivo fue concreto: antes la persona
+esperaba ~10 minutos mirando una pantalla vacía, porque el plan de complementos
+y los extras arrancaban después del render sin que nadie los hubiera pedido.
+
+Cada test acá cubre una forma en que ese split puede romperse de nuevo:
+
+  · el forge vuelve a colarse dentro de la generación (la espera regresa),
+  · el forge deja de poder re-derivar lo que antes vivía en memoria,
+  · un fallo a mitad tira trabajo que YA se hizo,
+  · el job nuevo no viaja bien por la cola de Redis,
+  · "building" se confunde con un estado terminal y la UI se queda esperando.
+
+Los fakes son mínimos a propósito: lo que se prueba es el pegamento entre
+etapas, no Flux ni el compositor (para eso está el resto de la suite).
+"""
+from __future__ import annotations
+
+import asyncio
+import re
+import sys
+import os
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from core.domain.entities import DesignStatus, GpuJob, JobType
+from infrastructure.redis import _dict_to_job, _job_to_dict
+from worker import gpu_worker as W
+
+
+# ══════════════════════════════════════════════════════════════════════════
+#  Fakes
+# ══════════════════════════════════════════════════════════════════════════
+
+DID = "f3f3f3f3f3f3-f3f3-f3f3-f3f3-f3f3f3f3f3f3"
+
+
+class FakeAnalysis:
+    def __init__(self, tono="acotado"):
+        self.tono_dominante = tono
+
+
+class FakeBook:
+    def __init__(self, analysis=None):
+        self.analysis = analysis
+
+
+class FakeIdea:
+    def __init__(self, negative="blurry, watermark"):
+        self.negative_prompt = negative
+
+
+class FakeDesign:
+    """Design mínimo con los atributos que _load_forge_ctx y handle_build tocan."""
+
+    def __init__(self, image_url="artwork_abc.png", idea=None, book_id="bk-1",
+                 learned_style_id=None, status=DesignStatus.AWAITING_APPROVAL):
+        self.id = DID
+        self.book_id = book_id
+        self.image_url = image_url
+        self.prompt_used = "prompt refinado y enriquecido"
+        self.idea = FakeIdea() if idea is None else idea
+        self.learned_style_id = learned_style_id
+        self.status = status
+        self.error = None
+
+
+class FakeBookRepo:
+    def __init__(self, book=None):
+        self._book = book
+        self.asked: list[str] = []
+
+    def find_by_id(self, book_id):
+        self.asked.append(book_id)
+        return self._book
+
+
+class FakeDesignRepo:
+    def __init__(self, design):
+        self._design = design
+        self.status_calls: list[tuple[str, object, int | None]] = []
+        self.build_errors: list[tuple[str, str]] = []
+
+    def find_by_id(self, design_id):
+        return self._design
+
+    def update_status(self, design_id, status, progress=None):
+        self.status_calls.append((design_id, status, progress))
+
+    def update_build_error(self, design_id, error):
+        self.build_errors.append((design_id, error))
+
+
+class FakeLiveScene:
+    def __init__(self):
+        self.published: list[dict] = []
+
+    def publish(self, design_id, scene, status="", done=False, notes=None):
+        self.published.append({"design_id": design_id, "status": status, "done": done})
+
+
+class FakeGpuState:
+    def __init__(self):
+        self.idle_calls = 0
+
+    async def set_idle(self):
+        self.idle_calls += 1
+
+
+def _container(design, book=None):
+    class C:
+        pass
+    c = C()
+    c.design_repo = FakeDesignRepo(design)
+    c.book_repo   = FakeBookRepo(book)
+    c.live_scene  = FakeLiveScene()
+    c.gpu_state   = FakeGpuState()
+    return c
+
+
+# El backend no usa pytest-asyncio: los tests corren el async a mano, como el
+# resto de la suite. NI asyncio.run() NI TestClient, porque los dos cierran el
+# loop del hilo principal al terminar, y los tests que corren después llaman a
+# asyncio.get_event_loop() esperando uno (5 de f4_teacher caían justo por esto).
+# Misma convención y mismo motivo que en test_chaos_robustness.py.
+def _correr(coro):
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    try:
+        return loop.run_until_complete(coro)
+    finally:
+        loop.close()
+        asyncio.set_event_loop(asyncio.new_event_loop())  # deja uno vivo y vacío
+
+
+def _job():
+    return GpuJob(id="job-1", type=JobType.BUILD, design_id=DID, book_id="bk-1",
+                  prompt="p", negative="blurry, watermark", width=1024, height=1024)
+
+
+# ══════════════════════════════════════════════════════════════════════════
+#  El split: la generación no vuelve a forjar
+# ══════════════════════════════════════════════════════════════════════════
+
+def _pasos_de(segmento: str) -> list[str]:
+    """Los nombres de los pasos del pipeline que aparecen en el segmento.
+
+    Se buscan los `L.step("...")`, no el texto suelto: un comentario que nombra
+    'layer_compositor' no es una etapa, y un test que lo confunda da un falso
+    "todo bien" sobre una arquitectura que en realidad se movió.
+    """
+    return re.findall(r'L\.step\(\s*"([^"]+)"', segmento)
+
+
+def test_generate_no_contiene_el_forge():
+    """Si esto falla, la espera de ~10 min volvió a ser automática.
+
+    Es un test de fuente a propósito: la falla que vigila no es un valor sino
+    una ARQUITECTURA. Comprobar el comportamiento exigiría correr Flux entero,
+    y lo que importa es que las etapas del forge no estén dentro del handler de
+    generación, sin importar qué hagan adentro.
+    """
+    src = Path(W.__file__).read_text()
+    gen = src.split("async def handle_generate", 1)[1].split("async def handle_build", 1)[0]
+    pasos = _pasos_de(gen)
+    for etapa in ("complement_plan", "layer_compositor", "madways_compositor",
+                  "print_svg", "color_profile", "narrative_copy"):
+        assert etapa not in pasos, f"el forge ({etapa}) volvió a GENERATE"
+    # Y lo que SÍ tiene que estar: pintar y guardar el arte.
+    assert "generate_image_flux" in pasos
+    assert "save_design_result" in pasos
+
+
+def test_el_forge_vive_en_una_funcion_propia():
+    src = Path(W.__file__).read_text()
+    forge = src.split("async def _forge", 1)[1].split("async def _comfyui_free_memory", 1)[0]
+    pasos = _pasos_de(forge)
+    for etapa in ("complement_plan", "layer_compositor", "madways_compositor"):
+        assert etapa in pasos, f"el forge perdió {etapa}"
+    # El orden importa y no es arbitrario: el plan tiene que ver el render ya
+    # generado para decidir qué complemento va, y el compositor necesita ese
+    # plan para pintar las capas. Invertirlo deja el plan descartado.
+    assert pasos.index("complement_plan") < pasos.index("layer_compositor")
+    assert pasos.index("layer_compositor") < pasos.index("madways_compositor")
+
+
+def test_generar_ya_no_cambia_el_estado_a_error_por_un_extra():
+    """Un extra que falla nunca debe tumbar la generación.
+
+    El héroe ya está en disco y en la fila; el extra es decoración. Antes el
+    foreach ya lo tragaba, y lo sigue haciendo — pero el test fija el contrato
+    porque es la razón por la que el forge se puede lanzar suelto.
+    """
+    src = Path(W.__file__).read_text()
+    assert 'L.warn(f"graphic_elements[{_i}] ({_el.role.value}) falló' in src
+
+
+# ══════════════════════════════════════════════════════════════════════════
+#  El forge se re-deriva solo
+# ══════════════════════════════════════════════════════════════════════════
+
+def test_ctx_se_deriva_de_la_db(tmp_path, monkeypatch):
+    """Nada de lo que el forge necesita puede depender de memoria viva.
+
+    Es el motivo por el que BUILD es un job aparte y no una segunda mitad de
+    handle_generate: si algo del contexto viviera sólo en la fase de
+    generación, el botón "Construir camiseta" no podría existir.
+    """
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    design = FakeDesign(learned_style_id="st-9")
+    book = FakeBook(analysis=FakeAnalysis())
+    c = _container(design, book)
+
+    ctx = W._load_forge_ctx(c, _job(), design)
+
+    assert ctx.design_id == DID
+    assert ctx.hero_fname == "artwork_abc.png"
+    assert ctx.analysis is book.analysis
+    assert ctx.blueprint is not None, "el blueprint debe poder re-derivarse del análisis"
+    assert ctx.negative, "el negative del idea tiene que sobrevivir al viaje"
+    assert ctx.prompt == design.prompt_used
+    assert ctx.design_dir.name == DID
+    # El blueprint se lee del libro, que es de donde lo saca el enqueue de
+    # GENERATE también: mismo origen, mismo resultado.
+    assert c.book_repo.asked == ["bk-1"]
+
+
+def test_ctx_sin_libro_no_revienta(tmp_path, monkeypatch):
+    """Sin análisis no hay blueprint, pero el forge igual puede pintar el arte.
+
+    Degradar a "forjá lo que puedas" es la regla de F3: la falta de contexto
+    nunca puede ser motivo para no mostrar la camiseta.
+    """
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    design = FakeDesign()
+    c = _container(design, book=None)
+
+    ctx = W._load_forge_ctx(c, _job(), design)
+
+    assert ctx.blueprint is None
+    assert ctx.analysis is None
+    assert ctx.hero_fname == "artwork_abc.png"
+
+
+def test_ctx_sin_imagen_falla_con_mensaje_util(tmp_path, monkeypatch):
+    """Sin arte crudo no hay nada que forjar: el error lo tiene que decir."""
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    design = FakeDesign(image_url="")
+    c = _container(design, FakeBook(FakeAnalysis()))
+
+    with pytest.raises(RuntimeError) as e:
+        W._load_forge_ctx(c, _job(), design)
+    assert DID in str(e.value)
+
+
+# ══════════════════════════════════════════════════════════════════════════
+#  handle_build: estados y fallo parcial
+# ══════════════════════════════════════════════════════════════════════════
+
+def test_build_marca_building_antes_de_forjar(monkeypatch, tmp_path):
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    design = FakeDesign()
+    c = _container(design, FakeBook(FakeAnalysis()))
+    llamado = {}
+
+    async def fake_forge(c_, job, d, ctx):
+        llamado["ctx"] = ctx
+
+    monkeypatch.setattr(W, "_forge", fake_forge)
+    _correr(W.handle_build(_job(), c))
+
+    estados = [s for _, s, _ in c.design_repo.status_calls]
+    assert estados[0] == DesignStatus.BUILDING
+
+
+def test_build_fallido_conserva_el_diseno(monkeypatch, tmp_path):
+    """Ésta es la promesa de "dejar lo que llegó", y es la fácil de romper.
+
+    Un paso interno del forge puede reventar con el diseño a medio armar. Si el
+    catch lo mandara a ERROR, la persona perdería minutos de trabajo y además
+    el canvas quedaría esperando capas que nunca van a llegar. Lo que tiene que
+    pasar: el diseño vuelve a un estado desde donde se puede RETOMAR, el motivo
+    queda anotado, y el job igual se marca fallido.
+    """
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    design = FakeDesign()
+    c = _container(design, FakeBook(FakeAnalysis()))
+
+    async def boom(c_, job, d, ctx):
+        raise RuntimeError("ComfyUI se cayó")
+
+    monkeypatch.setattr(W, "_forge", boom)
+
+    with pytest.raises(RuntimeError, match="ComfyUI se cayó"):
+        _correr(W.handle_build(_job(), c))
+
+    # Estado usable, NO ERROR: hay imagen, hay capas.
+    estados = [s for _, s, _ in c.design_repo.status_calls]
+    assert estados[-1] == DesignStatus.AWAITING_APPROVAL
+    assert DesignStatus.ERROR not in estados
+    # El motivo queda anotado para que la UI pueda decirlo.
+    assert len(c.design_repo.build_errors) == 1
+    assert "ComfyUI se cayó" in c.design_repo.build_errors[0][1]
+    # Y el canvas no queda colgado: el canal se cierra.
+    assert any(p["done"] for p in c.live_scene.published)
+    # El job se relanza como fallido aunque el diseño siga vivo.
+    assert c.gpu_state.idle_calls == 1
+
+
+def test_build_sin_imagen_no_promete_un_forjado(monkeypatch, tmp_path):
+    """Un diseño sin arte crudo no puede quedar en 'building'.
+
+    Si se marcara antes de validar, el diseño quedaría esperando un forjado que
+    nunca empezó: la UI mostraría "construyendo" para siempre y el sweeper
+    tendría que rescatarlo. La validación va primero, y el estado ni se toca.
+    """
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    design = FakeDesign(image_url="")
+    c = _container(design, FakeBook(FakeAnalysis()))
+
+    async def boom(c_, job, d, ctx):
+        raise AssertionError("no debería llegar al forge")
+
+    monkeypatch.setattr(W, "_forge", boom)
+    with pytest.raises(RuntimeError, match="image_url"):
+        _correr(W.handle_build(_job(), c))
+
+    estados = [s for _, s, _ in c.design_repo.status_calls]
+    assert DesignStatus.BUILDING not in estados, "no hay que prometer un forjado inexistente"
+    assert estados == [], "no se toca el estado de un diseño que nunca se forjó"
+
+
+def test_build_deja_la_gpu_idle_aunque_el_forge_falle(monkeypatch, tmp_path):
+    """Un fallo del forge no puede dejar la GPU marcada como ocupada.
+
+    Si set_idle no corre, el panel queda mintiendo y el orquestador puede
+    decidir que la GPU está viva cuando ya no lo está.
+    """
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    design = FakeDesign()
+    c = _container(design, FakeBook(FakeAnalysis()))
+
+    async def boom(c_, job, d, ctx):
+        raise ValueError("x")
+
+    monkeypatch.setattr(W, "_forge", boom)
+    with pytest.raises(ValueError):
+        _correr(W.handle_build(_job(), c))
+    assert c.gpu_state.idle_calls == 1
+
+
+# ══════════════════════════════════════════════════════════════════════════
+#  El job nuevo por la cola
+# ══════════════════════════════════════════════════════════════════════════
+
+def test_build_viaja_por_redis_intacto():
+    """Si el codec no conhece 'build', el job se descarta en silencio."""
+    j = _job()
+    d = _job_to_dict(j)
+    assert d["type"] == "build"
+    assert d["design_id"] == DID
+    back = _dict_to_job(d)
+    assert back.type is JobType.BUILD
+    assert back.design_id == DID
+
+
+def test_build_toma_el_lock_de_pipeline():
+    """BUILD genera Flux igual que GENERATE: comparte el candado global.
+
+    Sin esto, forjar mientras corre un análisis pelearía por la misma GPU.
+    """
+    assert JobType.BUILD in W._PIPELINE_JOB_TYPES
+
+
+# ══════════════════════════════════════════════════════════════════════════
+#  "building" es un estado real, no un terminal ni un desconocido
+# ══════════════════════════════════════════════════════════════════════════
+
+def test_building_no_se_confunde_con_error():
+    """DesignStatus.coerce manda lo desconocido a ERROR.
+
+    Si 'building' no estuviera en el enum, al leer la fila el backend la
+    convertiría en ERROR y la UI le mentiría a la persona diciendo que su
+    camiseta falló mientras el forjado sigue corriendo.
+    """
+    assert DesignStatus.coerce("building") is DesignStatus.BUILDING
+
+
+def test_building_es_un_estado_atascable():
+    """Si el worker muere forjando, el diseño queda esperando un job muerto.
+
+    Sin esto queda en 'building' para siempre, sin trabajo que lo mueva y sin
+    botón que lo rescate.
+    """
+    assert "building" in W._STUCK_DESIGN_STATUSES
+
+
+def test_building_no_es_terminal():
+    """La UI tiene que poder distinguir 'terminó' de 'sigue'.
+
+    En el frontend esto es DESIGN_TERMINAL; acá se fija el contrato del enum
+    para que el estado nuevo no entre por la puerta de atrás como si fuera
+    reposo.
+    """
+    terminales = {DesignStatus.DONE, DesignStatus.AWAITING_APPROVAL, DesignStatus.ERROR}
+    assert DesignStatus.BUILDING not in terminales
+
+
+# ══════════════════════════════════════════════════════════════════════════
+#  POST /designs/{id}/build — las cuatro salidas
+# ══════════════════════════════════════════════════════════════════════════
+
+class FakeJobRepo:
+    def __init__(self):
+        self.enqueued: list[GpuJob] = []
+
+    async def enqueue(self, job):
+        self.enqueued.append(job)
+
+
+class FakePipelineLock:
+    def __init__(self, libre=True):
+        self.libre = libre
+        self.adquiridos: list[str] = []
+        self.liberados: list[str] = []
+
+    async def acquire(self, owner):
+        if not self.libre:
+            return False
+        self.adquiridos.append(owner)
+        return True
+
+    async def owner(self):
+        return "job-ocupante"
+
+    async def release(self, owner):
+        self.liberados.append(owner)
+
+
+class FakeGetDesign:
+    """get_design.execute_async: 404 por ValueError, como el caso real."""
+
+    def __init__(self, design=None, missing=False):
+        self._design = design
+        self._missing = missing
+
+    async def execute_async(self, design_id):
+        if self._missing:
+            raise ValueError(f"Diseño {design_id} no encontrado")
+        return self._design
+
+
+def _web(design=None, missing=False, lock_libre=True):
+    class C:
+        pass
+    c = C()
+    c.get_design      = FakeGetDesign(design, missing)
+    c.job_repo        = FakeJobRepo()
+    c.pipeline_lock   = FakePipelineLock(lock_libre)
+    c.design_repo     = FakeDesignRepo(design)
+    return c
+
+
+def _post_build(c, design_id=DID):
+    """Llama la ruta y devuelve (resultado_o_excepcion, codigo_http).
+
+    Directa y no con TestClient a propósito: TestClient levanta y CIERRA un
+    event loop propio, y dejar el hilo sin loop rompe a los tests que todavía
+    usan asyncio.get_event_loop() (los de f4_teacher). Los códigos de error se
+    leen del HTTPException, que es lo que FastAPI convierte en respuesta.
+    """
+    from api.routers.designs import build_design
+    from fastapi import HTTPException
+
+    try:
+        return _correr(build_design(design_id, c)), 200
+    except HTTPException as e:
+        return e, e.status_code
+
+
+def _raiz_del_repo() -> Path | None:
+    """La raíz del repo, si desde acá se ven las DOS ramas.
+
+    Los contenedores montan una u otra por separado (el backend ve /app =
+    backend/, el orchestrator ve /app = orchestrator/), así que este test no
+    tiene dónde comparar a menos que se le apunte la raíz con REPO_ROOT.
+    """
+    env = os.getenv("REPO_ROOT", "").strip()
+    raiz = Path(env) if env else Path(__file__).resolve().parents[2]
+    if (raiz / "backend" / "infrastructure" / "comfyui" / "__init__.py").exists() \
+       and (raiz / "orchestrator" / "infrastructure" / "comfyui" / "__init__.py").exists():
+        return raiz
+    return None
+
+
+@pytest.mark.skipif(
+    _raiz_del_repo() is None,
+    reason="no se ve el repo entero (REPO_ROOT), así que no hay dos copias que comparar",
+)
+def test_las_dos_copias_del_adapter_estan_sincronizadas():
+    """El adapter de imágenes está COPIADO en backend/ y orchestrator/.
+
+    El worker habla con el orchestrator por RPC, y el que ejecuta Flux de verdad
+    es la copia de orchestrator/. Si divergen, el parámetro nuevo se acepta en
+    un lado y revienta en el otro. Y como el fallo lo come el except por-elemento
+    del forge, NO se ve: la camiseta sale igual, pero sin un solo extra, y el
+    log dice 'falló' como si fuera un problema del modelo.
+
+    Es el bug que apareció de verdad al probar F3. Se comparan tal cual: si
+    divergen, el arreglo es copiar una sobre la otra.
+
+        REPO_ROOT=/ruta/al/repo pytest tests/test_f3_asset_forge.py -k sincronizadas
+    """
+    raiz = _raiz_del_repo()
+    backend = raiz / "backend" / "infrastructure" / "comfyui" / "__init__.py"
+    orches  = raiz / "orchestrator" / "infrastructure" / "comfyui" / "__init__.py"
+    assert backend.read_text() == orches.read_text(), (
+        "backend/ y orchestrator/ tienen copias distintas del ComfyUIAdapter — "
+        "copiá una sobre la otra (era idéntica hasta que alguien cambió una)"
+    )
+
+
+def test_target_size_llega_al_puerto_de_imagenes():
+    """El puerto tiene que aceptar el parámetro, no sólo la implementación.
+
+    Si el puerto no lo declara, el kwarg se cuela por la implementación concreta
+    y revienta en cuanto la llamada cambia de adaptador (worker local ↔ RPC).
+    """
+    import inspect
+
+    from core.ports import ImageGeneratorPort
+
+    assert "target_size" in inspect.signature(ImageGeneratorPort.generate).parameters
+
+
+def test_la_ruta_build_esta_registrada():
+    """Que exista la función no basta: tiene que estar expuesta en la API."""
+    from api.routers.designs import router
+
+    rutas = {r.path: sorted(r.methods) for r in router.routes if hasattr(r, "methods")}
+    assert "/api/designs/{design_id}/build" in rutas
+    assert "POST" in rutas["/api/designs/{design_id}/build"]
+
+
+def test_build_encola_un_job_build():
+    """El botón tiene que encolar un BUILD con lo necesario para forjar."""
+    design = FakeDesign()
+    c = _web(design)
+    r, code = _post_build(c)
+
+    assert code == 200, r
+    assert r["status"] == "building"
+    assert len(c.job_repo.enqueued) == 1
+    job = c.job_repo.enqueued[0]
+    assert job.type is JobType.BUILD
+    assert job.design_id == DID
+    assert job.negative, "sin el negative el forge pierde las exclusiones del idea"
+    # El candado global se toma con el id del job: es lo que impide que dos
+    # forjados se peleen por la misma GPU al mismo tiempo.
+    assert c.pipeline_lock.adquiridos == [job.id]
+    # Y el diseño pasa a 'building' ya en el API, para que el botón se bloquee
+    # sin tener que esperar a que el worker despierte.
+    estados = [s for _, s, _ in c.design_repo.status_calls]
+    assert estados == [DesignStatus.BUILDING]
+
+
+def test_build_404_si_el_diseno_no_existe():
+    c = _web(missing=True)
+    _, code = _post_build(c)
+    assert code == 404
+    assert c.job_repo.enqueued == []
+
+
+def test_build_400_sin_imagen():
+    """Sin arte crudo no hay nada que forjar: 400, no un job que va a fallar."""
+    c = _web(FakeDesign(image_url=""))
+    _, code = _post_build(c)
+    assert code == 400
+    assert c.job_repo.enqueued == []
+
+
+def test_build_409_si_ya_esta_construyendo():
+    """Doble clic. Tiene que chocar, no encolar un segundo forjado."""
+    c = _web(FakeDesign(status=DesignStatus.BUILDING))
+    _, code = _post_build(c)
+    assert code == 409
+    assert c.job_repo.enqueued == []
+
+
+def test_build_409_si_el_pipeline_esta_ocupado():
+    """El forge usa la GPU: si hay un análisis corriendo, no entra."""
+    c = _web(FakeDesign(), lock_libre=False)
+    e, code = _post_build(c)
+    assert code == 409
+    assert e.detail["code"] == "PIPELINE_BUSY"
+    assert c.job_repo.enqueued == []
+
+
+def test_build_permite_reforjar_una_camiseta_ya_hecha():
+    """Reconstruir es una operación legítima, no un error de estado.
+
+    El forjado parcial deja el diseño en awaiting_approval a propósito, así que
+    volver a construir tiene que pasar: es la vía para completar lo que faltó.
+    """
+    c = _web(FakeDesign(status=DesignStatus.AWAITING_APPROVAL))
+    _, code = _post_build(c)
+    assert code == 200
+    assert len(c.job_repo.enqueued) == 1

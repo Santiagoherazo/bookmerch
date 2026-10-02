@@ -511,6 +511,82 @@ async def design_live(design_id: str, c: Container = Depends(get_container)):
     )
 
 
+@router.post("/{design_id}/build")
+async def build_design(design_id: str, c: Container = Depends(get_container)):
+    """F3 Asset Forge — "Construir camiseta".
+
+    El diseño llega acá con la imagen cruda ya generada: esta llamada NO vuelve
+    a pintar el arte. Encola el forge, que decide el plan de complementos sobre
+    esa imagen, genera los extras que falten y arma la prenda (compositor,
+    paleta, print.svg, mockup), publicando cada capa en vivo por SSE.
+
+    Se puede volver a llamar sobre un diseño a medio forjar: no pisa lo que ya
+    salió, completa lo que falta.
+    """
+    from core.domain.entities import DesignStatus, GpuJob, JobType
+
+    _print_size = int(os.getenv("PRINT_SIZE", "1024"))
+
+    try:
+        design = await c.get_design.execute_async(design_id)
+    except ValueError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+
+    if not getattr(design, "image_url", ""):
+        raise HTTPException(
+            status_code=400,
+            detail="Este diseño todavía no tiene imagen: primero tiene que generarse el arte.",
+        )
+
+    # Si la imagen aún se está pintando no hay nada que forjar todavía. Un doble
+    # clic también cae acá o en el lock global de pipeline de más abajo.
+    if design.status.value in ("queued", "refining_prompt", "generating", "building"):
+        raise HTTPException(
+            status_code=409,
+            detail=f"El diseño está en proceso (status actual: {design.status.value}).",
+        )
+
+    job = GpuJob(
+        id             = str(uuid.uuid4()),
+        type           = JobType.BUILD,
+        book_id        = design.book_id,
+        design_id      = design.id,
+        prompt         = design.prompt_used,
+        negative       = getattr(design.idea, "negative_prompt", "") if design.idea else "",
+        width          = _print_size,
+        height         = _print_size,
+    )
+    # v73.3: lock global de pipeline — una sola operación pesada a la vez.
+    if not await c.pipeline_lock.acquire(job.id):
+        ocupante = await c.pipeline_lock.owner()
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code":      "PIPELINE_BUSY",
+                "active_id": ocupante,
+                "message":   f"Ya hay un análisis/generación en curso (job={ocupante}). "
+                              "Espera a que termine antes de iniciar otra operación.",
+            },
+        )
+    try:
+        await c.job_repo.enqueue(job)
+    except Exception:
+        await c.pipeline_lock.release(job.id)
+        raise
+
+    try:
+        await c.design_repo.update_status(design_id, DesignStatus.BUILDING, progress=5)
+    except Exception:
+        # El job ya está encolado: que el worker marque el estado al arrancar.
+        pass
+    return {
+        "status":    "building",
+        "design_id": design_id,
+        "job_id":    job.id,
+        "message":   "Construyendo la camiseta — las capas van apareciendo solas.",
+    }
+
+
 @router.post("/{design_id}/approve")
 async def approve_design(design_id: str, c: Container = Depends(get_container)):
     """

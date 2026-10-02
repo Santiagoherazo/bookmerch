@@ -26,6 +26,11 @@ class DesignStatus(str, Enum):
     QUEUED             = "queued"
     REFINING_PROMPT    = "refining_prompt"
     GENERATING         = "generating"
+    # F3 Asset Forge: el arte crudo ya está y se está construyendo la prenda
+    # (plan de complementos, extras, mockup). Es un estado aparte de GENERATING
+    # a propósito: durante el forjado no se está pintando nada con Flux, se está
+    # armando la camiseta — y la UI tiene que poder decirlo sin mentirse.
+    BUILDING           = "building"
     AWAITING_APPROVAL  = "awaiting_approval"  # render crudo listo, esperando aprobación del usuario
     DONE               = "done"               # aprobado + asset de impresión (fondo transparente) generado
     ERROR              = "error"
@@ -66,6 +71,12 @@ class JobType(str, Enum):
     GENERATE   = "generate"
     MORE_IDEAS = "more_ideas"
     VARIATIONS = "variations"  # v58.2: variaciones de una idea existente
+    # F3 Asset Forge: el forge es una fase SEPARADA de la generación. GENERATE
+    # se detiene en la imagen cruda; BUILD es lo que el creador dispara con el
+    # botón "Construir camiseta" (plan de complementos, extras, compositor,
+    # mockup y artefactos de producción). Separarlos permite ver el arte al
+    # instante en vez de esperar los ~10 min del guion completo.
+    BUILD      = "build"
 
 
 class GarmentType(str, Enum):

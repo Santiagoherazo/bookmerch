@@ -40,6 +40,7 @@ export const API = {
   moreIdeas:        (id) => `${BASE}/books/${id}/more-ideas`,
   variations:       (id, i) => `${BASE}/books/${id}/ideas/${i}/variations`,
   approveDesign:    (id) => `${BASE}/designs/${encodeURIComponent(id)}/approve`,
+  buildDesign:      (id) => `${BASE}/designs/${encodeURIComponent(id)}/build`,
   mutateDesign:     (id) => `${BASE}/designs/${encodeURIComponent(id)}/mutate`,
   deleteDesign:     (id) => `${BASE}/designs/${encodeURIComponent(id)}`,
   mockup:           (id, qs) => `${BASE}/designs/${encodeURIComponent(id)}/mockup${qs || ''}`,
@@ -250,6 +251,9 @@ export const api = {
   generateVariations: (id, ideaIndex, n = 3) =>
     req(API.variations(id, ideaIndex), { method: 'POST', body: JSON.stringify({ idea_index: ideaIndex, n_variations: n }) }),
   approveDesign:   (id) => req(API.approveDesign(id), { method: 'POST' }),
+  // F3 Asset Forge. Devuelve enseguida: el trabajo real sigue en el worker y se
+  // ve por SSE, así que no tiene sentido esperar el forjado entero acá.
+  buildDesign:     (id) => req(API.buildDesign(id), { method: 'POST' }),
   // F2: aplica deltas al SceneGraph en vivo (mover/escalar/rotar/texto/color).
   // Un 409 significa que otro actor (el agente) tenía la escena taken en ese
   // instante: se reintenta con backoff, porque el conflicto es transitorio y

@@ -235,9 +235,20 @@
                 @click="goBackAndGenerate()">
                 Generar otra variante →
               </button>
-              <button v-if="store.design.status !== 'done' && store.design.status !== 'error'"
+              <!-- F3 Asset Forge. Aparece apenas hay imagen y todavía no se
+                   forjó la prenda. Aprobar sin forjar aprobaría una foto suelta
+                   en blanco, así que la aprobación queda detrás del forjado. -->
+              <button v-if="canBuildShirt" class="btn btn-primary btn-sm"
+                :disabled="store.buildingShirt" @click="buildShirt()">
+                {{ store.buildingShirt ? 'Construyendo…' : 'Construir camiseta →' }}
+              </button>
+              <button v-else-if="store.design.status !== 'done' && store.design.status !== 'error'"
                 class="btn btn-primary btn-sm" :disabled="store.approvingDesign" @click="approve()">
                 {{ store.approvingDesign ? 'Confirmando…' : 'Aprobar pieza →' }}
+              </button>
+              <button v-if="canRebuildShirt" class="btn btn-ghost btn-sm"
+                :disabled="store.buildingShirt" @click="buildShirt()" title="Volver a forjar la camiseta sin perder las capas que ya salieron">
+                ↻ Reconstruir
               </button>
               <button v-if="store.design.status === 'done'" class="btn btn-ghost btn-sm"
                 :disabled="store.catalogPending" @click="makeCatalog()">
@@ -397,6 +408,36 @@ const generate = async () => {
 
 const approve = async () => {
   try { await store.approveDesign(store.design.id) }
+  catch { /* error en store.error */ }
+}
+
+// F3 Asset Forge. "Forjado" = el compositor ya grabó la prenda compuesta. Ese
+// es el único estado que distingue "tengo una foto" de "tengo una camiseta".
+const shirtIsBuilt = computed(() => Boolean(store.design?.composed_url))
+const canBuildShirt = computed(() => {
+  const d = store.design
+  if (!d?.image_url) return false
+  if (store.buildingShirt) return false
+  if (DESIGN_INFLIGHT.includes(d.status)) return false
+  return !shirtIsBuilt.value
+})
+// Relanzar el forjado completa lo que faltó sin tirar lo que ya salió.
+const canRebuildShirt = computed(() => {
+  const d = store.design
+  if (!d?.image_url) return false
+  if (d.status === 'done' || d.status === 'error') return false
+  if (store.buildingShirt || DESIGN_INFLIGHT.includes(d.status)) return false
+  return shirtIsBuilt.value
+})
+
+const buildShirt = async () => {
+  try {
+    await store.buildShirt(store.design.id)
+    // El canal en vivo ya se había cerrado al terminar la generación. Hay que
+    // reabrirlo: las capas del forjado llegan por SSE y sin esto la pantalla
+    // se quedaría quieta durante los minutos del build.
+    store.startLiveScene(store.design.id)
+  }
   catch { /* error en store.error */ }
 }
 

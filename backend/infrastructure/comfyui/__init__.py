@@ -487,7 +487,8 @@ class ComfyUIAdapter(ImageGeneratorPort):
 
     async def generate(self, prompt: str, negative: str, width: int, height: int,
                        design_dir: "Path | None" = None,
-                       name_hint: "str | None" = None) -> str:
+                       name_hint: "str | None" = None,
+                       target_size: "int | None" = None) -> str:
         """
         Genera una imagen con Flux/ComfyUI.
 
@@ -501,20 +502,27 @@ class ComfyUIAdapter(ImageGeneratorPort):
                         las llamadas escribirían en artwork_<design_id>.png, se
                         pisarían entre sí y el worker acabaría componiendo una copia
                         del arte principal como si fuera el elemento extra.
+            target_size: Lado mayor en px de la salida, en vez de PRINT_SIZE. Existe
+                        para los elementos pequeños del forge (badges, sellos,
+                        bordes): el coste de Flux crece con los píxeles, así que
+                        pedir 512 para una insignia es ~4x más barato que 1024 y
+                        baja el riesgo de OOM en VAEDecode con 6 GB de VRAM.
+                        None = PRINT_SIZE, el comportamiento de siempre.
         """
         L = _get_logger()
         L.phase("GENERATE — ComfyUI/Flux")
 
         # Escalar al tamaño de impresión
+        _target = int(target_size) if target_size else PRINT_SIZE
         if width >= height:
-            w = PRINT_SIZE
-            h = int(height * PRINT_SIZE / width)
+            w = _target
+            h = int(height * _target / width)
         else:
-            h = PRINT_SIZE
-            w = int(width * PRINT_SIZE / height)
+            h = _target
+            w = int(width * _target / height)
 
         with L.step("wait_comfyui_ready"):
-            L.info(f"Iniciando generación {w}x{h}px  steps={FLUX_STEPS}  PRINT_SIZE={PRINT_SIZE}")
+            L.info(f"Iniciando generación {w}x{h}px  steps={FLUX_STEPS}  target={_target}px")
             L.debug(f"Prompt ({len(prompt)} chars): {prompt[:200]}...")
             L.debug(f"Negative ({len(negative)} chars): {negative[:100]}...")
             # v54-FIX: si ComfyUI crasheó recientemente (< 300s), dar más tiempo

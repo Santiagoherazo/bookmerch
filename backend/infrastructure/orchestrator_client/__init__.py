@@ -219,18 +219,23 @@ class OrchestratorImageAdapter(ImageGeneratorPort):
         self._url = orchestrator_url.rstrip("/")
 
     async def generate(self, prompt: str, negative: str, width: int, height: int,
-                        design_dir=None, name_hint=None) -> str:
+                       design_dir=None, name_hint=None, target_size=None) -> str:
         # name_hint: prefijo del archivo de salida dentro de design_dir. Lo usa
         # la Fase 2B para que cada elemento extra tenga SU propio archivo; sin
         # él, todas las llamadas de un mismo design escriben en
         # artwork_<design_id>.png, se pisan y el extra sale como copia del arte
         # central. El RPC lo reenvía por kwargs al ComfyUIAdapter del
         # orchestrator, que sí lo acepta.
+        # target_size: lado mayor pedido en px, para los elementos pequeños del
+        # forge (insignias, bordes). Tiene que viajar por el RPC igual que el
+        # resto: si el adaptador de acá no lo acepta, el TypeError lo come el
+        # except por-elemento del forge y TODOS los extras se pierden en
+        # silencio — con la camiseta igual saliendo, como si nada.
         return await _rpc(
             self._url, "image", "generate",
             kwargs={"prompt": prompt, "negative": negative, "width": width,
                     "height": height, "design_dir": design_dir,
-                    "name_hint": name_hint},
+                    "name_hint": name_hint, "target_size": target_size},
             label="generate",
         )
 

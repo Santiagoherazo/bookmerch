@@ -9,6 +9,13 @@ const IDEA_KEY = 'bookmerch:idea'
 // reactivo; sólo necesitamos una referencia para poder cerrarlo.
 let _liveEs = null
 
+// Token del vigilante de build (F3). El build no lo maneja pollDesign sino el
+// canal en vivo, así que si el EventSource se cae (proxy, recarga de red,
+// el navegador lo corta) el diseño queda 'building' en pantalla para siempre
+// aunque el forjado haya terminado. El token sirve para que un vigilante viejo
+// no pise al nuevo si el usuario reconstruye mientras el otro sigue vivo.
+let _buildWatchToken = 0
+
 // Las dos listas responden preguntas DISTINTAS, y por eso un estado puede —y a
 // veces debe— estar en una y no en la otra. Tenerlas separadas y nombradas
 // evita el error de meter 'awaiting_approval' en las dos (pasaba: el diseño
@@ -20,7 +27,8 @@ let _liveEs = null
 //                     existe, lo único que falta es que un humano la apruebe.
 //   DESIGN_INFLIGHT → hay trabajo real corriendo en la máquina (spinner, pipeline
 //                     ocupado). 'awaiting_approval' NO va acá: no ocupa nada.
-export const DESIGN_INFLIGHT = ['queued', 'refining_prompt', 'generating', 'processing']
+//                     'building' sí: el forge está usando la GPU.
+export const DESIGN_INFLIGHT = ['queued', 'refining_prompt', 'generating', 'processing', 'building']
 export const DESIGN_TERMINAL = ['done', 'awaiting_approval', 'error']
 
 export function designPhaseLabel(status) {
@@ -28,6 +36,7 @@ export function designPhaseLabel(status) {
     queued: 'Encargado el diseño — en cola…',
     refining_prompt: 'Refinando prompt con el LLM…',
     generating: 'Pintando en Flux… (1–4 min)',
+    building: 'Construyendo la camiseta — las capas van apareciendo…',
     awaiting_approval: '¡Render listo! Esperando aprobación',
     done: 'Diseño listo ✓',
     error: 'El diseño falló',
@@ -98,6 +107,10 @@ export const useStudioStore = defineStore('studio', {
     design: null,
     designPolling: false,
     designError: '',
+    // F3: "Construir camiseta" en vuelo. El botón queda bloqueado mientras
+    // corre, pero el forjado NO bloquea la pantalla: se mira cómo crecen las
+    // capas por el canvas.
+    buildingShirt: false,
     // F2: bitácora de quién cambió qué y por qué (agente o arrastre manual).
     agentLog: [],
     error: '',
@@ -493,7 +506,23 @@ export const useStudioStore = defineStore('studio', {
           // cosas sin explicar no es un copiloto, así que cada nota se muestra
           // junto al canvas.
           if (payload?.notes?.length) this._pushAgentNotes(payload.notes, designId)
-          if (payload?.done) this.stopLiveScene()
+          // F3: al cerrar el canal hay que volver a leer la fila. El status que
+          // viaja por SSE no siempre es el final —un forjado a medias publica
+          // "error" pero deja el diseño en awaiting_approval para que se pueda
+          // retomar—, así que la fuente de verdad es la design, no el stream.
+          if (payload?.done) {
+            this.stopLiveScene()
+            // El vigilante del build ya salio por su cuenta: invalidarlo para
+            // que no siga preguntando durante los próximos 4 s.
+            _buildWatchToken++
+            if (this.design?.id === designId) {
+              api.getDesignDetail(designId).then((d) => {
+                if (this.design?.id !== designId) return
+                const prevScene = this.design.scene
+                this.design = (d?.scene || !prevScene) ? d : { ...d, scene: prevScene }
+              }).catch(() => {})
+            }
+          }
         }
         es.onerror = () => this.stopLiveScene()
       } catch { /* EventSource no disponible: el polling sigue funcionando solo */ }
@@ -606,6 +635,54 @@ export const useStudioStore = defineStore('studio', {
         return r
       } catch (e) { this.error = humanError(e) }
       finally { this.seeding = false }
+    },
+
+    // F3 Asset Forge. Encola el forjado y devuelve enseguida; el progreso se ve
+    // por SSE en el canvas. No bloquea la pantalla a propósito: mirar cómo se
+    // arma la camiseta es justo la mitad del placer.
+    async buildShirt(designId) {
+      this.buildingShirt = true; this.error = ''
+      try {
+        const r = await api.buildDesign(designId)
+        if (this.design && this.design.id === designId) {
+          this.design = { ...this.design, status: 'building' }
+        }
+        await this.loadJobs().catch(() => {})
+        this._watchBuildUntilTerminal(designId)
+        return r
+      } catch (e) { this.error = humanError(e); throw e }
+      finally { this.buildingShirt = false }
+    },
+
+    // Respaldo del canal en vivo durante el build. El SSE es lo lindo (las
+    // capas van apareciendo solas) pero es la parte frágil: una conexión
+    // HTTP larga que un proxy, una recarga de red o el navegador pueden cortar
+    // sin previo aviso. Si eso pasa el diseño queda en 'building' en pantalla
+    // hasta que el usuario recargue a mano, con el trabajo hecho del lado
+    // server. Esto relee la fila hasta que llegue a un estado terminal.
+    //
+    // No compite con el SSE: ambos leen la misma fila y convergen al mismo
+    // resultado, y se preserva la escena previa para que el vigilante no
+    // vacíe el canvas mientras llegan capas.
+    _watchBuildUntilTerminal(designId) {
+      const token = ++_buildWatchToken
+      const timeoutMs = 25 * 60 * 1000
+      const started = Date.now()
+      const tick = async () => {
+        if (token !== _buildWatchToken) return
+        if (Date.now() - started > timeoutMs) return
+        try {
+          const d = await api.getDesignDetail(designId)
+          if (token !== _buildWatchToken) return
+          if (this.design?.id === designId) {
+            const prevScene = this.design.scene
+            this.design = (d?.scene || !prevScene) ? d : { ...d, scene: prevScene }
+          }
+          if (DESIGN_TERMINAL.includes(d?.status)) return
+        } catch { /* el build puede tardar: se reintenta */ }
+        setTimeout(tick, 4000)
+      }
+      setTimeout(tick, 4000)
     },
 
     async approveDesign(designId) {
