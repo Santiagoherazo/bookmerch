@@ -219,6 +219,13 @@
               </ul>
             </div>
           </div>
+          <!-- El render de la prenda viene cuadrado (1024x1024), así que no va en la
+               caja vertical de los SVG. -->
+          <div v-else-if="activeTab === 'Camiseta'"
+            class="flex items-center justify-center bg-gradient-to-br from-zinc-800 via-zinc-900 to-black p-6">
+            <img :src="activeAsset?.url" :alt="activeAsset?.label || 'Camiseta'"
+              class="max-h-[70vh] max-w-full rounded-lg border border-white/10 object-contain" loading="lazy" />
+          </div>
           <div v-else class="flex aspect-[3/4] max-h-[70vh] items-center justify-center bg-gradient-to-br from-zinc-800 via-zinc-900 to-black p-6">
             <img :src="activeAsset?.url" :alt="activeAsset?.label || 'Diseño'"
               class="max-h-full max-w-full rounded-lg border border-white/10 object-contain" loading="lazy" />
@@ -375,6 +382,11 @@ const assets = computed(() => {
   const d = store.design
   if (!d) return []
   const list = [
+    // El render de la prenda es lo que salió de forjar, y es lo primero que
+    // hay que ver. No tenía pestaña: el diseño llegaba, la vista arrancaba en
+    // 3D (maniquí blanco) y el resultado quedaba escondido. Cinco minutos de
+    // cómputo para que el resultado no se vea al abrir.
+    { label: 'Camiseta', url: d.composed_url },
     { label: '3D', url: null },
     { label: 'Print SVG', url: d.print_svg_url },
     { label: 'Asset impresión', url: d.print_asset_url },
@@ -399,7 +411,28 @@ const onSceneMutate = (deltas) => {
   if (id) store.mutateDesign(id, deltas)
 }
 
-watch(designId, () => { activeTab.value = '3D' })
+// La pestaña con la que se abre un diseño depende de qué haya. Con la
+// prenda forjada se muestra el render (lo que salió del forjado, con la
+// composición y los extras ya pegados). Antes siempre se caía en '3D', que es
+// un maniquí blanco: la primera impresión de "terminó" era un molde vacío.
+const tabPorDefecto = () => {
+  if (store.design?.composed_url) return 'Camiseta'
+  if (store.design?.scene?.layers?.length) return 'Escena'
+  return '3D'
+}
+
+watch(designId, () => { activeTab.value = tabPorDefecto() })
+
+// Cuando el forjado termina, el render aparece solo. Si el usuario estaba
+// mirando el maniquí 3D, se le pasa la prenda terminada: acaba de pagar cinco
+// minutos de cómputo y lo razonable es que la vea, no que tenga que hunting
+// la pestaña. Sólo si estaba en 3D o Escena — no se pisa una pestaña de asset
+// que haya abierto a propósito.
+watch(() => store.design?.composed_url, (url) => {
+  if (url && (activeTab.value === '3D' || activeTab.value === 'Escena')) {
+    activeTab.value = 'Camiseta'
+  }
+})
 
 const selectRecentDesign = async (job) => {
   if (!hasImage(job)) return
@@ -411,7 +444,7 @@ const selectRecentDesign = async (job) => {
       return
     }
     await nextTick()
-    activeTab.value = '3D'
+    activeTab.value = tabPorDefecto()
   } catch {}
 }
 

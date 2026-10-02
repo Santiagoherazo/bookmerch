@@ -794,3 +794,29 @@ def test_el_cierre_deja_el_100_en_la_bd():
         "el cierre sólo publica por SSE: en la BD el progreso queda en el 97% "
         "del agente y la barra nunca llega al final"
     )
+
+
+def test_el_render_de_la_prenda_tiene_pestana_y_es_la_por_defecto():
+    """La camiseta forjada tiene que ser lo primero que se ve al abrir.
+
+    El render que sale del forjado —con la composición y los extras ya
+    pegados— no estaba en la lista de pestañas, y la vista arrancaba siempre
+    en '3D', que es un maniquí blanco. O sea: cinco minutos de cómputo y al
+    abrir el diseño lo primero que aparecía era un molde vacío. La única forma
+    de ver el resultado era adivinar que había otra pestaña.
+    """
+    raiz = _raiz_del_repo()
+    if raiz is None:
+        pytest.skip("no se ve frontend_vue/ desde acá (REPO_ROOT)")
+    vue = (raiz / "frontend_vue" / "src" / "views" / "StudioView.vue").read_text()
+
+    assert "{ label: 'Camiseta', url: d.composed_url }" in vue, (
+        "el render de la prenda no tiene pestaña: el resultado del forjado no "
+        "se puede ver"
+    )
+    # Y tiene que ser la que se abre sola.
+    assert "if (store.design?.composed_url) return 'Camiseta'" in vue, (
+        "el diseño se sigue abriendo en el maniquí 3D en vez de en el render"
+    )
+    # El 3D no desaparece, queda como opción para quien lo quiera.
+    assert "{ label: '3D', url: null }" in vue
