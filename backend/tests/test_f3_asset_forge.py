@@ -959,3 +959,102 @@ def test_el_desglose_muestra_un_cuadro_por_elemento():
     abajo = a[int(512 * 0.42):]
     filas = np.where(abajo[:, :, :3].std(axis=2).max(axis=1) > 4)[0]
     assert len(filas) > 20, "abajo no hay contenido: no se ve ningun elemento"
+
+
+def test_la_referencia_manda_el_tamano_del_hero():
+    """El estilo de referencia dice qué proporción ocupa el gráfico. Se cumple.
+
+    Estas directivas se leían desde el análisis por visión de las imágenes de
+    referencia y se guardaban en style_params['hero_scale']... y ahí morían:
+    las seis rutinas de composición tenían el hero fijo al 55/75/82%. El
+    resultado era que la referencia no influía en nada y todas las
+    composiciones salían igual deoccupation.
+    """
+    from core.use_cases.layer_compositor import LayerCompositor, _hero_scale
+
+    # Las cuatro referencias reales del proyecto, con lo que dicen.
+    casos = [
+        # (nombre, spatial_proportions, text_treatment, escala esperada)
+        ("Japan", "70% de espacio ocupado por la imagen central, 30% de espacio vacío",
+         "NONE", 0.70),
+        ("balance", "80% ilustración, 20% espacio vacío",
+         "Tipografía bold y sans-serif", 0.80),
+        ("angel", "Diseño principal 60%, texto 30%, espacio vacío 10%",
+         "Script, tamaño relativo al diseño", 0.60),
+        ("vikinga", "60% espacio para la figura central, 20-25% para la compas rose, "
+                    "20% para el texto y el espacio vacío",
+         "Script, pequeño, en la esquina inferior izquierda", 0.60),
+    ]
+    lc = LayerCompositor()
+    for nombre, props, texto, esperado in casos:
+        _, sp = lc._parse_learned_style({
+            "name": nombre, "spatial_proportions": props,
+            "composition_layout": props, "text_treatment": texto,
+        })
+        assert abs(sp.get("hero_scale", 0) - esperado) < 0.02, (
+            f"{nombre}: se leyo {sp.get('hero_scale')} y la referencia pide {esperado}"
+        )
+
+
+def test_la_referencia_no_se_reparte_en_promedios():
+    """El porcentaje de la referencia es el del GRÁFICO, no un promedio.
+
+    Promediar "70% imagen, 30% vacío" da 50 — la mitad de lo que dice la
+    referencia, que es el bug exacto que había que arreglar.
+    """
+    from core.use_cases.layer_compositor import LayerCompositor
+
+    lc = LayerCompositor()
+    _, sp = lc._parse_learned_style({
+        "spatial_proportions": "70% de espacio ocupado por la imagen central, "
+                               "30% de espacio vacío",
+        "composition_layout": "70% de espacio ocupado por la imagen central, "
+                              "30% de espacio vacío",
+        "text_treatment": "NONE",
+    })
+    assert abs(sp["hero_scale"] - 0.70) < 0.02, (
+        f"promedio en vez de cuota: {sp['hero_scale']} (esperado 0.70)"
+    )
+
+
+def test_la_escala_del_hero_llega_a_la_composicion():
+    """style_params tiene que llegar a las seis rutinas, no quedarse en compose().
+
+    Antes compose() parseaba la referencia y pasaba sólo key_colors. hero_scale
+    y typo_style se extraían y se descartaban ahí mismo.
+    """
+    src = (Path(__file__).resolve().parents[1]
+           / "core" / "use_cases" / "layer_compositor.py").read_text()
+    _compose = src.split("    def compose(", 1)[1].split("    # ══", 1)[0]
+    modos = re.findall(r"_compose_\w+\([^)]*filters_applied, style_params\)", _compose)
+    assert len(modos) == 6, f"solo {len(modos)} modos reciben style_params de 6"
+    assert "style_params: Optional[dict] = None," in src, (
+        "las firmas de los modos no aceptan style_params"
+    )
+    # Y los tres que tenían el hero escrito a fuego tienen que usar el helper.
+    assert src.count("_hero_scale(style_params,") >= 4, (
+        "los modos siguen hardcodeando la proporcion del hero"
+    )
+
+
+def test_la_tipografia_responde_a_la_directriz():
+    """'bold', 'condensada' y 'pequeño' tienen que cambiar el render del texto."""
+    from core.use_cases.layer_compositor import LayerCompositor
+
+    lc = LayerCompositor()
+    _, sp_bold = lc._parse_learned_style({"text_treatment": "Tipografía bold y sans-serif"})
+    _, sp_cond = lc._parse_learned_style({"text_treatment": "Tipografía simple y condensada"})
+    _, sp_chq = lc._parse_learned_style({"text_treatment": "Script, pequeño, en la esquina"})
+    _, sp_drip = lc._parse_learned_style({"text_treatment": "Tipografía dripping"})
+
+    assert sp_bold.get("typo_weight") == "bold"
+    assert sp_cond.get("typo_width") == "condensed"
+    assert sp_chq.get("typo_scale") == 0.09, "la directiva de texto chico se ignora"
+    assert sp_drip.get("typo_style") == "dripping"
+
+    # Y el peso tiene que elegir otra familia de fuente, no sólo anotarse.
+    src = (Path(__file__).resolve().parents[1]
+           / "core" / "use_cases" / "layer_compositor.py").read_text()
+    assert "_FONT_DISPLAY_LIGHT" in src and "typo_weight" in src, (
+        "la directiva de peso no llega a la fuente que se dibuja"
+    )

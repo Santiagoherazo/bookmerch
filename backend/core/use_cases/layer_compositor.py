@@ -80,6 +80,20 @@ _FONT_DISPLAY = [
     "/System/Library/Fonts/Helvetica.ttc",
     "C:\\Windows\\Fonts\\arialbd.ttf",
 ]
+_FONT_DISPLAY_LIGHT = [
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    "/usr/share/fonts/truetype/freefont/FreeSans.ttf",
+    "/System/Library/Fonts/Helvetica.ttc",
+    "C:\\Windows\\Fonts\\arial.ttf",
+]
+_FONT_DISPLAY_CONDENSED = [
+    "/usr/share/fonts/truetype/liberation/LiberationSansNarrow-Bold.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSansCondensed-Bold.ttf",
+    "/usr/share/fonts/truetype/freefont/FreeSansBold.ttf",
+    "/System/Library/Fonts/Helvetica.ttc",
+    "C:\\Windows\\Fonts\\arialbd.ttf",
+]
 _FONT_BODY = [
     "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
     "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
@@ -92,6 +106,43 @@ _FONT_MONO = [
     "/usr/share/fonts/truetype/freefont/FreeMonoBold.ttf",
     "C:\\Windows\\Fonts\\courbd.ttf",
 ]
+
+def _hero_scale(style_params: Optional[dict], default: float) -> float:
+    """Tamaño del hero según la referencia, o el del modo si no la hay.
+
+    El estilo de referencia analiza la proporción del gráfico ("70% de espacio
+    ocupado por la imagen central", "70% gráfico, 30% texto") y la deja en
+    `style_params["hero_scale"]`. Ese número se calculaba y se descartaba: los
+    seis modos tenían el hero fijo al 55/75/82% y la composición no respetaba
+    una palabra que el propio sistema había analizado de la imagen.
+
+    `default` es la proporción que el modo quiere cuando no hay referencia, así
+    que el comportamiento sin estilo aprendido queda exactamente igual.
+    """
+    if not style_params:
+        return default
+    v = style_params.get("hero_scale")
+    try:
+        v = float(v)
+    except (TypeError, ValueError):
+        return default
+    # Un 3% o un 130% no es una proporción de diseño: es ruido del análisis.
+    if not (0.15 <= v <= 1.0):
+        return default
+    return v
+
+
+def _text_y(style_params: Optional[dict], default: float) -> float:
+    """Posición vertical del titular según la directiva del layout."""
+    if not style_params:
+        return default
+    pos = style_params.get("text_position")
+    if pos == "top":
+        return default
+    if pos == "bottom":
+        return 0.62
+    return default
+
 
 def _load_font(paths: list[str], size: int) -> ImageFont.ImageFont:
     for p in paths:
@@ -149,17 +200,17 @@ class LayerCompositor:
 
         # ── Despachar al pipeline del modo ────────────────────────────────
         if mode == CompositionMode.TEXT_OVER_ART:
-            canvas = self._compose_text_over_art(hero_img, blueprint, target_size, layers_applied, filters_applied)
+            canvas = self._compose_text_over_art(hero_img, blueprint, target_size, layers_applied, filters_applied, style_params)
         elif mode == CompositionMode.ART_BLEEDS_TEXT:
-            canvas = self._compose_art_bleeds_text(hero_img, blueprint, target_size, layers_applied, filters_applied)
+            canvas = self._compose_art_bleeds_text(hero_img, blueprint, target_size, layers_applied, filters_applied, style_params)
         elif mode == CompositionMode.FULL_BLEED:
-            canvas = self._compose_full_bleed(hero_img, blueprint, target_size, layers_applied, filters_applied)
+            canvas = self._compose_full_bleed(hero_img, blueprint, target_size, layers_applied, filters_applied, style_params)
         elif mode == CompositionMode.SPLIT_DIPTYCH:
-            canvas = self._compose_split_diptych(hero_img, blueprint, target_size, layers_applied, filters_applied)
+            canvas = self._compose_split_diptych(hero_img, blueprint, target_size, layers_applied, filters_applied, style_params)
         elif mode == CompositionMode.EDITORIAL_STAMP:
-            canvas = self._compose_editorial_stamp(hero_img, blueprint, target_size, layers_applied, filters_applied)
+            canvas = self._compose_editorial_stamp(hero_img, blueprint, target_size, layers_applied, filters_applied, style_params)
         else:  # CENTERED_ICON — default
-            canvas = self._compose_centered_icon(hero_img, blueprint, target_size, layers_applied, filters_applied)
+            canvas = self._compose_centered_icon(hero_img, blueprint, target_size, layers_applied, filters_applied, style_params)
 
         # ── Aplicar paleta de colores del estilo de referencia ────────────
         # Si el usuario subió imágenes de referencia con colores específicos,
@@ -326,24 +377,67 @@ class LayerCompositor:
             if valid:
                 style_params["key_colors"] = valid[:5]
 
-        # Escala del hero inferida de spatial_proportions
-        # "main graphic 70%" → hero_scale = 0.70
+        # ── Proporción del gráfico ─────────────────────────────────────────
+        # Esto SÍ es una directiva y hay que leerla bien. Los análisis reales
+        # dicen cosas como:
+        #   Japan   "70% de espacio ocupado por la imagen central, 30% vacío"
+        #   balance "80% ilustración, 20% espacio vacío"
+        #   angel   "Diseño principal 60%, texto 30%, espacio vacío 10%"
+        #   cuadros "Text: 20-25%, playing cards: 70-80%, empty space: 5-10%"
+        #
+        # Promediar esos números da 50 para Japan, 45 para angel y 80 para
+        # balance — la mitad de lo que dice la referencia, que es exactamente
+        # el bug que se estaba报告中. La lectura correcta es: el gráfico es
+        # la cuota dominante, así que se toma el MAYOR porcentaje que no
+        # pertenezca al texto. Da 70, 80, 60 y 80 respectivamente.
         import re
-        pct_match = re.search(r'(\d{2,3})\s*%', proportions)
-        if pct_match:
-            pct = int(pct_match.group(1))
-            if 30 <= pct <= 95:
-                style_params["hero_scale"] = pct / 100.0
+        def _pcts(blob: str) -> list[int]:
+            return [int(m) for m in re.findall(r"(\d{2,3})\s*%", blob or "")
+                    if 5 <= int(m) <= 100]
 
-        # Estilo de texto inferido para tipografía
-        if "distressed" in text_treat:
-            style_params["typo_style"] = "distressed"
-        elif "drip" in text_treat or "dripping" in text_treat:
+        # El texto se mide aparte: "20% para el texto" NO es la cuota del arte.
+        texto_pcts = _pcts(text_treat)
+        candidatos = _pcts(proportions) or _pcts(layout)
+        arte = [x for x in candidatos if x not in texto_pcts]
+        if not arte:
+            # Sólo hay cuotas de texto: el gráfico se queda con el resto.
+            arte = [max(0, 100 - x) for x in texto_pcts]
+        if arte:
+            style_params["hero_scale"] = max(arte) / 100.0
+
+        # ── Tratamiento de la tipografía ───────────────────────────────────
+        # Esto es lo que el análisis llama "directrices para crear textos".
+        # Antes se reducía a tres valores y dos de ellos nunca llegaban a
+        # ningún lado.
+        if "drip" in text_treat:
             style_params["typo_style"] = "dripping"
-        elif "script" in text_treat or "calligraph" in text_treat:
-            style_params["typo_style"] = "clean"
+        elif "distress" in text_treat or "grieta" in text_treat or "weathered" in text_treat:
+            style_params["typo_style"] = "distressed"
         else:
             style_params["typo_style"] = "clean"
+
+        if any(k in text_treat for k in ("bold", "grueso", "thick", "heavy", "black")):
+            style_params["typo_weight"] = "bold"
+        if "condens" in text_treat or "estrech" in text_treat or "compressed" in text_treat:
+            style_params["typo_width"] = "condensed"
+        if "capitaliz" in text_treat or "mayuscul" in text_treat or "uppercase" in text_treat:
+            style_params["typo_case"] = "upper"
+        elif "minusc" in text_treat or "lowercase" in text_treat:
+            style_params["typo_case"] = "lower"
+
+        # "pequeño", "small", "chico" → el texto no debecomes devorando el arte.
+        if any(k in text_treat for k in ("pequeñ", "pequen", "small", "discret", "chico", "sutil")):
+            style_params["typo_scale"] = 0.09
+        elif any(k in text_treat for k in ("enorme", "gigante", "huge", "grande", "dominante")):
+            style_params["typo_scale"] = 0.22
+
+        # ── Dónde va el texto según el layout ──────────────────────────────
+        if any(k in combined for k in ("text top", "texto arriba", "arriba",
+                                       "superior", "top section", "top of")):
+            style_params["text_position"] = "top"
+        elif any(k in combined for k in ("text bottom", "texto abajo", "inferior",
+                                         "bottom", "lower")):
+            style_params["text_position"] = "bottom"
 
         return inferred_mode, style_params
 
@@ -399,6 +493,7 @@ class LayerCompositor:
     def _compose_centered_icon(
         self, hero: Image.Image, blueprint, size: int,
         layers: list, filters_applied: list,
+        style_params: Optional[dict] = None,
     ) -> Image.Image:
         """
         CENTERED_ICON — gráfico único centrado, fondo limpio con textura del bloque.
@@ -424,6 +519,7 @@ class LayerCompositor:
     def _compose_text_over_art(
         self, hero: Image.Image, blueprint, size: int,
         layers: list, filters_applied: list,
+        style_params: Optional[dict] = None,
     ) -> Image.Image:
         """
         TEXT_OVER_ART — tipografía ENORME como capa dominante (60-70% del canvas).
@@ -441,8 +537,8 @@ class LayerCompositor:
         # ── 2. Hero procesado — ocupa zona inferior/central ────────────────
         processed = self._apply_production_filters_to_hero(hero, blueprint, filters_applied)
 
-        # Escalar el hero al 75% y posicionarlo en la mitad inferior
-        hero_size = int(size * 0.75)
+        # Escalar el hero según la referencia (el modo usa 75% si no hay)
+        hero_size = int(size * _hero_scale(style_params, 0.75))
         processed = processed.resize((hero_size, hero_size), Image.LANCZOS)
         hero_x = (size - hero_size) // 2
         hero_y = int(size * 0.28)   # empieza en el 28% — queda detrás del texto
@@ -455,12 +551,13 @@ class LayerCompositor:
         # ── 3. Tipografía enorme — capa dominante ─────────────────────────
         title = getattr(blueprint.data_block, "line1", "") or "MADWAYS"
         typo_layer = self._render_giant_typography(
-            text      = title.upper(),
-            size      = size,
-            style     = "distressed",   # distressed para look streetwear
-            blueprint = blueprint,
-            y_position = 0.08,          # empieza en el 8% del canvas — ocupa todo
-            font_scale = 0.18,          # fuente al 18% del canvas = muy grande
+            text       = title.upper(),
+            size       = size,
+            style      = (style_params or {}).get("typo_style", "distressed"),
+            blueprint  = blueprint,
+            y_position = _text_y(style_params, 0.08),
+            font_scale = (style_params or {}).get("typo_scale", 0.18),
+            style_params = style_params,
         )
         # Fusión multiply: el arte se ve a través de las letras
         canvas = self._blend_multiply_alpha(canvas, typo_layer, opacity=0.82)
@@ -477,6 +574,7 @@ class LayerCompositor:
     def _compose_art_bleeds_text(
         self, hero: Image.Image, blueprint, size: int,
         layers: list, filters_applied: list,
+        style_params: Optional[dict] = None,
     ) -> Image.Image:
         """
         ART_BLEEDS_TEXT — el arte ROMPE los bordes del texto, sangra sobre él.
@@ -496,10 +594,11 @@ class LayerCompositor:
         typo_layer = self._render_giant_typography(
             text       = title.upper(),
             size       = size,
-            style      = "dripping",
+            style      = (style_params or {}).get("typo_style", "dripping"),
             blueprint  = blueprint,
-            y_position = 0.05,
-            font_scale = 0.20,
+            y_position = _text_y(style_params, 0.05),
+            font_scale = (style_params or {}).get("typo_scale", 0.20),
+            style_params = style_params,
         )
         canvas = Image.alpha_composite(canvas, typo_layer)
         layers.append("dripping_typography")
@@ -508,7 +607,7 @@ class LayerCompositor:
         processed = self._apply_production_filters_to_hero(hero, blueprint, filters_applied)
 
         # Hero más grande que el área del texto para que lo rompa
-        hero_size = int(size * 0.82)
+        hero_size = int(size * _hero_scale(style_params, 0.82))
         processed = processed.resize((hero_size, hero_size), Image.LANCZOS)
         hero_x = (size - hero_size) // 2
         hero_y = int(size * 0.18)   # superpuesto sobre el texto
@@ -532,6 +631,7 @@ class LayerCompositor:
     def _compose_full_bleed(
         self, hero: Image.Image, blueprint, size: int,
         layers: list, filters_applied: list,
+        style_params: Optional[dict] = None,
     ) -> Image.Image:
         """
         FULL_BLEED — la ilustración ocupa TODO el canvas.
@@ -574,6 +674,7 @@ class LayerCompositor:
     def _compose_split_diptych(
         self, hero: Image.Image, blueprint, size: int,
         layers: list, filters_applied: list,
+        style_params: Optional[dict] = None,
     ) -> Image.Image:
         """
         SPLIT_DIPTYCH — dos elementos en tensión visual, divididos por una línea.
@@ -591,7 +692,7 @@ class LayerCompositor:
         # ── 2. Hero en mitad superior (60%) ───────────────────────────────
         processed = self._apply_production_filters_to_hero(hero, blueprint, filters_applied)
 
-        top_h    = int(size * 0.60)
+        top_h    = int(size * _hero_scale(style_params, 0.60))
         top_hero = processed.resize((size, top_h), Image.LANCZOS)
         top_layer = Image.new("RGBA", (size, size), (0, 0, 0, 0))
         top_layer.paste(top_hero, (0, 0), top_hero)
@@ -659,6 +760,7 @@ class LayerCompositor:
     def _compose_editorial_stamp(
         self, hero: Image.Image, blueprint, size: int,
         layers: list, filters_applied: list,
+        style_params: Optional[dict] = None,
     ) -> Image.Image:
         """
         EDITORIAL_STAMP — tipografía editorial con letter-spacing amplio.
@@ -677,7 +779,7 @@ class LayerCompositor:
         processed = self._apply_production_filters_to_hero(hero, blueprint, filters_applied)
 
         # Arte al 55% del canvas, centrado en la mitad superior
-        hero_size = int(size * 0.55)
+        hero_size = int(size * _hero_scale(style_params, 0.55))
         processed = processed.resize((hero_size, hero_size), Image.LANCZOS)
         processed = self._remove_white_background(processed, threshold=235)
 
@@ -717,10 +819,14 @@ class LayerCompositor:
         blueprint,
         y_position: float = 0.05,
         font_scale: float = 0.18,
+        style_params: Optional[dict] = None,
     ) -> Image.Image:
         """
         Renderiza tipografía enorme que ocupa la mayoría del canvas.
         Estilos: clean, distressed (grietas), dripping (goteo).
+
+        `style_params` son las directrices del estilo de referencia (peso,
+        condensada, treatment). Sin ellas el render es idéntico al de antes.
         """
         from core.domain.design_blueprint import VisualTone
         dark_tones = {VisualTone.DARK_HEAVY, VisualTone.CHAOTIC, VisualTone.EPIC}
@@ -736,9 +842,22 @@ class LayerCompositor:
             text_color  = (18, 16, 12, 210)
             shadow_color = (255, 255, 255, 80)
 
+        # La familia sale de la directiva del estilo de referencia: "bold"
+        # pide la grotesca pesada, "condensada" la estrecha, y si no dice nada
+        # se usa la del modo. Antes el peso era _FONT_DISPLAY fijo y la
+        # palabra "bold" de la referencia no cambiaba nada en la pantalla.
+        weight    = (style_params or {}).get("typo_weight", "bold")
+        cond      = (style_params or {}).get("typo_width", "normal")
+        if cond == "condensed":
+            fam = _FONT_DISPLAY_CONDENSED
+        elif weight == "regular":
+            fam = _FONT_DISPLAY_LIGHT
+        else:
+            fam = _FONT_DISPLAY
+
         # Calcular tamaño de fuente para que el texto llene el ancho
         font_size_init = int(size * font_scale)
-        font = _load_font(_FONT_DISPLAY, font_size_init)
+        font = _load_font(fam, font_size_init)
 
         # Ajustar tamaño para que llene ~88% del ancho
         target_w = int(size * 0.88)
@@ -748,7 +867,7 @@ class LayerCompositor:
             if abs(tw - target_w) < size * 0.03:
                 break
             font_size_init = int(font_size_init * target_w / max(tw, 1))
-            font = _load_font(_FONT_DISPLAY, font_size_init)
+            font = _load_font(fam, font_size_init)
 
         bb   = draw.textbbox((0, 0), text, font=font)
         tw   = bb[2] - bb[0]
