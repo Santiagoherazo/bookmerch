@@ -10,12 +10,23 @@ const VITE_API_KEY = import.meta.env.VITE_API_KEY || ''
 // backend entra en modo estricto (ADMIN_KEY en .env del backend).
 const VITE_ADMIN_KEY = import.meta.env.VITE_ADMIN_KEY || ''
 
+// El mensaje crudo de fetch es "Failed to fetch": en inglés y sin decir qué
+// hacer. Era lo único que veía la persona cuando el backend no contestaba,
+// junto a un "todavía no hay libros" que Mentía sobre los tres libros que sí
+// había. Traducirlo acá, donde nace, es el único lugar que hace falta.
+export const NETWORK_MSG = 'No se pudo contactar al servidor. Puede que esté reiniciando; si sigue así, revisá que el backend esté levantado.'
+
 export function apiFetch(input, init = {}) {
   const headers = new Headers(init.headers || {})
   if (VITE_API_KEY) headers.set('X-Api-Key', VITE_API_KEY)
   if (VITE_ADMIN_KEY) headers.set('X-Admin-Key', VITE_ADMIN_KEY)
-  return fetch(input, { ...init, headers })
+  return fetch(input, { ...init, headers }).catch((err) => {
+    // fetch() sólo rechaza cuando no hubo respuesta: servidor caído, DNS,
+    // CORS, offline.
+    throw new ApiError(0, NETWORK_MSG, 'NETWORK', null, { causa: err })
+  })
 }
+
 
 export const API = {
   books:         () => `${BASE}/books`,
@@ -79,12 +90,13 @@ export const API = {
 // Object]" y el frontend no tenía NINGUNA forma de distinguir "el pipeline está
 // ocupado, esperá" de "se rompió algo". Esto tipa el error.
 export class ApiError extends Error {
-  constructor(status, message, code = null, payload = null) {
+  constructor(status, message, code = null, payload = null, extra = null) {
     super(message)
     this.name = 'ApiError'
     this.status = status
     this.code = code
     this.payload = payload
+    if (extra) Object.assign(this, extra)
   }
   // Hay un análisis/generación en curso. No es un fallo: es una espera.
   get isPipelineBusy() {

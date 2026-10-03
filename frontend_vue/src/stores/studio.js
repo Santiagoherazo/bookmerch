@@ -148,7 +148,11 @@ export const useStudioStore = defineStore('studio', {
           epoca: b.epoca || '',
           ideas: b.ideas || [],
         }))
-      } catch (e) { this.error = e.message }
+      } catch (e) {
+        // El mensaje ya viene traducido desde api.js. No dejar que un error
+        // de red haga parecer que no hay libros.
+        this.error = e?.message || 'No se pudo cargar la biblioteca.'
+      }
       finally { this.loading = false }
     },
 
