@@ -9,7 +9,7 @@ import redis.asyncio as _redis_async
 from fastapi import APIRouter, HTTPException, Depends, Query
 from fastapi.responses import Response
 from typing import Literal, Optional
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from container import get_container, WebContainer as Container
 from api.routers.mockup import (
     F3_POSITIONS,
@@ -117,12 +117,25 @@ class GenerateRequest(BaseModel):
     book_id:          str
     idea_index:       int = Field(ge=0, description="índice de la idea; fuera de rango lo valida el use case con 404")
     garment:          Literal["tshirt", "hoodie", "longsleeve", "totebag", "cap", "poster"] = "tshirt"
-    style:            str = Field(default="lineart", min_length=1, max_length=64)
-    custom_prompt:    str = ""
+    # FIX: style era un str libre. DesignStyle(style) en design_use_cases lanza
+    # ValueError con un valor desconocido y esa excepción no la envolvía nadie:
+    # pedir style="mural" devolvía 500. El enum es un 422, no un crash.
+    style:            Literal["lineart", "vintage", "minimal", "gothic",
+                              "psychedelic", "botanical", "brutalist"] = "lineart"
+    custom_prompt:    str = Field(default="", max_length=4000)
     learned_style_id: str = ""
-    garment_color:    str = Field(default="1A1A1A", pattern=r"^#[0-9A-Fa-f]{6}$",
-                                   description="hex de 6 dígitos con #; sin # el renderer no encuentra el color y cae al default")
+    # El hex interno NO lleva '#' (render_garment hace lstrip("#"), garments.py
+    # arma f"#{color}" y los defaults de worker/use_cases son "1A1A1A"), así que
+    # el patrón con # obligatorio rechazaba el propio default del frontend con
+    # 422. Se acepta con o sin # y se normaliza a la forma interna sin #.
+    garment_color:    str = Field(default="1A1A1A", pattern=r"^#?[0-9A-Fa-f]{6}$",
+                                   description="hex de 6 dígitos, con o sin #")
     trend_key:        str = ""          # FIX: tendencia seleccionada (y2k_revival, dark_academia, etc.)
+
+    @field_validator("garment_color")
+    @classmethod
+    def _norm_color(cls, v: str) -> str:
+        return v.lstrip("#").upper()
 
 
 def _scene_for_api(compositor_meta, design_id: str = "") -> Optional[dict]:

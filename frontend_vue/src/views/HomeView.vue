@@ -134,7 +134,7 @@
         </div>
       </article>
     </div>
-    <div v-if="!store.loading && !store.books.length" class="empty-state">
+    <div v-if="!store.loading && !store.books.length && !store.error" class="empty-state">
       <strong>Todavía no hay libros</strong>
       Subí el primer PDF y el motor va a extraer las ideas de merch.
     </div>
