@@ -679,18 +679,51 @@ class RedisGpuJobRepository(GpuJobRepository):
         if not result:
             return None
         _, job_id = result
-        raw = await self._r.get(f"{self.JOB_PREFIX}{job_id}")
-        if not raw:
-            L.warn(f"Job {job_id} en cola pero sin datos en Redis — descartando")
+        # FIX: BLPOP saca el id de la lista, pero los datos del job están en
+        # otra key. Si la lectura falla en medio (Redis reiniciado, conexión
+        # caída, blip de red), el job ya no está en la cola y nadie lo tiene:
+        # el diseño se queda en 'queued' para siempre, sin trabajo ni error que
+        # lo explique. Pasó de verdad — un generate respondió 202 y su job
+        # desapareció mientras el worker terminaba el anterior contra el Redis
+        # que se le había cerrado. Se devuelve al frente de la cola: si al
+        # reintento tampoco se puede leer, el worker se va a reiniciar y en el
+        # arranque el rescate lo encuentra, pero un blip no puede comerse un
+        # job entero.
+        try:
+            raw = await self._r.get(f"{self.JOB_PREFIX}{job_id}")
+            if not raw:
+                L.warn(f"Job {job_id} en cola pero sin datos en Redis — descartando")
+                return None
+            job = _dict_to_job(json.loads(raw))
+            # FIX v38-CRIT-2: marcar el job como "processing" en Redis para que
+            # el orphan recovery al reinicio pueda detectarlo y reencolarlo.
+            # FIX EJ-5: con TTL (ver _PROCESSING_TTL) para que un job huérfano
+            # nunca quede forever sin expirar.
+            await self.update_job_status(job_id, "processing", ttl_seconds=self._PROCESSING_TTL)
+        except Exception as exc:
+            L.warn(
+                f"Job {job_id} ya desencolado pero ilegible ({type(exc).__name__}: "
+                f"{exc}) — se reinserta en la cabeza de la cola en vez de perderlo"
+            )
+            await self._devolver_al_frente(job_id)
             return None
-        job = _dict_to_job(json.loads(raw))
-        # FIX v38-CRIT-2: marcar el job como "processing" en Redis para que
-        # el orphan recovery al reinicio pueda detectarlo y reencolarlo.
-        # FIX EJ-5: con TTL (ver _PROCESSING_TTL) para que un job huérfano
-        # nunca quede forever sin expirar.
-        await self.update_job_status(job_id, "processing", ttl_seconds=self._PROCESSING_TTL)
         L.info(f"Job desencolado: id={job.id}  type={job.type.value}  design={job.design_id}")
         return job
+
+    async def _devolver_al_frente(self, job_id: str) -> None:
+        """Reinserta un job desencolado en la cabeza de la cola.
+
+        RPUSHLPUSH con la misma lista es el idiom de push-a-front: el id sale
+        por la cola y vuelve a entrar primero, así no se reordena detrás de los
+        jobs que llegaron después. El sleep evita el loop caliente cuando Redis
+        sigue caído: sin él, el worker que-sense este job una y otra vez sin
+        llegar nunca a esperar de verdad.
+        """
+        try:
+            await self._r.rpushlpush(self.QUEUE_KEY, self.QUEUE_KEY, job_id)
+        except Exception as exc:
+            _get_logger().warn(f"No se pudo reinsertar el job {job_id}: {exc}")
+        await asyncio.sleep(3)
 
     async def update_job_status(self, job_id: str, status: str, ttl_seconds: int | None = None) -> None:
         raw = await self._r.get(f"{self.JOB_PREFIX}{job_id}")

@@ -3575,6 +3575,20 @@ async def main():
                         f"LLM={mode} GPU_owner={state.owner.value} "
                         f"(VRAM: ver GET {settings.orchestrator_url}/health)"
                     )
+                    # El rescate de atascados sólo corría en el arranque. Un
+                    # design al que se le pierde el job (Redis reiniciado deja
+                    # la cola vacía y design.status sigue en queued) quedaba
+                    # esperando a que alguien reiniciara el worker a mano: en la
+                    # UI decía "en cola" para siempre, sin error. Con la cola
+                    # vacía no hay nada que este rescate pueda pisar, así que
+                    # se repite cada 5 min de reposo.
+                    try:
+                        _stuck = await _recover_stuck_designs(c, _r_hb)
+                        _stuck += await _recover_stuck_books(c, _r_hb)
+                        if _stuck:
+                            L.warn(f"Rescate en reposo: {_stuck} atascado(s) recuperados")
+                    except Exception as _rs:
+                        L.warn(f"Rescate en reposo: no se pudo verificar — {_rs}")
                 continue
 
             idle_count = 0
