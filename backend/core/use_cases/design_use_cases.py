@@ -39,14 +39,10 @@ class CreateDesignUseCase:
                 f"Idea index {idea_index} out of range (book has {len(book.ideas or [])} ideas)"
             )
         idea = book.ideas[idea_index]
-        try:
-            garment_type = GarmentType(garment)
-        except ValueError:
-            garment_type = GarmentType.TSHIRT
-        try:
-            design_style = DesignStyle(style)
-        except ValueError:
-            design_style = DesignStyle.LINEART
+        # Sin fallback: el borde ya valida, y si un llamador interno pasa un
+        # valor que no existe tiene quenos enteramos, no fabricar una camiseta.
+        garment_type = GarmentType(garment)
+        design_style = DesignStyle(style)
 
         prompt   = custom_prompt.strip() if custom_prompt else idea.prompt_en
         negative = idea.negative_prompt

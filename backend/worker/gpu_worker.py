@@ -91,6 +91,22 @@ _ISOLATED_SUBJECT = (
 )
 
 
+def _trend_section_de(trend_key):
+    """La sección de tendencia armada, o cadena vacía si no se puede.
+
+    Import perezoso a propósito: `infrastructure.skills` arrastra más de lo
+    que el worker necesita al arrancar. Si el import falla la tendencia se
+    pierde, pero el build sigue en vez de morir en el import.
+    """
+    if not trend_key:
+        return ""
+    try:
+        from infrastructure.skills import build_trend_section
+        return build_trend_section(trend_key)
+    except Exception:
+        return ""
+
+
 def _scene_fallback(design_id: str, complement_plan: Optional[dict],
                     graphic_assets: Optional[list[dict]]) -> Optional[dict]:
     """SceneGraph mínimo cuando LayerCompositor no llegó a correr.
@@ -1479,6 +1495,14 @@ async def handle_generate(job, c) -> None:
                         # generate había aplicado.
                         trend_key         = getattr(design, "trend_key", None)
                                           or getattr(job, "trend_key", None) or None,
+                        # La sección va ARMADA, no la clave: el orquestrador
+                        # corre en otro contenedor sin `infrastructure.skills`,
+                        # así que si le mandamos sólo la clave no puede
+                        # resolver CURRENT_TRENDS y la tendencia se pierde
+                        # sin error. La redacción queda en un solo lado.
+                        trend_section     = _trend_section_de(
+                                          getattr(design, "trend_key", None)
+                                          or getattr(job, "trend_key", None) or None),
                         blueprint_context = get_blueprint_context_for_refine(blueprint),
                         flux_tech_section = _flux_tech_section or None,
                         tono_dominante    = getattr(analysis, "tono_dominante", "") if analysis else "",

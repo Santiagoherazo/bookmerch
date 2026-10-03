@@ -172,12 +172,15 @@ class OrchestratorLlmAdapter(LlmPort):
 
     async def refine_prompt(self, idea: DesignIdea, garment: str, style: str, learned_style: dict | None = None,
                              blueprint_context: str | None = None, flux_tech_section: str | None = None,
-                             tono_dominante: str = "", technical_section: str | None = None) -> dict:
+                             tono_dominante: str = "", technical_section: str | None = None,
+                             trend_key: str | None = None,
+                             trend_section: str = "") -> dict:
         return await _rpc(
             self._url, "llm", "refine_prompt",
             kwargs={"idea": idea, "garment": garment, "style": style, "learned_style": learned_style,
                     "blueprint_context": blueprint_context, "flux_tech_section": flux_tech_section,
-                    "tono_dominante": tono_dominante, "technical_section": technical_section},
+                    "tono_dominante": tono_dominante, "technical_section": technical_section,
+                    "trend_key": trend_key, "trend_section": trend_section},
             label="refine_prompt",
         )
 

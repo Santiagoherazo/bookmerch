@@ -90,13 +90,22 @@ router = APIRouter(prefix="/api/designs", tags=["designs"])
 
 
 class GenerateRequest(BaseModel):
+    """Validar acá y no adentro del use case.
+
+    execute_build envolvía GarmentType(garment) y DesignStyle(style) en un
+    try/except que caía a TSHIRT y LINEART: pedir una sudadera devolvía una
+    camiseta con un 202 y un "render listo", sin que nadie supiera que el
+    pedido se perdió. Un enum que el usuario puede equivocar es un 422, no
+    un reemplazo silencioso.
+    """
     book_id:          str
-    idea_index:       int
-    garment:          str = "tshirt"
-    style:            str = "lineart"
+    idea_index:       int = Field(ge=0, description="índice de la idea; fuera de rango lo valida el use case con 404")
+    garment:          Literal["tshirt", "hoodie", "longsleeve", "totebag", "cap", "poster"] = "tshirt"
+    style:            str = Field(default="lineart", min_length=1, max_length=64)
     custom_prompt:    str = ""
     learned_style_id: str = ""
-    garment_color:    str = "1A1A1A"   # v48 MADWAYS hex color prenda
+    garment_color:    str = Field(default="1A1A1A", pattern=r"^#[0-9A-Fa-f]{6}$",
+                                   description="hex de 6 dígitos con #; sin # el renderer no encuentra el color y cae al default")
     trend_key:        str = ""          # FIX: tendencia seleccionada (y2k_revival, dark_academia, etc.)
 
 

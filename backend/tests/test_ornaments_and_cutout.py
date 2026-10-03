@@ -603,7 +603,17 @@ def test_refine_prompt_no_tira_la_tendencia():
         "refine_prompt tiene que aceptar trend_key"
     )
     assert "trend_section" in src, "la tendencia tiene que entrar al prompt"
-    assert "CURRENT_TRENDS" in src, "y tiene que salir del catálogo de tendencias"
+
+    # La redacción se mudó a infrastructure.skills.build_trend_section para que el
+    # orquestrador, que corre en otro contenedor, pueda recibirla ya armada. Lo
+    # que no puede cambiar es de dónde sale: el catálogo de tendencias.
+    from infrastructure.skills import build_trend_section
+    assert "CURRENT_TRENDS" in inspect.getsource(build_trend_section), (
+        "la sección tiene que salir del catálogo de tendencias")
+    assert build_trend_section("hyperpop_graphic"), (
+        "una tendencia del catálogo tiene que dar sección")
+    assert build_trend_section("no-existe") == "", (
+        "una tendencia inexistente no puede inventar texto")
 
 
 def test_per_side_rellena_hasta_que_las_dos_caras_llegan():

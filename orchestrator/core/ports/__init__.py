@@ -164,7 +164,9 @@ class LlmPort(ABC):
 
     @abstractmethod
     async def refine_prompt(self, idea: DesignIdea, garment: str, style: str, learned_style: dict | None = None,
-                             blueprint_context: str | None = None, tono_dominante: str = "") -> dict: ...
+                             blueprint_context: str | None = None, tono_dominante: str = "",
+                             trend_key: str | None = None,
+                             trend_section: str = "") -> dict: ...
 
     @abstractmethod
     async def ping(self) -> dict: ...

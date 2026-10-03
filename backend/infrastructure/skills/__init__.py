@@ -385,6 +385,31 @@ def _garment_placement(garment: str) -> dict:
 
 # ── Trend-aware Prompt Builder ────────────────────────────────────────────
 
+def build_trend_section(trend_key: str | None) -> str:
+    """La sección de tendencia YA redactada, para mandarla por RPC al orquestrador.
+
+    El worker resuelve la tendencia acá y manda el texto, no la clave: el
+    contenedor del orquestrador monta ./orchestrator como /app y no tiene
+    `infrastructure.skills`, así que si le pasáramos la clave no podría
+    resolver CURRENT_TRENDS y la sección saldría vacía sin ningún error.
+    La redacción queda así en un solo lado.
+    """
+    if not trend_key:
+        return ""
+    tr = CURRENT_TRENDS.get(trend_key) or {}
+    suf, neg = tr.get("prompt_suffix", ""), tr.get("negative_suffix", "")
+    if not suf:
+        return ""
+    return (
+        f"\n\nTENDENCIA ELEGIDA (obligatorio — define el LOOK):"
+        f"\n- {suf}"
+        + (f"\n- Evitar: {neg}" if neg else "")
+        + "\nEl resultado tiene que leerse como esa tendencia, no como "
+          " merch genérico. Aplícala sobre el sujeto de la idea, sin "
+          "cambiar el sujeto."
+    )
+
+
 def build_trend_prompt(base_prompt: str, trend_key: str, style: str, garment: str,
                         learned_style: dict | None = None) -> tuple[str, str]:
     """

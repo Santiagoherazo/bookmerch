@@ -1951,7 +1951,8 @@ Responde SOLO con array JSON de {n} objetos, mismo formato que una idea normal:
                           flux_tech_section: str | None = None,
                           tono_dominante: str = "",
                           technical_section: str | None = None,
-                          trend_key: str | None = None) -> dict:
+                          trend_key: str | None = None,
+                          trend_section: str | None = None) -> dict:
         # v58: flux_tech_section = resultados de búsqueda en internet sobre técnicas
         # de ilustración y prompting para Flux — se inyecta en el prompt del LLM.
         # trend_key = la tendencia que la persona eligió. refine_prompt RECONSTRUYE
@@ -2060,24 +2061,13 @@ Responde SOLO con array JSON de {n} objetos, mismo formato que una idea normal:
         # Va antes de la del estilo aprendido: la tendencia decide el look
         # general (metal, butterflies, grano) y el estilo de referencia decide
         # la técnica y la composición encima.
-        trend_section = ""
-        if trend_key:
+        trend_section = trend_section or ""
+        if not trend_section and trend_key:
             try:
-                from infrastructure.skills import CURRENT_TRENDS
-                _tr = CURRENT_TRENDS.get(trend_key) or {}
-                _tr_prompt = _tr.get("prompt_suffix", "")
-                _tr_neg    = _tr.get("negative_suffix", "")
+                from infrastructure.skills import build_trend_section
+                trend_section = build_trend_section(trend_key)
             except Exception:
-                _tr_prompt, _tr_neg = "", ""
-            if _tr_prompt:
-                trend_section = (
-                    f"\n\nTENDENCIA ELEGIDA (obligatorio — define el LOOK):"
-                    f"\n- {_tr_prompt}"
-                    + (f"\n- Evitar: {_tr_neg}" if _tr_neg else "")
-                    + "\nEl resultado tiene que leerse como esa tendencia, no como "
-                      " merch genérico. Aplícala sobre el sujeto de la idea, sin "
-                      "cambiar el sujeto."
-                )
+                trend_section = ""
 
         # ── Sección de blueprint literario si existe ─────────────────────
         blueprint_section = ""
