@@ -36,6 +36,8 @@ RGB = Tuple[int, int, int]
 SS = 4                      # sobreescalado del lienzo
 OUT_SIZE = 1024             # lado del PNG final
 MIN_INK_COVERAGE = 0.012    # 1.2% — por debajo de esto el adorno no sirve
+VARIANT_MAX_DEG = 11.0      # inclinación máxima que puede agregar la descripción
+VARIANT_INSET = 0.90        # margen para que la inclinación no recorte el adorno
 
 #: Fuentes para los roles que llevan texto dentro (numeral, cinta, etiqueta).
 #: El usuario pidió letras y textos, no sólo formas: sin esto, una cinta con
@@ -567,6 +569,33 @@ TEXT_ROLES = ("number", "ribbon", "label")
 
 # ── API ────────────────────────────────────────────────────────────────────
 
+def aplicar_variante(img: Image.Image, design_id: str, role: str,
+                     description: str) -> Image.Image:
+    """Inclina el adorno según su descripción.
+
+    Los dibujadores de badge|motif|border|corner son geometría fija: no
+    consumen el azar y sólo reaccionan a `pick_flavor`, que es una palabra
+    clave entre diez. Con eso "Redibujar este" devolvía el mismo PNG byte a
+    byte para 6 de los 14 componentes de un build real, y para los cuatro
+    textos de prueba, el de un applique daba siempre el mismo dibujo.
+
+    La variación sale de la misma semilla estable que ya usaba el resto, así
+    que la misma descripción sigue dando siempre el mismo adorno: cambia lo
+    que el usuario pidió, no el azar entre corridas.
+    """
+    rng = _Rng(seed_for(design_id, role, description) ^ 0x5EED)
+    angulo = rng.uniform(-VARIANT_MAX_DEG, VARIANT_MAX_DEG)
+    if abs(angulo) < 0.4:
+        return img
+    lado = img.width
+    marco = Image.new("RGBA", (lado, lado), (0, 0, 0, 0))
+    pequeno = img.resize((int(lado * VARIANT_INSET), int(lado * VARIANT_INSET)),
+                         Image.LANCZOS)
+    marco.paste(pequeno, ((lado - pequeno.width) // 2, (lado - pequeno.height) // 2))
+    return marco.rotate(angulo, resample=Image.BICUBIC, expand=False,
+                        fillcolor=(0, 0, 0, 0))
+
+
 def render_ornament(
     role: str,
     description: str = "",
@@ -586,7 +615,12 @@ def render_ornament(
     blanco, que es el fallo que hizo inútil todo esto.
     """
     role = (role or "badge").lower().strip()
-    draw_fn = _ROLE_DRAW.get(role, _draw_badge)
+    if role not in _ROLE_DRAW:
+        # Un rol desconocido es el badge, no "casi el badge": normalizarlo acá
+        # y no en el dispatch mantiene Seeds, variante y dibujador de acuerdo,
+        # así el fallback produce exactamente el mismo PNG que pedir badge.
+        role = "badge"
+    draw_fn = _ROLE_DRAW[role]
     flavor = pick_flavor(description)
     text = str(text or "").strip()
 
@@ -614,7 +648,7 @@ def render_ornament(
                     max(2, int(size * SS * 0.0075)), "radiant")
         img = big.resize((size, size), Image.LANCZOS)
 
-    return img
+    return aplicar_variante(img, design_id, role, description)
 
 
 def ink_coverage(img: Image.Image) -> float:

@@ -83,6 +83,46 @@ def test_ornamento_es_determinista(role):
     assert ba.getvalue() == bb.getvalue()
 
 
+TEXTOS = (
+    "hoja bordada en hilo verde",
+    "circulo desgastado con la palabra REFIJAR",
+    "triangulo geometrico cromado",
+    "mariposa con alas de crystals",
+)
+
+
+@pytest.mark.parametrize("role", ROLES)
+def test_cada_descripcion_cambia_el_adorno(role):
+    """Bug real: 6 de los 14 componentes de un build eran el mismo archivo
+    byte a byte, y los cuatro textos de prueba daban un solo dibujo en
+    applique. Los dibujadores de badge|motif|border|corner no consumen el azar
+    y solo reaccionan a pick_flavor, que es una palabra clave entre diez, asi
+    que "Redibujar este" con otro texto no cambiaba nada de lo que se veia."""
+    vistos = set()
+    for texto in TEXTOS:
+        img = render_ornament(role=role, description=texto, ink=(45, 41, 36),
+                              design_id="efb37074|3")
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        vistos.add(buf.getvalue())
+        assert ink_coverage(img) >= 0.012, f"{role} se quedo sin tinta"
+    assert len(vistos) == len(TEXTOS), f"{role}: dos textos dieron el mismo dibujo"
+
+
+@pytest.mark.parametrize("role", ROLES)
+def test_la_variante_no_rompe_el_determinismo(role):
+    """La inclinacion viene de la semilla estable, no de un azar de corrida:
+    la misma descripcion tiene que seguir dando el mismo PNG."""
+    a = render_ornament(role=role, description=TEXTOS[1], ink=(45, 41, 36),
+                        design_id="efb37074|4")
+    b = render_ornament(role=role, description=TEXTOS[1], ink=(45, 41, 36),
+                        design_id="efb37074|4")
+    ba, bb = io.BytesIO(), io.BytesIO()
+    a.save(ba, format="PNG")
+    b.save(bb, format="PNG")
+    assert ba.getvalue() == bb.getvalue()
+
+
 def test_semilla_depende_del_id_del_rol_y_de_la_descripcion():
     assert seed_for("diseño-a", "badge", "x") != seed_for("diseño-b", "badge", "x")
     assert seed_for("diseño-a", "badge", "x") != seed_for("diseño-a", "motif", "x")
