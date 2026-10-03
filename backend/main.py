@@ -25,6 +25,7 @@ from api.routers.garments import router as garments_router
 from api.routers.knowledge import router as knowledge_router
 from api.routers.technical_docs import router as technical_docs_router
 from config import settings, APP_VERSION
+from core.use_cases.book_use_cases import PipelineLockUnavailableError
 
 log = logging.getLogger(__name__)
 
@@ -58,6 +59,26 @@ async def recursion_handler(request: Request, exc: RecursionError):
 @app.exception_handler(RuntimeError)
 async def runtime_error_handler(request: Request, exc: RuntimeError):
     return JSONResponse(status_code=503, content={"detail": str(exc)})
+
+
+@app.exception_handler(PipelineLockUnavailableError)
+async def pipeline_lock_unavailable_handler(request: Request, exc: PipelineLockUnavailableError):
+    """Redis no responde y el lock global no se puede leer ni tomar.
+
+    Se responde 503 y no 500: no es un error de la request ni un bug de la
+    app, es una dependencia caída, y es la única respuesta que le permite al
+    cliente reintentar. El 500 anterior además se comía el mensaje real.
+    """
+    return JSONResponse(
+        status_code=503,
+        content={
+            "detail": {
+                "code":    "LOCK_UNAVAILABLE",
+                "message": "No se puede verificar si hay una operación en curso porque el "
+                           "servicio de bloqueo no responde. Reintentá en un momento.",
+            }
+        },
+    )
 
 
 @app.on_event("startup")

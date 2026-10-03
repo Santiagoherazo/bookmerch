@@ -39,6 +39,19 @@ class PipelineBusyError(Exception):
     pass
 
 
+class PipelineLockUnavailableError(Exception):
+    """No se puede ni preguntar si hay un pipeline en curso (Redis caído).
+
+    Distinto de PipelineBusyError a propósito: busy significa "esperá, hay
+    algo corriendo" y se responde 409; esto significa "no puedo verificarlo" y
+    se responde 503. Antes, un Redis caído dejaba la ConnectionError-escapeada
+    y el router devolvía 500 con traceback, que el frontend lee como un bug
+    de la app y no como una dependencia caída.
+    """
+
+    pass
+
+
 def _content_hash(content: bytes) -> str:
     return hashlib.sha256(content).hexdigest()
 
