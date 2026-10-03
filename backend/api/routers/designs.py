@@ -4,6 +4,7 @@ import os
 import json
 import re
 import uuid
+import logging
 import redis.asyncio as _redis_async
 from fastapi import APIRouter, HTTPException, Depends, Query
 from fastapi.responses import Response
@@ -73,8 +74,22 @@ async def _set_active_generation(design_id: str) -> bool:
         return bool(await _redis_client.set(
             _GEN_KEY, design_id, nx=True, ex=_GEN_SESSION_TTL,
         ))
-    except Exception:
-        return False
+    except Exception as exc:
+        # Antes: `except Exception: return False`, y el llamador leía False
+        # como "el lock lo tiene otro". Con Redis caído eso contestaba 409
+        # GENERATION_IN_PROGRESS para siempre, apuntando a una generación
+        # inexistente: la app quedaba trabada sin decir por qué. Fallar el
+        # lock no es lo mismo que no poder preguntar por el lock.
+        _log.warning("no se pudo tomar el lock de generación: %s", exc)
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "code":    "LOCK_UNAVAILABLE",
+                "message": "No se puede verificar si hay una generación en curso "
+                           "porque el servicio de bloqueo no responde. Reintentá "
+                           "en un momento.",
+            },
+        ) from exc
 
 
 async def _clear_active_generation(design_id: str) -> None:
@@ -87,6 +102,7 @@ async def _clear_active_generation(design_id: str) -> None:
         pass
 
 router = APIRouter(prefix="/api/designs", tags=["designs"])
+_log = logging.getLogger("bookmerch.designs")
 
 
 class GenerateRequest(BaseModel):
