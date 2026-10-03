@@ -1760,12 +1760,13 @@ class LayerCompositor:
             return margin, x, y, el_size
 
         n_slots = len(cls._SLOT_ANCHORS)
-        first = cls._ROLE_FIRST_SLOT.get(role)
-        # El primer elemento de cada rol cae en su plaza de honor y el resto
-        # avanza desde ahí, así que un motivo y una insignia no se pisan aunque
-        # el plan los pida juntos. Los roles sin plaza propia van por orden de
-        # lectura y lo mismo.
-        slot = (first + index) % n_slots if first is not None else index % n_slots
+        # La plaza se saca del índice GLOBAL, no de la plaza de honor del rol
+        # más el índice: esa suma parecía fina ("un motivo y una insignia no se
+        # pisan") pero no lo es. Con los roles mezclados del inventario real,
+        # 14 extras daban 4 colisiones, dos con caja idéntica al píxel — el
+        # índice global es inyectivo sobre los 16 huecos, así que ningún par de
+        # adornos cae en la misma plaza.
+        slot = index % n_slots
         ax, ay, mult = cls._SLOT_ANCHORS[slot]
 
         el_size = max(20, min(int(el_size * mult), int(min(zone_w, zone_h) * 0.42)))

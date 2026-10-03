@@ -265,6 +265,12 @@ def _design_to_dict(d: Design) -> dict:
         "composed_url":          getattr(d, "composed_url",          None),
         "print_asset_url":       getattr(d, "print_asset_url",       None),
         "compositor_meta":       getattr(d, "compositor_meta",       None),
+        # F3: arte de frente y plan de complementos. Faltaban los dos, así que
+        # al releer un diseño desde Redis el arte del frente volvía None y con
+        # él se caía la composición: el mismo fallo que ya arregló "FIX A2" para
+        # los campos Tech Pack, repetido dos endpoints más.
+        "front_art_url":         getattr(d, "front_art_url",         None),
+        "complement_plan":       getattr(d, "complement_plan",       None),
     }
 
 
@@ -284,6 +290,8 @@ def _dict_to_design(d: dict) -> Design:
         progress=d.get("progress", 0),
         image_url_back=d.get("image_url_back"),
         # FIX A2: restaurar campos Tech Pack al deserializar
+        front_art_url=d.get("front_art_url"),
+        complement_plan=d.get("complement_plan"),
         narrative=d.get("narrative"),
         print_svg_url=d.get("print_svg_url"),
         print_svg_layers=d.get("print_svg_layers"),

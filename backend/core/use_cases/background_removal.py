@@ -88,9 +88,22 @@ def remove_background_edge_fill(img_bytes: bytes, tolerance: int = 34) -> bytes:
 
     # Candidato a fondo: claro y poco saturado — el mismo criterio que usaba el
     # umbral, pero aquí sólo para DECIDIR QUÉ ES FONDO, no para borrar.
-    pale = (lum > 220) & (saturation < 40)
+    # Los umbrales salen de `tolerance`, que antes era un parámetro muerto: la
+    # firma prometía un knob y el cuerpo usaba constantes fijas, así que
+    # tolerance=0 y tolerance=255 daban el mismo PNG. Los valores por defecto
+    # reproducen EXACTAMENTE el comportamiento anterior (254-34=220, 74-34=40),
+    # así que este arreglo no cambia un solo píxel de lo que ya salía bien.
+    # Los dos umbrales se mueven en direcciones OPUESTAS y hace falta que así:
+    # más tolerancia recorta más, pero el lumen baja su piso (da igual un gris
+    # oscuro que un blanco) y la saturación sube su techo (da igual un pastel
+    # que un blanco). Con los dos bajando, `tolerance=255`
+    # terminaba exigiendo saturación negativa — imposible — y no recortaba
+    # NADA, que es justo lo contrario de lo que se le pidió.
+    lum_thr = int(max(0, min(255, 254 - int(tolerance))))
+    sat_thr = int(max(0, min(255, int(tolerance) + 6)))
+    pale = (lum > lum_thr) & (saturation < sat_thr)
 
-    # Etiquetado de regiones conectadas y se conservan SÓLO las que tocan el
+    # Etiquetado de regiones conectadas: se conservan SÓLO las que tocan el
     # borde. Eso es exactamente la diferencia con el umbral: el blanco que está
     # encerrado dentro del dibujo no tiene ninguna ruta al borde, así que se
     # conserva. El fondo sí la tiene, y desaparece.

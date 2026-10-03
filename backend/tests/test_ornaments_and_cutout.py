@@ -318,15 +318,34 @@ def test_sin_indice_el_rollover_antiguo_no_cambia():
     assert (x, y) == (m, 1024 - m - s)
 
 
-def test_primer_elemento_de_cada_rol_va_a_su_plaza():
+def test_cada_extra_ocupa_una_plaza_distinta():
+    """La plaza sale del índice GLOBAL, no de la plaza de honor del rol más el
+    índice: esa suma parecía evitar que un motivo y una insignia se pisaran y no
+    lo hacía. Con los roles mezclados del inventario real, 14 extras daban 4
+    colisiones, dos con caja idéntica al píxel.
+
+    Este test usaba un único rol ("motif"), justo el caso donde la suma vieja sí
+    era inyectiva, así que no veía el problema. Ahora usa el reparto real."""
+    plan = ComplementPlan(
+        render_description="x",
+        wordmark=WordmarkSpec(text="STREETWEAR", subtext="Y2K"),
+    )
+    ensure_minimum_elements(plan, side=ElementSide.BOTH)
     comp = LayerCompositor()
-    for role, slot in comp._ROLE_FIRST_SLOT.items():
-        _, x, y, s = comp.graphic_geometry(role, 0.14, 1024, index=0)
-        ax, ay, _ = comp._SLOT_ANCHORS[slot]
-        m = int(1024 * 0.06)
-        zone = 1024 - m * 2
-        assert abs(x - (m + ax * (zone - s))) <= 1, role
-        assert abs(y - (m + ay * (zone - s))) <= 1, role
+    cajas = []
+    for i, el in enumerate(plan.graphic_elements):
+        _, x, y, sz = comp.graphic_geometry(el.role, el.scale, 1024, index=i)
+        cajas.append((x, y, sz))
+    assert len(cajas) == len(set(cajas)), "dos adornos caían en la misma caja"
+
+    # Ni dos cajas se solapan de verdad, que es lo que se ve en la camiseta.
+    for a in range(len(cajas)):
+        for b in range(a + 1, len(cajas)):
+            ax, ay, asz = cajas[a]
+            bx, by, bsz = cajas[b]
+            sep_x = ax + asz <= bx or bx + bsz <= ax
+            sep_y = ay + asz <= by or by + bsz <= ay
+            assert sep_x or sep_y, f"las cajas {a} y {b} se solapan: {cajas[a]} vs {cajas[b]}"
 
 
 def test_el_subtext_no_se_cuenta_dos_veces():
