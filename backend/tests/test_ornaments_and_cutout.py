@@ -640,15 +640,16 @@ def test_per_side_no_hace_dano_si_ya_alcanza():
 
 
 def test_per_side_promueve_en_lugar_de_rebasar_el_tope():
-    """Con el tope de 14 extras no siempre hay margen para agregar: si el LLM
+    """Con el tope de 16 extras no siempre hay margen para agregar: si el LLM
     reparte 5 al frente y 9 al reverso, la única forma de que el frente llegue
     es promover un adorno existente a "both", que no crea nada nuevo."""
     plan = _plan_minimo_llm()          # ya trae 1 extra
-    for _ in range(4):                 # 1 + 4 + 9 = 14, justo el tope
+    # Ajustado al nuevo tope MAX_EXTRA_ELEMENTS = 16
+    for _ in range(4):                 # 1 + 4 + 11 = 16, justo el tope
         plan.graphic_elements.append(
             GraphicElementSpec(prompt="frente", side=ElementSide.FRONT)
         )
-    for _ in range(9):
+    for _ in range(11):
         plan.graphic_elements.append(
             GraphicElementSpec(prompt="reverso", side=ElementSide.BACK)
         )

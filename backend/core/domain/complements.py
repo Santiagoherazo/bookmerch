@@ -98,7 +98,7 @@ MIN_COMPOSITION_ELEMENTS = 15
 
 #: Techo de extras que se generan por build. El determinista dibuja cada uno en
 #: ~0,3 s, así que el límite real es el del print zone, no el del tiempo.
-MAX_EXTRA_ELEMENTS = 14
+MAX_EXTRA_ELEMENTS = 16
 
 
 #: Inventario por defecto para completar una composición corta.

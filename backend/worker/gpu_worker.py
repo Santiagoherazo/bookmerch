@@ -2855,11 +2855,31 @@ async def _forge(c, job, design, ctx: _ForgeCtx) -> None:
             # que es lo que el compositor declara como side="back". Antes
             # imprimía el hero crudo de Flux, así que esas capas no llegaban.
             #
-            # El FRENTE sigue con su propio arte: el compositor ya genera una
-            # variante recortada (front_art) para que las dos caras no salgan
-            # con la misma imagen. Si no hay frente propio, cae al grafo y no
-            # al hero crudo, que al menos ya trae las capas.
-            _front_src = _Path(front_art_path) if front_art_path else print_flat_path
+            # El FRENTE usa el render del grafo filtrado por caras: así aparecen
+            # adornos, wordmark y sello de ese lado. No recortamos al estilo del
+            # front_art (crop), para evitar que queden fuera las piezas.
+            from core.use_cases.layer_compositor import render_scene_print
+            _front_from_graph = None
+            try:
+                front_layers = [
+                    l for l in (scene_json.get("layers") or [])
+                    if isinstance(l, dict)
+                    and (str(l.get("side", "both")).lower() in ("front", "both"))
+                    and l.get("visible", True)
+                ]
+                if front_layers:
+                    scene_front = {
+                        "layers": front_layers,
+                        "meta": scene_json.get("meta"),
+                        "canvas": scene_json.get("canvas"),
+                    }
+                    _front_from_graph = render_scene_print(scene_front, _design_dir, size=job.width)
+                    if _front_from_graph:
+                        fname_front_graph = _design_dir / f"print_flat_front_{_did_short}.png"
+                        fname_front_graph.write_bytes(_front_from_graph)
+            except Exception as e_fg:
+                L.warn(f"no se pudo generar print_flat_front: {e_fg}")
+            _front_src = _Path(fname_front_graph) if _front_from_graph else (_Path(print_flat_path) if print_flat_path else _Path(flux_path))
             _back_src = print_flat_path or flux_path
             L.info(
                 f"MADWAYS — frente: {_Path(_front_src).name if _front_src else '(sin arte)'}"
