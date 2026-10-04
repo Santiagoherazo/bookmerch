@@ -45,7 +45,7 @@ class _Muerto:
             raise ConnectionError("Connection closed by server.")
         return None
 
-    async def rpushlpush(self, src, dst, value):
+    async def lpush(self, key, value):
         # El cliente normal es el que reinserta, no el de BLPOP.
         if self.cola is None:
             raise ConnectionError("redis no responde")

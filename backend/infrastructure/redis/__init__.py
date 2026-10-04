@@ -713,14 +713,12 @@ class RedisGpuJobRepository(GpuJobRepository):
     async def _devolver_al_frente(self, job_id: str) -> None:
         """Reinserta un job desencolado en la cabeza de la cola.
 
-        RPUSHLPUSH con la misma lista es el idiom de push-a-front: el id sale
-        por la cola y vuelve a entrar primero, así no se reordena detrás de los
-        jobs que llegaron después. El sleep evita el loop caliente cuando Redis
-        sigue caído: sin él, el worker que-sense este job una y otra vez sin
-        llegar nunca a esperar de verdad.
+        Usamos `LPUSH` para volver a ponerlo al frente: RPUSHLPUSH no existe
+        en redis-py 5.0.4 async. Esto asegura que no se pierda el job ante un
+        blip de red justo después de BLPOP.
         """
         try:
-            await self._r.rpushlpush(self.QUEUE_KEY, self.QUEUE_KEY, job_id)
+            await self._r.lpush(self.QUEUE_KEY, job_id)
         except Exception as exc:
             _get_logger().warn(f"No se pudo reinsertar el job {job_id}: {exc}")
         await asyncio.sleep(3)
