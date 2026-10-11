@@ -335,6 +335,73 @@ def _technique_suggestions_for(tono_dominante: str) -> str:
     return _TECHNIQUE_SUGGESTIONS.get(tono_dominante, _TECHNIQUE_SUGGESTIONS["neutral"])
 
 
+# Placeholders de la plantilla de refine_prompt que el LLM copió literal dentro
+# del valor de "prompt" (bug en producción: el prompt usado empezaba con
+# "[prosa narrativa descriptiva mínimo 80 palabras: QUÉ se ve exactamente,
+# CÓMO está ilustrado con técnica específica, ...]"). Son instrucciones de
+# redacción, no contenido visual: si llegan a Flux, el modelo las dibuja como
+# texto dentro de la pieza.
+#
+# OJO: esta lista es sólo para decidir si un bloque entre corchetes es un
+# placeholder. "tensión visual" aparece aquí porque el placeholder completo la
+# contiene, pero es prosa legítima en español ("La tensión visual proviene de…")
+# y NUNCA debe borrarse de un prompt real. Para decidir qué texto sobrevive usa
+# _TEMPLATE_LABEL_RE, que es deliberadamente más estrecho.
+_PLACEHOLDER_HINT_RE = re.compile(
+    r"prosa\s+narrativa|descripci[oó]n\s+narrativa"
+    r"|m[ií]nimo\s+\d+\s+palabras|\d+\s*\+\s*palabras"
+    r"|qu[eé]\s+se\s+ve|c[oó]mo\s+(?:est[aá]\s+ilustrado|se\s+ilustra)"
+    r"|d[oó]nde\s+(?:est[aá]n|van)|tensi[oó]n\s+visual",
+    re.IGNORECASE,
+)
+
+# Etiquetas que NUNCA deben sobrevivir al prompt. Deliberadamente estrechas:
+# aquí sólo hay tokens que no son prosa legítima de una descripción real.
+_TEMPLATE_LABEL_RE = re.compile(
+    r"(?:"
+    r"prosa\s+narrativa(?:\s+descriptiva)?"
+    r"|descripci[oó]n\s+narrativa"
+    r"|m[ií]nimo\s+\d+\s+palabras"
+    r"|\d+\s*\+\s*palabras"
+    r")\s*[:]?",
+    re.IGNORECASE,
+)
+
+# Grupo entre corchetes/paréntesis: se descarta ENTERO si contiene el placeholder,
+# porque el LLM copia el bloque completo "[prosa narrativa ...: QUÉ se ve, CÓMO
+# está ilustrado, ...]" y quitar sólo la cabecera deja cola de basura.
+_BRACKETED_BLOCK_RE = re.compile(r"\[[^\[\]]{0,600}\]|\([^\(\)]{0,600}\)")
+
+
+def strip_template_labels(prompt: str) -> str:
+    """Quita las etiquetas de la plantilla que el LLM pudo copiar literal.
+
+    Defense-in-depth: la plantilla ya no las expone, pero un modelo pequeño
+    puede seguir devolviéndolas. Se eliminan para que nunca lleguen a Flux,
+    donde se dibujan como texto dentro de la pieza.
+
+    No toca prosa legítima: "tensión visual" o "descripción" en una descripción
+    real se conservan; sólo se descartan los bloques entre corchetes que
+    contienen un placeholder y los tokens inequívocos ("mínimo 80 palabras").
+    """
+    if not prompt or not isinstance(prompt, str):
+        return prompt
+    if not _TEMPLATE_LABEL_RE.search(prompt):
+        # Camino rápido: sin placeholder inequívoco sólo hay que evaluar los
+        # bloques entre corchetes.
+        if not _BRACKETED_BLOCK_RE.search(prompt):
+            return prompt
+
+    def _drop_if_labeled(m: re.Match) -> str:
+        return " " if _PLACEHOLDER_HINT_RE.search(m.group(0)) else m.group(0)
+
+    out = _BRACKETED_BLOCK_RE.sub(_drop_if_labeled, prompt)
+    out = _TEMPLATE_LABEL_RE.sub(" ", out)
+    out = re.sub(r"[\[\](){}]\s*", " ", out)
+    out = re.sub(r"\s{2,}", " ", out).strip(" ,;:-")
+    return out or prompt
+
+
 def _negative_prompt_warm_ban(tono_dominante: str) -> str:
     """Fragmento de negative_prompt que banea lo cálido/infantil — solo se
     incluye si el tono del libro NO es cálido/humorístico/aventura."""
@@ -497,151 +564,6 @@ def _dedup_keep_order(items: list[str], key_len: int = 40, limit: int = 20) -> l
         if len(result) >= limit:
             break
     return result
-
-
-def _scene_view_lines(scene) -> list[str]:
-    """Vista compacta del grafo para el prompt: el LLM razona sobre lo que se
-    ve, no sobre ids opacos. Coordenadas en %, porque así se leen y comparan.
-
-    El grafo viene de `compositor_meta`, o sea de la base, así que puede estar
-    corrupto (despliegue a medias, migración, restore viejo). Antes de este fix
-    esto reventaba: `f"{t.get('x', 0.5):.2f}"` con x="mucho" da ValueError, con
-    x=None da TypeError, `nat[1]` con un natural_size de un elemento da
-    IndexError, y `l.get(...)` sobre una str da AttributeError. Cada uno
-    devolvía un error crudo por RPC y el paso del agente se degradaba a "no
-    refinó" sin que nadie supiera por qué. Acá se descarta lo inservible y se
-    sigue trabajando sobre lo que sí es válido.
-    """
-    capas: list[str] = []
-    layers_raw = (scene if isinstance(scene, dict) else {}).get("layers")
-    if not isinstance(layers_raw, list):
-        return capas
-    for l in layers_raw:
-        if not isinstance(l, dict):
-            continue
-        if not l.get("visible", True):
-            continue
-        t = l.get("transform")
-        if not isinstance(t, dict):
-            t = {}
-        nat = l.get("natural_size")
-        if not isinstance(nat, (list, tuple)) or len(nat) < 2:
-            nat = None
-        capas.append(
-            f"- id={l.get('id')} | tipo={l.get('kind')} | nombre={str(l.get('name') or '')!r} "
-            f"| texto={str(l.get('text') or '')!r} "
-            f"| pos={_num(t.get('x'), 0.5):.2f},{_num(t.get('y'), 0.5):.2f} "
-            f"| escala={_num(t.get('scale'), 1.0):.2f} | rot={_num(t.get('rotation'), 0.0):.0f} "
-            f"| z={l.get('z', 0)} | lado={l.get('side', 'back')}"
-            + (f" | tamaño_px={nat[0]}x{nat[1]}" if nat and nat[0] else "")
-        )
-    return capas
-
-
-def _num(v, default: float) -> float:
-    """Coacciona a float para formatear. Un jsonb corrupto puede traer
-    x="mucho", x=None o x={} y el f"{x:.2f}" revienta. Acá se degrada al
-    valor por defecto en vez de tumbar la llamada al LLM."""
-    if isinstance(v, bool) or v is None:
-        return default
-    if isinstance(v, (int, float)):
-        return float(v) if v == v and abs(v) != float("inf") else default  # NaN/inf
-    if isinstance(v, str):
-        try:
-            n = float(v.strip())
-        except (TypeError, ValueError):
-            return default
-        return n if n == n and abs(n) != float("inf") else default
-    return default
-
-
-def _sanitize_deltas(deltas, layer_ids: set, limit: int = 3) -> list[dict]:
-    """Filtra lo que el LLM devuelve hasta quedar en deltas aplicables.
-
-    Un modelo de 7B con contexto creativo no es de fiar como validador de su
-    propia salida: se le escapan ids o valores fuera de rango. Como estos deltas
-    se aplican solos sobre el grafo que la persona está mirando, acá se aplica
-    el principio de "permitido por defecto": si algo no se puede verificar como
-    seguro, se descarta. Un ajuste de más no cuesta nada (el siguiente paso
-    puede proponerlo); uno mal aplicado arruina la composición sin que nadie
-    pueda deshacerlo todavía.
-    """
-    out: list[dict] = []
-    if not isinstance(deltas, list):
-        return []
-    for d in deltas:
-        if not isinstance(d, dict) or len(out) >= limit:
-            continue
-        if d.get("op") != "update_layer":
-            continue
-        payload = d.get("payload")
-        if not isinstance(payload, dict):
-            continue
-        lid = payload.get("id")
-        # El tipo se valida antes que la pertenencia: un id que venga como
-        # lista o diccionario hace fallar el `in` con TypeError, y eso tiraba
-        # abajo TODAS las propuestas del agente en vez de descartar la mala.
-        if not isinstance(lid, str) or lid not in layer_ids:
-            continue
-        sets = payload.get("set")
-        if not isinstance(sets, dict) or not sets:
-            continue
-
-        clean: dict = {}
-        t = sets.get("transform")
-        if isinstance(t, dict):
-            ct = {}
-            # El Layer hace merge del transform, así que lo que el modelo no
-            # mencione se preserva; acá sólo validamos lo que sí vino.
-            for key, lo, hi in (("x", 0.05, 0.95), ("y", 0.05, 0.95),
-                                ("scale", 0.3, 2.5), ("rotation", -45.0, 45.0)):
-                v = t.get(key)
-                if v is None:
-                    continue
-                try:
-                    f = float(v)
-                except (TypeError, ValueError):
-                    continue
-                # NaN/Infinity no son JSON válido: llegan a la persistencia
-                # (jsonb los rechaza) y en el mejor caso rompen el render. Un
-                # número no finito no es una posición, así que se descarta.
-                if not math.isfinite(f):
-                    continue
-                ct[key] = round(min(max(f, lo), hi), 4)
-            if ct:
-                clean["transform"] = ct
-
-        for key in ("text", "fill", "name", "visible", "locked"):
-            if key in sets and sets[key] is not None:
-                v = sets[key]
-                if key == "text":
-                    if isinstance(v, str) and v.strip() and len(v) <= 80:
-                        clean["text"] = v.strip()
-                elif key == "visible" or key == "locked":
-                    if isinstance(v, bool):
-                        clean[key] = v
-                elif key == "fill":
-                    if isinstance(v, (list, tuple)) and 3 <= len(v) <= 4:
-                        try:
-                            ch = [float(c) for c in v][:4]
-                        except (TypeError, ValueError):
-                            pass
-                        else:
-                            if all(math.isfinite(c) for c in ch):
-                                clean["fill"] = ch
-                elif key == "name" and isinstance(v, str) and len(v) <= 40:
-                    clean["name"] = v
-
-        if not clean:
-            continue
-        reason = d.get("reason")
-        out.append({
-            "op": "update_layer",
-            "payload": {"id": lid, "set": clean},
-            "reason": (reason.strip()[:180] if isinstance(reason, str) and reason.strip()
-                       else "ajuste de composición"),
-        })
-    return out
 
 
 def _merge_dict_entities(entries: list[dict], name_key: str = "nombre", limit: int = 12) -> list[dict]:
@@ -1718,6 +1640,8 @@ SOBRE EL prompt_en — ESTRUCTURA OBLIGATORIA para Flux:
 [TÉCNICA: crosshatch engraving / risograph grain / medical illustration ink / etc. — específico]
 [SPECS: isolated graphic, pure white background, DTG print ready, high contrast, no background elements]
 Mínimo 70 palabras. Flux necesita instrucciones visuales reales, no descripción de emociones.
+Extensión de referencia (copiá la LONGITUD y densidad, NO el objeto — el objeto tiene que ser de TU libro):
+«Tall anatomical study of a giant sunflower head dominates 70% of the canvas, its petals torn into mechanical gears, risograph grain and eccentric cyan-and-vermilion print. Each petal is dissected into fine brass filaments. Beside it, a small human hand holds a single open seed the size of a fist. Urgent crosshatch engraving, dramatic diagonal lighting. Small golden butterfly perched on one gear tooth in the lower right corner, subtle detail. isolated graphic composition, pure white background, DTG print ready, high contrast, no text»
 
 RESPONDE SOLO con array JSON de exactamente {n} objetos (sin texto extra, sin markdown):
 [
@@ -1752,7 +1676,11 @@ RESPONDE SOLO con array JSON de exactamente {n} objetos (sin texto extra, sin ma
             _ctx_window = 14336 if _seeds_block else 10240
             if _proposer_model:  # FASE 2: 7B no entra con 14336 en la RTX 6GB — cápalo
                 _ctx_window = min(_ctx_window, 8192)
-            _lote1_n    = min(8, _brief_n_target)  # FASE 0: n_ideas cap del brief
+            # v74: lote1 rebajado de 8 a 5 — con 8 ideas por llamada qwen2.5:7b
+            # prioriza cerrar los 8 slots y colapsa prompt_en a ~31 palabras de
+            # mediana (barra del prune: 60). Con menos slots por llamada, el
+            # presupuesto de tokens por idea sube y el prompt_en sale largo.
+            _lote1_n    = min(5, _brief_n_target)  # FASE 0: n_ideas cap del brief
             items_1 = await self._validator.call_with_validation(
                 prompt        = _build_idea_prompt(_lote1_n),
                 expected_type = list,
@@ -1768,28 +1696,39 @@ RESPONDE SOLO con array JSON de exactamente {n} objetos (sin texto extra, sin ma
                 items_1 = []
             L.info(f"Lote 1: {len(items_1)} ideas obtenidas")
 
-            # Lote 2: las restantes del objetivo, excluyendo las ya generadas
-            nombres_1   = [i.get("nombre", "") for i in items_1 if isinstance(i, dict)]
-            needed      = _brief_n_target - len(items_1)
+            # Lote 2 en adelante: las restantes del objetivo, en tandas de máx
+            # 5, excluyendo las ya generadas. v74: antes habia un solo lote 2 con
+            # needed hasta 10; el 7B colapsaba los prompt_en igual que con 8.
+            # Encadenar tandas chicas mantiene el presupuesto de tokens por idea.
+            nombres_vistos = [i.get("nombre", "") for i in items_1 if isinstance(i, dict)]
             items_2: list = []
-            if needed > 0:
+            _max_lote = 5
+            remaining  = _brief_n_target - len(items_1)
+            while remaining > 0:
+                _batch = min(_max_lote, remaining)
                 try:
-                    items_2 = await self._validator.call_with_validation(
-                        prompt        = _build_idea_prompt(needed, exclude_nombres=nombres_1),
+                    _items_2 = await self._validator.call_with_validation(
+                        prompt        = _build_idea_prompt(_batch, exclude_nombres=nombres_vistos),
                         expected_type = list,
-                        max_tokens    = max(2800, needed * 600),
+                        max_tokens    = max(2800, _batch * 600),
                         max_retries   = 2,
-                        retry_suffix  = f"\n\nIMPORTANTE: Responde ÚNICAMENTE con el array JSON de {needed} objetos, sin cortar.",
+                        retry_suffix  = f"\n\nIMPORTANTE: Responde ÚNICAMENTE con el array JSON de {_batch} objetos, sin cortar.",
                         num_ctx       = _ctx_window,
                         temperature   = 0.85,  # FIX BUG-NEW-10: alta temp para creatividad
                         system        = _creative_system,
                         model         = _proposer_model,
                     )
-                    if not isinstance(items_2, list):
-                        items_2 = []
-                    L.info(f"Lote 2: {len(items_2)} ideas obtenidas")
+                    if not isinstance(_items_2, list):
+                        _items_2 = []
+                    items_2 += _items_2
+                    for _i in _items_2:
+                        if isinstance(_i, dict) and _i.get("nombre"):
+                            nombres_vistos.append(str(_i.get("nombre")))
+                    L.info(f"Lote adicional ({_batch}): {len(_items_2)} ideas obtenidas")
                 except Exception as e2:
-                    L.warn(f"Lote 2 falló ({e2}) — continuando con lote 1 solamente")
+                    L.warn(f"Lote adicional falló ({e2}) — continuando con lo obtenido")
+                    break
+                remaining = _brief_n_target - len(items_1) - len(items_2)
 
             items = items_1 + items_2
             # v60: dedup determinista post-parse — el LLM recicla nombres o el mismo
@@ -1981,8 +1920,9 @@ Responde SOLO con array JSON de {n} objetos, mismo formato que una idea normal:
                 descripcion      = str(i.get("descripcion", "")),
                 elemento_central = str(i.get("elemento_central", "")),
                 paleta           = i.get("paleta", source_idea.paleta) if isinstance(i.get("paleta"), list) else source_idea.paleta,
-                prompt_en        = " ".join(i["prompt_en"]) if isinstance(i.get("prompt_en"), list)
-                                   else str(i.get("prompt_en") or ""),
+                prompt_en        = strip_template_labels(
+                                    " ".join(i["prompt_en"]) if isinstance(i.get("prompt_en"), list)
+                                    else str(i.get("prompt_en") or "")) or source_idea.prompt_en,
                 negative_prompt  = " ".join(i["negative_prompt"]) if isinstance(i.get("negative_prompt"), list)
                                    else str(i.get("negative_prompt") or ""),
                 fuente_narrativa = str(i.get("fuente_narrativa", source_idea.fuente_narrativa)),
@@ -2012,13 +1952,12 @@ Responde SOLO con array JSON de {n} objetos, mismo formato que una idea normal:
                           tono_dominante: str = "",
                           technical_section: str | None = None,
                           trend_key: str | None = None,
-                          trend_section: str = "") -> dict:
-        # trend_section llega ARMADO desde el worker. Este contenedor no tiene
-        # `infrastructure.skills` —monta ./orchestrator como /app— así que
-        # resolver CURRENT_TRENDS acá caia al except y la tendencia se perdía
-        # sin dejar rastro. trend_key se conserva para el log.
+                          trend_section: str | None = None) -> dict:
         # v58: flux_tech_section = resultados de búsqueda en internet sobre técnicas
         # de ilustración y prompting para Flux — se inyecta en el prompt del LLM.
+        # trend_key = la tendencia que la persona eligió. refine_prompt RECONSTRUYE
+        # el prompt desde la idea, así que sin esto el trend_key se perdía: la
+        # puerta de generate lo aplicaba y esta la pisaba en el refinamiento.
         L = _get_logger()
         L.phase("REFINE_PROMPT — Ollama")
         idea_dict = {
@@ -2077,3 +2016,451 @@ Responde SOLO con array JSON de {n} objetos, mismo formato que una idea normal:
         garment_note = garment_notes.get(garment, garment)
 
         # ── Construir sección del estilo aprendido si existe ──────────────
+        learned_section = ""
+        if learned_style:
+            ls_mod         = learned_style.get("prompt_modifier", "")
+            ls_neg         = learned_style.get("negative_modifier", "")
+            ls_desc        = learned_style.get("description", "")
+            ls_colors      = ", ".join(learned_style.get("key_colors", []))
+            ls_name        = learned_style.get("name", "estilo de referencia")
+            # v47: campos de composición espacial
+            ls_layout      = learned_style.get("composition_layout", "")
+            ls_text        = learned_style.get("text_treatment", "")
+            ls_hierarchy   = learned_style.get("visual_hierarchy", "")
+            ls_proportions = learned_style.get("spatial_proportions", "")
+
+            # Bloque de composición — solo si hay datos capturados
+            composition_block = ""
+            comp_parts = []
+            if ls_layout:      comp_parts.append(f"- Distribución del espacio: {ls_layout}")
+            if ls_hierarchy:   comp_parts.append(f"- Jerarquía visual (1º→2º→detalle): {ls_hierarchy}")
+            if ls_proportions: comp_parts.append(f"- Proporciones: {ls_proportions}")
+            if ls_text:        comp_parts.append(f"- Tipografía: {ls_text}")
+            if comp_parts:
+                composition_block = (
+                    "\n\nCOMPOSICIÓN DE REFERENCIA (replica esta estructura espacial):\n"
+                    + "\n".join(comp_parts)
+                    + "\n→ Especifica en el prompt dónde va cada elemento y qué % del espacio ocupa."
+                )
+
+            learned_section = (
+                f"\n\nESTILO GRÁFICO DE REFERENCIA (obligatorio — define LOOK y COMPOSICIÓN):"
+                f"\n- Nombre: {ls_name}"
+                f"\n- Arte gráfico: {ls_desc}"
+                f"\n- Palabras clave técnicas: {ls_mod}"
+                f"\n- Colores: {ls_colors}"
+                f"\n- Excluir: {ls_neg}"
+                f"{composition_block}"
+                f"\n\nINSTRUCCIÓN: Aplica AMBAS cosas del estilo de referencia:"
+                f"\n1. TÉCNICA: {ls_mod} — cómo se dibuja"
+                f"\n2. COMPOSICIÓN: cómo se divide el espacio y qué ocupa más área"
+                f"\nFórmula: [elemento del libro] + [técnica] + [composición de referencia]"
+            )
+
+        # ── Sección de tendencia de moda si la persona eligió una ────────
+        # Va antes de la del estilo aprendido: la tendencia decide el look
+        # general (metal, butterflies, grano) y el estilo de referencia decide
+        # la técnica y la composición encima.
+        trend_section = trend_section or ""
+        if not trend_section and trend_key:
+            try:
+                from infrastructure.skills import build_trend_section
+                trend_section = build_trend_section(trend_key)
+            except Exception:
+                trend_section = ""
+
+        # ── Sección de blueprint literario si existe ─────────────────────
+        blueprint_section = ""
+        if blueprint_context:
+            blueprint_section = (
+                f"\n\nBLUEPRINT DE DISEÑO v57 — aplicar TODAS las directivas al arte:\n"
+                f"{blueprint_context}\n"
+                f"→ La zona de impresión, tipografía, color de tela y sistema díptico son OBLIGATORIOS.\n"
+                f"→ Ignorarlos produce un prompt genérico, no un prompt MADWAYS.\n"
+            )
+
+        # ── Cerebro técnico v1: restricciones reales de producción ──────
+        technical_section_block = ""
+        if technical_section:
+            technical_section_block = (
+                f"\n\nDIRECTIVA TÉCNICA DE PRODUCCIÓN (obligatorio respetarla):\n"
+                f"{technical_section}\n"
+                f"→ Describe el artwork respetando estas reglas: cobertura de tinta dentro "
+                f"de límites, sin exigir registros de impresión imposibles, contraste "
+                f"suficiente sobre el color de la tela, y tipografía (si aparece) legible "
+                f"al tamaño mínimo. Si la idea contradice una regla, ajusta la descripción "
+                f"para que sea producible — no la des por buena sin adaptarla."
+            )
+
+        with L.step("llm_refine_prompt"):
+            L.info(f"Refinando prompt — idea='{idea.nombre}'  tipo={idea.tipo}  "
+                   f"garment={garment}  style={style}  model_hint={model_hint}")
+            result = await self._validator.call_with_validation(
+                prompt = (
+                    # FIX v58: prompt mejorado con estructura narrativa (Flux responde mejor
+                    # a prosa descriptiva que a listas de keywords) + principios de composición
+                    # profesionales: golden ratio, tensión visual, técnica específica de ilustración.
+                    f"Eres el especialista de producción de MADWAYS — merch literario LIVE DIFFERENT.\n\n"
+                    f"MISIÓN: Escribir el prompt de Flux más preciso posible para este artwork.\n"
+                    f"Flux genera mejores resultados con prosa narrativa descriptiva que con keywords.\n"
+                    f"Escribe como si describieras la imagen a un ilustrador senior.\n\n"
+                    # FIX EJ-6 (refine degradaba ideas buenas): el prompt_en del JSON ES
+                    # el sujeto real de la idea (objeto/personaje/escena del libro + técnica).
+                    # El modelo 3b tendía a sustituirlo por clichés genéricos ("hombre de traje
+                    # con capa...") y a mezclar idiomas. Directiva de fidelidad + idioma.
+                    f"FIDELIDAD AL PROMPT ORIGINAL (regla nº1, sobre todo lo demás):\n"
+                    f"El campo prompt_en del JSON es el SUJETO real de la idea — conserva sus "
+                    f"sustantivos centrales (objeto/personaje/escena y técnica) tal cual. Ej.: si la "
+                    f"idea es un 'mapa fragmentado', el prompt describe el mapa, NUNCA un 'hombre de "
+                    f"traje', una 'persona con capa' ni ninguna figura genérica. Prohibido sustituir "
+                    f"el sujeto por un cliché (extraño con capa, silueta ante la luna, escena de "
+                    f"propaganda). Tu trabajo es EXPANDIR ese sujeto con técnica de ilustración, "
+                    f"composición con % y specs de impresión, no inventar uno distinto.\n"
+                    f"IDIOMA: los sustantivos del sujeto se mantienen en el idioma del prompt_en "
+                    f"(suele ser español); los términos técnicos de ilustración/impresión van en "
+                    f"inglés. NO traduzcas el sujeto a otro idioma ni lo reescribas con otras palabras.\n\n"
+                    f"IDEA A PRODUCIR:\n{json.dumps(idea_dict, ensure_ascii=False)}\n\n"
+                    f"PRENDA: {garment} ({garment_note})\n"
+                    f"ESTILO: {style} — {style_note}\n"
+                    f"TIPO DE GRÁFICO ({idea.tipo}): {model_note}\n"
+                    f"{trend_section}{learned_section}{blueprint_section}{technical_section_block}"
+                    # v58: técnicas de Flux investigadas en tiempo real
+                    + (f"\n{flux_tech_section}\n" if flux_tech_section else "\n")
+                    # v58 / v58.6: few-shots de Gemini Teacher + Self Teacher combinados
+                    + _get_combined_refine_few_shots(idea.tipo, getattr(idea, "genero", ""))
+                    + "━━━ PRINCIPIOS DE COMPOSICIÓN PROFESIONAL (aplica todos) ━━━\n"
+                    "1. JERARQUÍA VISUAL (Golden Ratio): elemento principal 60-70% del canvas.\n"
+                    "   El ojo lo ve primero. Secundarios ocupan 20-25%. 10-15% espacio negativo activo.\n"
+                    "2. TENSIÓN A DOS DISTANCIAS: a 3 metros una imagen poderosa y clara.\n"
+                    "   A 30 cm detalles que rewarden — texturas, irregularidades, capas ocultas.\n"
+                    "3. TÉCNICA ESPECÍFICA: nombra la técnica exacta. No 'illustration style' genérico.\n"
+                    f"   Usa técnicas como: {_technique_suggestions_for(tono_dominante)}, etc. "
+                    "(elige la que mejor sirva a ESTA idea, no listes todas).\n"
+                    "4. PALETA CONTROLADA: máx 3 colores. Cita hex cuando la idea los especifica.\n"
+                    "5. REFERENCIA DE CALIDAD: nivel de Shepard Fairey (icónico), Aaron Horkey\n"
+                    "   (detalle técnico), Albrecht Dürer (grabado preciso), o Saul Bass (reducción).\n"
+                    "   Nunca clipart, nunca stock vector, nunca motivational poster.\n\n"
+                    "━━━ ESTRUCTURA DEL PROMPT (una sola descripción fluida, no lista) ━━━\n"
+                    "  QUÉ: sujeto exacto, características físicas concretas, colores hex\n"
+                    "  CÓMO: técnica de ilustración específica, acabado, nivel de detalle\n"
+                    "  DÓNDE: composición espacial — % del canvas, relación entre elementos\n"
+                    "  TENSIÓN: el elemento inesperado que genera interés visual\n"
+                    "  SPECS: isolated graphic composition, pure white background, DTG print ready\n\n"
+                    "PROHIBICIONES ABSOLUTAS:\n"
+                    "- CERO texto/letras/palabras — el sistema añade tipografía por separado\n"
+                    "- Sin fondos decorativos, gradientes ni escenas ambientadas\n"
+                    "- Sin siluetas genéricas (hombre de traje, rayos de sol propaganda)\n"
+                    "- Sin iconos flotantes sobre negro — el fondo SIEMPRE es blanco\n"
+                    "- Sin clipart ni stock vector — arte de autor siempre\n"
+                    "- CERO firmas de artista, monogramas, garabatos cursivos en una esquina —\n"
+                    "  Flux tiende a añadir 'firma de autor' como detalle falso de autenticidad. PROHIBIDO.\n\n"
+                    "Responde SOLO con JSON válido (sin markdown, sin texto extra).\n"
+                    'El valor de "prompt" va YA ESCRITO, como una descripción real de esta '
+                    'idea. Nunca copies las etiquetas de esta plantilla: si escribís literalmente '
+                    '«prosa narrativa», «mínimo 80 palabras», «QUÉ se ve», «CÓMO», «DÓNDE» o '
+                    '«TENSIÓN» dentro del prompt, esa frase se dibuja en la imagen.\n'
+                    'Usá este formato, sustituyendo el valor de "prompt" por tu descripción:\n'
+                    '{"prompt": "<tu descripción de 80+ palabras sobre ESTA idea, con el sujeto de '
+                    'prompt_en expandido en técnica concreta y composición, terminada en: isolated '
+                    'graphic composition, pure white background, DTG print ready, high contrast, '
+                    'no text no letters no words no numbers",'
+                    '"negative_prompt": "text, letters, words, typography, numbers, alphabet, script, handwriting, calligraphy, watermark, caption, label, background scene, environment, landscape, person wearing shirt, model, photograph, '
+                    'realistic setting, complex background, colored background, gradient background, ambient lighting, '
+                    'decorative stars, inspirational poster style, generic floating symbol, clip art, kitsch, '
+                    + _negative_prompt_warm_ban(tono_dominante) +
+                    'man in suit silhouette, businessman pointing finger, radial sunburst rays background, '
+                    'propaganda poster silhouette, obey-style generic graphic, anonymous suited figure, '
+                    'generic human silhouette with sunrays, stock vector businessman, corporate motivational poster, '
+                    'hooded figure facing moon, cloaked silhouette back view, robed mysterious figure, '
+                    'person standing before full moon, lone figure against circular glow, cape silhouette, '
+                    'generic hooded character, dark fantasy stock silhouette, figure with hood from behind, '
+                    'artist signature, cursive signature in corner, monogram, autograph, hand-signed name, '
+                    'scribbled artist name, fake authenticity mark, painter signature bottom right",'
+                    '"model_recommendation":"' + model_hint + '","style_applied":"' + style + '"}'
+                ),
+                expected_type = dict,
+                max_tokens    = 700,
+                max_retries   = 2,
+                system        = build_creative_system(tono_dominante or "neutral"),
+            )
+
+        with L.step("parse_refined_prompt"):
+            refined_prompt = result.get("prompt", idea.prompt_en)
+            refined_neg    = result.get("negative_prompt", idea.negative_prompt or "blurry, low quality, busy background, watermark, artist signature, cursive signature, monogram")
+            # FIX: coercionar a str por si el LLM devuelve lista
+            if isinstance(refined_prompt, list): refined_prompt = " ".join(refined_prompt)
+            if isinstance(refined_neg,    list): refined_neg    = " ".join(refined_neg)
+            # Defense-in-depth: nunca dejar pasar etiquetas de la plantilla a Flux
+            _clean_prompt = strip_template_labels(refined_prompt)
+            if _clean_prompt != refined_prompt:
+                L.warn("refine_prompt devolvió etiquetas de plantilla — eliminadas antes de Flux")
+                refined_prompt = _clean_prompt
+            # Si al limpiar sólo quedaba la cola de specs (el LLM copió el
+            # placeholder y no escribió descripción), el prompt refinado es
+            # inservible: se cae al prompt_en de la idea, que sí es utilizable.
+            if len(refined_prompt) < 60 and (idea.prompt_en or ""):
+                L.warn(f"Prompt refinado inservible tras limpieza ({len(refined_prompt)} chars) "
+                       f"— usando idea.prompt_en ({len(idea.prompt_en)} chars)")
+                refined_prompt = idea.prompt_en
+            model_rec      = result.get("model_recommendation", model_hint)
+            L.ok(f"Prompt refinado: {len(refined_prompt)} chars — modelo recomendado: {model_rec}")
+            L.debug(f"Prompt final: {refined_prompt[:200]}...")
+
+        return {"prompt": refined_prompt, "negative_prompt": refined_neg,
+                "model_recommendation": model_rec}
+
+    async def plan_complements(
+        self, render_image: bytes, garment: str, style: str,
+        analysis: Optional["BookAnalysis"] = None,
+        idea: Optional["DesignIdea"] = None,
+        diptych_hint: str = "", typography_hint: str = "",
+    ) -> ComplementPlan:
+        """
+        Paso 2 del pipeline de complementos (post-generación):
+          1. llava describe el render central ya generado (color, elementos,
+             estilo, qué elemento podría aislarse como motivo simple)
+          2. El LLM de texto decide wordmark, sello, copy opcional y
+             estrategia del frente, usando esa descripción + contexto del
+             libro/blueprint como insumo.
+        El wordmark/sello se renderizan después con fuentes reales via
+        LayerCompositor — acá solo se decide el CONTENIDO, nunca se le pide
+        a Flux que "imagine" texto (es conocido que sale ilegible).
+        """
+        L = _get_logger()
+        cfg = await self._get_cfg()
+        vision_model = os.getenv("OLLAMA_VISION_MODEL", "llava:7b")
+
+        with L.step("vision_describe_render"):
+            img_b64 = base64.b64encode(render_image).decode()
+            headers = {"Content-Type": "application/json"}
+            if cfg.token:
+                headers["Authorization"] = f"Bearer {cfg.token}"
+            try:
+                async with httpx.AsyncClient(timeout=120.0) as c:
+                    resp = await c.post(
+                        f"{cfg.url}/api/generate",
+                        headers=headers,
+                        json={
+                            "model": vision_model,
+                            "prompt": (
+                                f"Analyze this graphic design artwork, intended to be printed on a "
+                                f"{garment} ({style} style). Answer specifically:\n"
+                                "1) MAIN ELEMENTS: what subjects/objects/motifs appear\n"
+                                "2) COLOR PALETTE: approximate hex codes of the dominant colors\n"
+                                "3) ART STYLE: illustration technique used\n"
+                                "4) ISOLATABLE MOTIF: which single element (if any) could stand alone as "
+                                "a simplified companion graphic, separate from the rest\n"
+                                "Be specific and technical, like briefing another designer."
+                            ),
+                            "images": [img_b64],
+                            "stream": False,
+                        },
+                    )
+                    resp.raise_for_status()
+                    render_description = resp.json().get("response", "").strip()
+                L.ok(f"Render descrito por visión ({vision_model}): {len(render_description)} chars")
+            except Exception as e:
+                L.warn(f"vision_describe_render falló ({type(e).__name__}: {e}) — sigo sin descripción")
+                render_description = ""
+
+        idea_dict = idea.to_dict() if idea and hasattr(idea, "to_dict") else {}
+        context_block = ""
+        if diptych_hint:
+            context_block += f"\nSISTEMA NARRATIVO FRENTE+ESPALDA (del blueprint):\n{diptych_hint}\n"
+        if typography_hint:
+            context_block += f"\nDIRECTIVA TIPOGRÁFICA (del blueprint):\n{typography_hint}\n"
+        if idea_dict:
+            context_block += f"\nCONTEXTO DE LA IDEA:\n{json.dumps(idea_dict, ensure_ascii=False)}\n"
+
+        with L.step("plan_complements_decision"):
+            result = await self._validator.call_with_validation(
+                prompt=(
+                    f"Eres el director de arte de MADWAYS. Ya se generó el diseño central para un "
+                    f"{garment} estilo {style}. Tu trabajo es decidir los COMPLEMENTOS que acompañan "
+                    f"ese diseño — no el diseño en sí.\n\n"
+                    f"DESCRIPCIÓN DEL RENDER CENTRAL (analizado por visión):\n"
+                    f"{render_description or '(sin descripción disponible)'}\n"
+                    f"{context_block}\n"
+                    "Decidí:\n"
+                    "1. WORDMARK: texto corto temático (NO necesariamente el título literal del libro — "
+                    "algo evocador y corto, como una marca), tratamiento tipográfico coherente con el "
+                    "estilo del render ('clean', 'graffiti_drip', 'embroidery' o 'brush').\n"
+                    "2. SELLO: texto muy corto (2-5 palabras), tipo 'stamp' (recuadro/sello) o 'label' "
+                    "(etiqueta de texto plano) — una firma consistente de la pieza.\n"
+                    "3. COPY EDITORIAL: 2-3 frases temáticas cortas para el reverso, o null si el diseño "
+                    "es mejor sin texto adicional (diseños minimalistas no lo necesitan).\n"
+                    "4. FRENTE: cómo resolver un motivo simplificado para el frente de la prenda — "
+                    "'crop' (recorte/zoom de la misma imagen ya generada — da una pista concreta de qué "
+                    "encuadrar), 'generate' (nuevo prompt para Flux de un motivo relacionado, mismo estilo "
+                    "y paleta — da el prompt), o 'none' (sin diseño de frente, demasiado simple para dividir).\n"
+                    "5. GRAPHIC_ELEMENTS: entre 10 y 14 elementos gráficos ADICIONALES que se dibujan y "
+                    "se compondrán sobre la prenda. Una camiseta real lleva quince cosas a la vez, no dos: "
+                    "medido sobre la referencia de producto, el conjunto es wordmark + lema + subtítulo + "
+                    "número de season + sello + copy + arte central + apliques + cadenas + strass + "
+                    "detalles metálicos + etiqueta. Usa MÁS elementos distintos, variando entre varios roles "
+                    "(no repitas 'badge' 9 veces). Elige 'role' entre: badge (emblema compacto), motif "
+                    "(motivo secundario), border (filete que rodea el conjunto), corner (ornamento de esquina), "
+                    "applique (parche bordado: mariposa, estrella, escudo), hardware (cadena, anilla, remache — "
+                    "el metal de la prenda), label (etiqueta tejida o marca de garantía), number (numeral grande), "
+                    "ribbon (cinta diagonal con el lema) y splatter (salpicadura de tinta). Los roles number, "
+                    "ribbon y label llevan su texto en el campo 'text'; los demás no lo necesitan. 'side': front, "
+                    "back o both. Prioriza cubrir ambas caras con variedad. Cada elemento describe QUÉ dibujar "
+                    "en una frase, con el estilo y la paleta del render central. Lo que vos elijas manda; "
+                    "el sistema solo completa con inventario si después siguen faltando capas, no para reemplazar "
+                    "lo que propusiste.\n\n"
+                    "Responde SOLO con JSON válido (sin markdown, sin texto extra):\n"
+                    '{"dominant_palette": ["#hex1", "#hex2"], '
+                    '"wordmark": {"text": "...", "subtext": "...", "style_treatment": "clean", '
+                    '"include_on_front_mini": true}, '
+                    '"seal": {"text": "...", "style": "stamp"}, '
+                    '"body_copy": null, '
+                    '"front_design": {"strategy": "crop", "crop_hint": "...", "generate_hint": null}, '
+                    '"graphic_elements": [{"prompt": "...", "role": "badge", "side": "back", '
+                    '"scale": 0.2, "text": ""}, {"prompt": "...", "role": "ribbon", '
+                    '"side": "back", "scale": 0.17, "text": "BOLDER MOVES"}]}'
+                ),
+                expected_type=dict,
+                max_tokens=2200,
+                max_retries=2,
+                system=build_creative_system("neutral"),
+            )
+
+        with L.step("parse_complement_plan"):
+            plan_dict = dict(result)
+            plan_dict["render_description"] = render_description
+            try:
+                plan = ComplementPlan.from_dict(plan_dict)
+            except (ValueError, KeyError) as e:
+                # Si el LLM devolvió un valor inesperado en un enum (ej: strategy
+                # inválida), no perdemos todo el plan — degradamos con seguridad.
+                L.warn(f"parse_complement_plan: valor inválido en la respuesta ({e}) — "
+                       f"degradando a plan mínimo sin front_design")
+                plan_dict["front_design"] = None
+                plan = ComplementPlan.from_dict(plan_dict)
+            L.ok(
+                f"Plan de complementos — wordmark={plan.wordmark.text if plan.wordmark else None!r} "
+                f"seal={plan.seal.text if plan.seal else None!r} "
+                f"front={plan.front_design.strategy.value if plan.front_design else 'none'}"
+            )
+
+        return plan
+
+    async def ping(self) -> dict:
+        L = _get_logger()
+        cfg = await self._get_cfg()
+        try:
+            headers = {}
+            if cfg.token:
+                headers["Authorization"] = f"Bearer {cfg.token}"
+            async with httpx.AsyncClient(timeout=5.0) as c:
+                r = await c.get(f"{cfg.url}/api/tags", headers=headers)
+            models = [m["name"] for m in r.json().get("models", [])]
+
+            vram_free_mb  = 0
+            vram_total_mb = 0
+            try:
+                async with httpx.AsyncClient(timeout=5.0) as c:
+                    ps = await c.get(f"{cfg.url}/api/ps", headers=headers)
+                if ps.status_code == 200:
+                    for m in ps.json().get("models", []):
+                        size_vram = m.get("size_vram", 0)
+                        # FIX v22: VRAM total ya no está hardcodeada a 6140 MB (RTX 4050).
+                        # Se obtiene desde ComfyUI /system_stats para ser agnóstico a la GPU.
+                        try:
+                            import httpx as _httpx
+                            _comfyui_url = __import__("os").getenv("COMFYUI_URL", "http://comfyui:18188")
+                            async with _httpx.AsyncClient(timeout=3.0) as _c:
+                                _stats = (await _c.get(f"{_comfyui_url}/system_stats")).json()
+                            _sys = _stats.get("system", {})
+                            _devs = _stats.get("devices", [])
+                            _vt_bytes = (
+                                _devs[0].get("vram_total", 0) if _devs
+                                else _sys.get("vram_total", 0)
+                            )
+                            vram_total_mb = _vt_bytes // 1024 // 1024 if _vt_bytes > 0 else 6144
+                        except Exception:
+                            vram_total_mb = 6144  # fallback conservador
+                        vram_free_mb = max(0, vram_total_mb - size_vram // 1024 // 1024)
+            except Exception:
+                pass
+
+            L.debug(f"Ping OK — modo={cfg.mode.value}  modelos={models}  VRAM libre={vram_free_mb}MB")
+            # v59.2: incluir el modelo configurado (cfg.model) además de la
+            # lista de modelos descargados — antes el frontend no tenía forma
+            # de saber si EL modelo que la app va a usar está realmente
+            # disponible, solo que Ollama respondía. "Ollama arriba" y
+            # "el modelo correcto está descargado" son cosas distintas.
+            _model_ready = any(
+                m == cfg.model or m.split(":")[0] == cfg.model.split(":")[0]
+                for m in models
+            )
+            return {
+                "ok": True, "models": models,
+                "url": cfg.url, "mode": cfg.mode.value, "model": cfg.model,
+                "model_ready": _model_ready,
+                "vram_free_mb": vram_free_mb,
+                "vram_total_mb": vram_total_mb,
+            }
+        except Exception as e:
+            L.warn(f"Ping falló: {type(e).__name__}: {e}  url={cfg.url}  modo={cfg.mode.value}")
+            return {"ok": False, "error": str(e), "url": cfg.url, "mode": cfg.mode.value,
+                    "model": cfg.model, "model_ready": False,
+                    "vram_free_mb": 0, "vram_total_mb": 0}
+
+    async def unload(self) -> None:
+        L   = _get_logger()
+        cfg = await self._get_cfg()
+        try:
+            headers = {"Content-Type": "application/json"}
+            if cfg.token:
+                headers["Authorization"] = f"Bearer {cfg.token}"
+            async with httpx.AsyncClient(timeout=20.0) as c:
+                await c.post(
+                    f"{cfg.url}/api/generate",
+                    headers=headers,
+                    json={"model": cfg.model, "keep_alive": 0, "prompt": "", "stream": False},
+                )
+            L.ok("Modelo descargado de VRAM (keep_alive=0)")
+        except Exception as e:
+            L.warn(f"Error al descargar de VRAM: {type(e).__name__}: {e}")
+
+
+# ── Prompt templates para temáticas sin restricciones ─────────────────────
+
+UNRESTRICTED_THEMES = {
+    "kamasutra": {
+        "name": "Arte Erótico / Kamasutra",
+        "system_note": (
+            "Genera diseños de arte erótico inspirados en el Kamasutra, tantra y arte sensual clásico. "
+            "Estilo artístico: ilustración de líneas elegantes, inspirado en pinturas de Rajput y miniatura india, "
+            "arte nouveau sensual, grabados clásicos eróticos japoneses (shunga). "
+            "Diseños artísticos y estéticos — no pornografía explícita sino arte erótico elevado. "
+            "Énfasis en composición, líneas, siluetas y sensualidad artística."
+        ),
+        "prompt_suffix": (
+            "erotic art illustration, Kamasutra inspired, elegant line art, "
+            "sensual silhouettes, tantric art motifs, Rajput miniature painting style, "
+            "art nouveau erotica, shunga inspired, tasteful and artistic, "
+            "white background, print ready"
+        ),
+    },
+    "dark_occult": {
+        "name": "Oscuro / Occult",
+        "system_note": "Diseños oscuros, ocultismo, heavy metal, gótico extremo, satanismo estético.",
+        "prompt_suffix": (
+            "dark occult art, pentagram geometric, skull and bones detailed illustration, "
+            "heavy metal album art style, gothic horror, death metal aesthetic, "
+            "black ink detailed engraving, dark symbols, demonic art, "
+            "white background, DTG print ready"
+        ),
+    },
+    "psychedelic_adult": {
+        "name": "Psicodélico Adulto",
+        "system_note": "Arte psicodélico para adultos, referencias a drogas, expansión de conciencia, acid art.",
+        "prompt_suffix": (
+            "psychedelic trippy art, LSD inspired visuals, mushroom motifs, "
+            "third eye mystical, acid art poster style, mind expansion visuals, "
+            "vibrant neon colors on white background, counterculture art"
+        ),
+    },
+}
