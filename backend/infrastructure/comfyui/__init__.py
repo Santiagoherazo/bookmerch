@@ -50,6 +50,15 @@ FLUX_CLIP_T5_GGUF = _os.getenv("FLUX_CLIP_T5_GGUF", "t5-v1_1-xxl-encoder-Q5_K_M.
 # Umbral de VRAM libre bajo el cual se emite WARNING (MB)
 VRAM_WARNING_MB = int(_os.getenv("VRAM_WARNING_MB", "1200"))
 
+# Watchdog anti-cuelgue: tiempo máximo que un job puede quedarse en estado
+# "running" sin producir outputs antes de abortarlo. En una RTX de 6 GB, Flux
+# a 1024x1024 puede quedarse colgado en VAEDecode por OOM silencioso: ComfyUI
+# sigue reportando "running" para siempre y el worker esperaba los 20min
+# completos. Al pasarse este umbral se manda /interrupt (mata el prompt en
+# ejecución) + /free (libera VRAM) y se falla rápido. Una generación normal
+# tarda ~2min, así que 7min deja margen de sobra.
+STUCK_ABORT_SECS = int(_os.getenv("COMFYUI_STUCK_ABORT_SECS", "420"))
+
 STYLES = {
     "lineart":     "clean black line art, bold outlines, minimal shading, vector-style illustration, pure white background, no gradients, no textures",
     "vintage":     "vintage retro distressed screenprint, faded ink, 70s concert poster, halftone dots, white background, no complex gradients",
@@ -401,6 +410,28 @@ class ComfyUIAdapter(ImageGeneratorPort):
             L.warn(f"No se pudo leer system_stats{ctx_str}: {type(e).__name__}: {e}")
             return {}
 
+    async def _interrupt(self, pid: str | None = None) -> bool:
+        """Manda POST /interrupt a ComfyUI: corta la ejecución en curso.
+
+        Se usa como parte del watchdog cuando un job lleva demasiado tiempo en
+        "running" (OOM silencioso en VAEDecode). ComfyUI no permite cancelar un
+        prompt puntual ya en ejecución — /interrupt frena el que esté corriendo,
+        que en un worker de un solo job es justamente el nuestro. Devuelve True
+        si ComfyUI aceptó el pedido.
+        """
+        L = _get_logger()
+        try:
+            async with httpx.AsyncClient(timeout=10.0) as c:
+                r = await c.post(f"{self._url}/interrupt")
+            if r.status_code == 200:
+                L.warn(f"ComfyUI /interrupt enviado — job {pid[:8] if pid else '?'} interrumpido")
+                return True
+            L.warn(f"ComfyUI /interrupt devolvió HTTP {r.status_code}")
+            return False
+        except Exception as e:
+            L.warn(f"No se pudo enviar /interrupt: {type(e).__name__}: {e}")
+            return False
+
     async def _poll_queue(self, pid: str) -> dict:
         try:
             async with httpx.AsyncClient(timeout=5.0) as c:
@@ -593,6 +624,7 @@ class ComfyUIAdapter(ImageGeneratorPort):
 
         # v25: threshold de tiempo máximo en estado "running" antes de alertar
         STUCK_THRESHOLDS = [120, 300, 600]  # 2min, 5min, 10min
+        stuck_abort_done = False            # v61: el watchdog ya abortó este job
 
         with L.step("poll_until_done"):
             L.info(f"Esperando resultado — timeout máx 20min — prompt_id={pid}")
@@ -663,6 +695,31 @@ class ComfyUIAdapter(ImageGeneratorPort):
                                             f"  Job {pid[:8]} SÍ está en /history pero sin outputs — "
                                             f"revisar errores de nodo arriba"
                                         )
+
+                            # v61-WATCHDOG: abortar de verdad, no solo avisar. Un job
+                            # colgado en VAEDecode por OOM nunca sale solo; sin esto el
+                            # worker esperaba los 20min y dejaba la GPU agentada. Se
+                            # manda /interrupt + /free y se falla rápido para que el
+                            # diseño quede en 'error' y se pueda reintentar.
+                            if running_secs >= STUCK_ABORT_SECS and not stuck_abort_done:
+                                stuck_abort_done = True
+                                L.error(
+                                    f"⛔ WATCHDOG: job {pid[:8]} lleva {running_secs}s en 'running' "
+                                    f"(límite {STUCK_ABORT_SECS}s) sin outputs — abortando "
+                                    f"presunto OOM/cuelgue. Interrumpiendo ComfyUI y liberando VRAM..."
+                                )
+                                await self._interrupt(pid)
+                                await self.unload()
+                                import time as _time
+                                self._last_crash_ts = _time.monotonic()
+                                raise RuntimeError(
+                                    f"ComfyUI job {pid[:8]} colgado {running_secs}s en estado "
+                                    f"'running' sin outputs (límite {STUCK_ABORT_SECS}s) — "
+                                    f"probable OOM en VAEDecode con {w}x{h}px en VRAM reducida. "
+                                    f"Se interrumpió el job y se liberó VRAM. "
+                                    f"Mitigá bajando PRINT_SIZE (actual={PRINT_SIZE}) o "
+                                    f"FLUX_STEPS (actual={FLUX_STEPS})."
+                                )
 
                         # v25: si el job ya no está en cola, verificar history inmediatamente
                         if state_val == "not_in_queue":

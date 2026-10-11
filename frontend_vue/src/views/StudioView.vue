@@ -190,16 +190,19 @@
               {{ a.label }}
             </button>
           </div>
-          <div v-if="activeTab === '3D'" class="bg-gradient-to-br from-zinc-800 via-zinc-900 to-black p-4">
-            <ShirtViewer3D :front-url="store.design.front_art_url || store.design.print_asset_url"
-              :back-url="store.design.print_asset_url"
-              :garment="garment" />
-            <!-- F3: la original arriba y cada componente en su cuadro, debajo del
-                 render. Es la vista que faltaba: el 3D sólo enseña el resultado
-                 final y no deja ver —ni tocar— las piezas. Con esto, "cambiale el
-                 estilo a este emblema" se escribe en el cuadro del emblema y no
-                 hay que reconstruir la camiseta entera para probarlo. -->
-            <section v-if="components.length" class="mt-4 border-t border-white/5 pt-4">
+          <!-- Primero el diseño: la pieza de arte tal como salió. Es lo que el
+               usuario creó, y desde acá se entiende de dónde sale todo lo demás. -->
+          <div v-if="activeTab === 'Diseño'"
+            class="flex aspect-[3/4] max-h-[70vh] items-center justify-center bg-gradient-to-br from-zinc-800 via-zinc-900 to-black p-6">
+            <img :src="activeAsset?.url" :alt="activeAsset?.label || 'Diseño'"
+              class="max-h-full max-w-full rounded-lg border border-white/10 object-contain" loading="lazy" />
+          </div>
+          <!-- Después sus componentes: la original arriba y cada pieza en su
+               cuadro. Es donde se puede ver —y tocar— de qué se arma la prenda.
+               Con esto, "cambiale el estilo a este emblema" se escribe en el
+               cuadro del emblema y no hay que reconstruir la camiseta entera. -->
+          <div v-else-if="activeTab === 'Componentes'" class="bg-gradient-to-br from-zinc-800 via-zinc-900 to-black p-4">
+            <section v-if="components.length">
               <h3 class="mb-2 text-[11px] font-semibold uppercase tracking-widest text-zinc-400">
                 Original y componentes
               </h3>
@@ -239,6 +242,14 @@
                 </figure>
               </div>
             </section>
+            <p v-else class="py-10 text-center text-xs text-zinc-400">
+              Todavía no hay componentes: se arman al construir la camiseta.
+            </p>
+          </div>
+          <div v-else-if="activeTab === '3D'" class="bg-gradient-to-br from-zinc-800 via-zinc-900 to-black p-4">
+            <ShirtViewer3D :front-url="store.design.front_art_url || store.design.print_asset_url"
+              :back-url="store.design.print_asset_url"
+              :garment="garment" />
           </div>
           <div v-else-if="activeTab === 'Escena'" class="flex items-center justify-center bg-gradient-to-br from-zinc-800 via-zinc-900 to-black p-6">
             <div class="w-full max-w-[440px]">
@@ -475,26 +486,29 @@ const garment = computed(() => store.design?.garment_type || store.design?.garme
 const assets = computed(() => {
   const d = store.design
   if (!d) return []
-  const list = [
-    // El render de la prenda es lo que salió de forjar, y es lo primero que
-    // hay que ver. No tenía pestaña: el diseño llegaba, la vista arrancaba en
-    // 3D (maniquí blanco) y el resultado quedaba escondido. Cinco minutos de
-    // cómputo para que el resultado no se vea al abrir.
-    { label: 'Camiseta', url: d.composed_url },
+const list = [
+    // El diseño generado es lo primero que se ve: la pieza de arte tal como
+    // salió. Después sus componentes —las piezas que arman la prenda— y recién
+    // al final la camiseta forjada, que es el resultado de todo lo anterior.
+    { label: 'Diseño', url: d.image_url },
+    { label: 'Componentes', url: null },
     { label: '3D', url: null },
     { label: 'Print SVG', url: d.print_svg_url },
     { label: 'Asset impresión', url: d.print_asset_url },
     { label: 'Perfil color', url: d.color_profile_svg_url },
     // Desglose: la original arriba y cada elemento de la composición en su
-    // cuadro. Antes esto sólo aparecía como un enlace de texto al pie del
+    // cuadro. Antes esto sólo aparecía como enlace de texto al pie del
     // panel de progreso, y durante el forjado como un destello de 6 segundos:
     // en ninguno de los dos casos se veía. Es el registro de qué se compuso y
     // qué salió vacío, así que tiene que ser una vista de primer nivel.
     { label: 'Desglose', url: d.composition_breakdown_url },
+    // La camiseta forjada va al final: es el resultado que se arma a partir del
+    // diseño y sus componentes, no la puerta de entrada.
+    { label: 'Camiseta', url: d.composed_url },
   ]
   // Escena: el grafo de capas. Solo aparece cuando el compositor lo emitió.
-  if (d.scene?.layers?.length) list.splice(1, 0, { label: 'Escena', url: null })
-  return list.filter((a) => (a.label === '3D' || a.label === 'Escena') || a.url)
+  if (d.scene?.layers?.length) list.splice(3, 0, { label: 'Escena', url: null })
+  return list.filter((a) => (a.label === '3D' || a.label === 'Escena' || a.label === 'Componentes') || a.url)
 })
 
 const activeAsset = computed(() => assets.value.find((a) => a.label === activeTab.value) || assets.value[0])
@@ -511,20 +525,21 @@ const onSceneMutate = (deltas) => {
   if (id) store.mutateDesign(id, deltas)
 }
 
-// La pestaña con la que se abre un diseño es el 3D, siempre. Antes caía en
-// 'Camiseta' apenas había composed_url, o sea que la primera imagen que veía
-// quien llegaba era un mockup plano de 1024x1024 — no la prenda. Y el 3D, que
-// sí es la vista real, quedaba escondido detrás de una pestaña. La prueba de
-// que algo esté mal es que el render 3D tiene que existir para poder falar de
-// "la camiseta".
-const tabPorDefecto = () => '3D'
+// La pestaña con la que se abre un diseño es el diseño mismo: la pieza de arte
+// que generó el modelo. La camiseta forjada queda al final de la lista porque es
+// el resultado de armar el diseño con sus componentes, no la puerta de entrada.
+const tabPorDefecto = () => {
+  if (store.design?.image_url) return 'Diseño'
+  if (store.design?.scene?.layers?.length) return 'Escena'
+  return '3D'
+}
 
 watch(designId, () => { activeTab.value = tabPorDefecto() })
 
-// Cuando el forjado termina el render aparece solo. Antes de F3 el visor 3D
-// quedaba en 'Camiseta', así que un render nuevo no se veía sin hunting de
-// pestaña. Ahora la vista principal ya ES el 3D, y lo único que se actualiza es
-// la escena, que llega por SSE.
+// Cuando el forjado termina, la camiseta aparece como pestaña al final de la
+// lista. No se salta sola a ella: el diseño y sus componentes siguen siendo lo
+// primero, y la camiseta es el resultado al que se llega cuando el usuario
+// quiere verla.
 watch(() => store.design?.composed_url, (url) => {
   if (url && activeTab.value === 'Escena') activeTab.value = '3D'
 })

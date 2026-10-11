@@ -23,7 +23,7 @@ class Settings(BaseSettings):
     ollama_remote_url:   str = ""
     ollama_remote_token: str = ""
     ollama_model:        str = "llama3.1:8b"
-    ollama_proposer_model: str = ""  # FASE 2: modelo del paso proposer (OLLAMA_PROPOSER_MODEL); vacío = usar ollama_model
+    ollama_proposer_model: str = "llama3.2:3b"  # FASE 2: modelo del paso proposer (OLLAMA_PROPOSER_MODEL); vacío = usar ollama_model
     ollama_vision_model: str = "llava:7b"
     # FIX v38-BAJO: validar contra Literal para detectar valores inválidos en .env
     # (ej: LLM_DEFAULT_MODE=LOCAL con mayúsculas causaría error en runtime)

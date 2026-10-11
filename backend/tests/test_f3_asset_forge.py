@@ -796,30 +796,38 @@ def test_el_cierre_deja_el_100_en_la_bd():
     )
 
 
-def test_el_render_de_la_prenda_tiene_pestana_y_es_la_por_defecto():
-    """La camiseta forjada tiene que ser lo primero que se ve al abrir.
+def test_la_camiseta_es_la_ultima_pestana_y_el_diseno_es_la_por_defecto():
+    """Primero el diseño, después sus componentes, y la camiseta al final.
 
-    El render que sale del forjado —con la composición y los extras ya
-    pegados— no estaba en la lista de pestañas, y la vista arrancaba siempre
-    en '3D', que es un maniquí blanco. O sea: cinco minutos de cómputo y al
-    abrir el diseño lo primero que aparecía era un molde vacío. La única forma
-    de ver el resultado era adivinar que había otra pestaña.
+    La camiseta forjada es el resultado de armar el diseño con sus componentes,
+    no la puerta de entrada: abrir un diseño tiene que mostrar la pieza de arte
+    que generó el modelo. La camiseta forjada queda como la última pestaña.
     """
     raiz = _raiz_del_repo()
     if raiz is None:
         pytest.skip("no se ve frontend_vue/ desde acá (REPO_ROOT)")
     vue = (raiz / "frontend_vue" / "src" / "views" / "StudioView.vue").read_text()
 
+    # El diseño es una pestaña de primer nivel y es la que se abre sola.
+    assert "{ label: 'Diseño', url: d.image_url }" in vue, (
+        "el diseño generado no tiene pestaña propia"
+    )
+    assert "if (store.design?.image_url) return 'Diseño'" in vue, (
+        "el diseño no es la pestaña por defecto"
+    )
+    # Los componentes tienen su propia pestaña, para ver y tocar las piezas.
+    assert "{ label: 'Componentes', url: null }" in vue, (
+        "los componentes no tienen pestaña propia"
+    )
+    # La camiseta forjada está, pero al final de la lista.
     assert "{ label: 'Camiseta', url: d.composed_url }" in vue, (
-        "el render de la prenda no tiene pestaña: el resultado del forjado no "
-        "se puede ver"
+        "el render forjado no tiene pestaña"
     )
-    # Y tiene que ser la que se abre sola.
-    assert "if (store.design?.composed_url) return 'Camiseta'" in vue, (
-        "el diseño se sigue abriendo en el maniquí 3D en vez de en el render"
+    idx_camiseta = vue.index("{ label: 'Camiseta', url: d.composed_url }")
+    idx_componentes = vue.index("{ label: 'Componentes', url: null }")
+    assert idx_componentes < idx_camiseta, (
+        "la camiseta aparece antes que los componentes; tiene que ir al final"
     )
-    # El 3D no desaparece, queda como opción para quien lo quiera.
-    assert "{ label: '3D', url: null }" in vue
 
 
 def test_el_render_del_grafo_dibuja_todas_las_capas():

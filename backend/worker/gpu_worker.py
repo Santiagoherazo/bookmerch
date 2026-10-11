@@ -2817,6 +2817,14 @@ async def _forge(c, job, design, ctx: _ForgeCtx) -> None:
 
             from api.routers.mockup import compose_madways_mockup, TextConfig
 
+            # v58.8: nombres incluyen design_id[:12] para ser identificables
+            # fuera de su directorio y no colisionar en caché del browser.
+            # Se define acá arriba porque el render del frente por caras también
+            # lo usa; antes vivía al final del bloque, así que el intento de
+            # generar print_flat_front explotaba con un NameError silencioso y
+            # las dos caras terminaban imprimiendo el mismo arte.
+            _did_short = design_id[:12]
+
             flux_path = _Path(fname) if _Path(fname).is_absolute() else _Path(_outputs_dir) / fname
 
             if not flux_path.exists():
@@ -2860,6 +2868,7 @@ async def _forge(c, job, design, ctx: _ForgeCtx) -> None:
             # front_art (crop), para evitar que queden fuera las piezas.
             from core.use_cases.layer_compositor import render_scene_print
             _front_from_graph = None
+            front_art_path = None
             try:
                 front_layers = [
                     l for l in (scene_json.get("layers") or [])
@@ -2877,9 +2886,10 @@ async def _forge(c, job, design, ctx: _ForgeCtx) -> None:
                     if _front_from_graph:
                         fname_front_graph = _design_dir / f"print_flat_front_{_did_short}.png"
                         fname_front_graph.write_bytes(_front_from_graph)
+                        front_art_path = fname_front_graph
             except Exception as e_fg:
                 L.warn(f"no se pudo generar print_flat_front: {e_fg}")
-            _front_src = _Path(fname_front_graph) if _front_from_graph else (_Path(print_flat_path) if print_flat_path else _Path(flux_path))
+            _front_src = _Path(front_art_path) if front_art_path else print_flat_path
             _back_src = print_flat_path or flux_path
             L.info(
                 f"MADWAYS — frente: {_Path(_front_src).name if _front_src else '(sin arte)'}"
@@ -2909,9 +2919,6 @@ async def _forge(c, job, design, ctx: _ForgeCtx) -> None:
                 )
             )
 
-            # v58.8: nombres incluyen design_id[:12] para ser identificables
-            # fuera de su directorio y no colisionar en caché del browser.
-            _did_short = design_id[:12]
             fname_composed      = f"{design_id}/mockup_front_{_did_short}.png"
             fname_composed_back = f"{design_id}/mockup_back_{_did_short}.png"
 
