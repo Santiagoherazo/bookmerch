@@ -1093,32 +1093,13 @@ class LayerCompositor:
     def _remove_white_background(
         self, img: Image.Image, threshold: int = 240
     ) -> Image.Image:
-        """
-        Convierte los píxeles blancos/claros en transparentes.
-        Útil para integrar el hero de Flux sobre otras capas.
-        """
-        img = img.convert("RGBA")
-        data = np.array(img, dtype=np.float32)
+        # Usa el algoritmo genérico que soporta fondos oscuros/de color
+        from core.use_cases import background_removal
 
-        r, g, b, a = data[:,:,0], data[:,:,1], data[:,:,2], data[:,:,3]
-
-        # Luminancia del píxel
-        lum = 0.299*r + 0.587*g + 0.114*b
-
-        # Máscara de píxeles a eliminar: claros y poco saturados
-        saturation = (np.maximum(r, np.maximum(g, b)) - np.minimum(r, np.minimum(g, b)))
-        is_white   = (lum > threshold) & (saturation < 25)
-
-        # Transición suave en el borde (anti-alias)
-        fade_zone  = (lum > threshold - 20) & (lum <= threshold) & (saturation < 40)
-        fade_alpha = ((threshold - lum[fade_zone]) / 20 * 255).clip(0, 255)
-
-        new_alpha      = a.copy()
-        new_alpha[is_white]  = 0
-        new_alpha[fade_zone] = np.minimum(new_alpha[fade_zone], fade_alpha)
-
-        data[:,:,3] = new_alpha
-        return Image.fromarray(data.clip(0,255).astype(np.uint8), "RGBA")
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        out = background_removal.remove_background_auto(buf.getvalue(), crop=False)
+        return Image.open(io.BytesIO(out)).convert("RGBA")
 
     def _blend_multiply_alpha(
         self, base: Image.Image, overlay: Image.Image, opacity: float = 0.85

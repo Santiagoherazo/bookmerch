@@ -141,6 +141,8 @@ class DesignRow(Base):
     # F3: reverso independiente
     front_art_url:         Mapped[Optional[str]]  = mapped_column(Text,  nullable=True)
     complement_plan:       Mapped[Optional[dict]] = mapped_column(JSONB, nullable=True)
+    # Herramienta "Quitar fondo" (Studio): PNG RGBA recortado a demanda.
+    cutout_url:            Mapped[Optional[str]]  = mapped_column(Text,  nullable=True)
 
 
 class AnalysisCacheRow(Base):
@@ -174,6 +176,24 @@ def _normalize_url(postgres_url: str) -> str:
     elif url.startswith("postgres://") and "+asyncpg" not in url:
         url = url.replace("postgres://", "postgresql+asyncpg://", 1)
     return url
+
+
+# Columnas agregadas después de crear la tabla por primera vez. create_all NO
+# altera tablas ya existentes: en volúmenes ya poblados las columnas nuevas
+# faltarían y todo INSERT/SELECT que las toque revienta (le pasó a
+# front_art_url/complement_plan, que hubo que agregar a mano). Un ALTER
+# IF NOT EXISTS es idempotente y corre en cada arranque sobre volúmenes viejos.
+_MISSING_COLUMNS = (
+    "ALTER TABLE designs ADD COLUMN IF NOT EXISTS cutout_url TEXT",
+    "ALTER TABLE designs ADD COLUMN IF NOT EXISTS front_art_url TEXT",
+    "ALTER TABLE designs ADD COLUMN IF NOT EXISTS complement_plan JSONB",
+)
+
+
+def _ensure_columns_sync(conn):
+    from sqlalchemy import text as _text
+    for ddl in _MISSING_COLUMNS:
+        conn.execute(_text(ddl))
 
 
 def init_engine(postgres_url: str):
@@ -244,6 +264,7 @@ def init_engine_for_worker(postgres_url: str):
         # Crear tablas si no existen
         async with _engine.begin() as conn:
             await conn.run_sync(Base.metadata.create_all)
+            await conn.run_sync(_ensure_columns_sync)
 
     future = asyncio.run_coroutine_threadsafe(_init(), loop)
     future.result(timeout=30)  # esperar hasta 30s para la conexión inicial
@@ -259,6 +280,7 @@ async def create_tables():
         )
     async with _engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+        await conn.run_sync(_ensure_columns_sync)
 
 
 def get_session() -> AsyncSession:
@@ -386,6 +408,7 @@ def _row_to_design(row: DesignRow) -> Design:
         compositor_meta=row.compositor_meta,
         front_art_url=row.front_art_url,
         complement_plan=row.complement_plan,
+        cutout_url=row.cutout_url,
     )
 
 
@@ -711,6 +734,7 @@ class PostgresDesignRepository(DesignRepository):
                 compositor_meta=getattr(design, 'compositor_meta', None),
                 front_art_url=getattr(design, 'front_art_url', None),
                 complement_plan=getattr(design, 'complement_plan', None),
+                cutout_url=getattr(design, 'cutout_url', None),
             )
             if existing:
                 for k, v in data.items():

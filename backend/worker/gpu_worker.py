@@ -2156,14 +2156,43 @@ async def _regen_component(c, job, design, ctx: _ForgeCtx) -> None:
         # 5. Mockup: sin esto el 3D seguiría mostrando la prenda vieja.
         try:
             from api.routers.mockup import compose_madways_mockup
-            _front_src = _design_dir / f"front_art_{_did_short}.png"
+            from core.use_cases.layer_compositor import render_scene_print
             _back_src  = _design_dir / f"print_flat_{_did_short}.png"
             if not _back_src.exists():
-                from core.use_cases.layer_compositor import render_scene_print
                 _pf = render_scene_print(scene_json, _design_dir, size=job.width)
                 if _pf:
                     _back_src.write_bytes(_pf)
-            if not _front_src.exists():
+            # F3: el frente impreso es el GRAFO compuesto (capas front|both),
+            # igual que en el build — no el motivo suelto de Flux. Si no, tras
+            # redibujar un componente el 3D/mockup frontal volvía a mostrar el
+            # "arte central" crudo (que en realidad pertenece al dorso).
+            _front_src = None
+            try:
+                _front_layers = [
+                    l for l in (scene_json.get("layers") or [])
+                    if isinstance(l, dict)
+                    and (str(l.get("side", "both")).lower() in ("front", "both"))
+                    and l.get("visible", True)
+                ]
+                if _front_layers:
+                    _ffg = render_scene_print(
+                        {"layers": _front_layers, "meta": scene_json.get("meta"),
+                         "canvas": scene_json.get("canvas")},
+                        _design_dir, size=job.width,
+                    )
+                    if _ffg:
+                        _front_src = _design_dir / f"print_flat_front_{_did_short}.png"
+                        _front_src.write_bytes(_ffg)
+                        _upd_fa = getattr(c.design_repo, "update_result_complement", None)
+                        if _upd_fa and callable(_upd_fa):
+                            _upd_fa(
+                                design_id,
+                                plan_for_meta or {},
+                                f"{design_id}/print_flat_front_{_did_short}.png",
+                            )
+            except Exception as _efr:
+                L.warn(f"regen: grafo frontal fallo (no critico): {_efr}")
+            if not _front_src:
                 _front_src = _back_src
             _garment_val   = design.garment.value if design.garment else "tshirt"
             _garment_color = getattr(job, "garment_color", None) or "1A1A1A"
@@ -2332,6 +2361,13 @@ async def _forge(c, job, design, ctx: _ForgeCtx) -> None:
                             width      = job.width,
                             height     = job.height,
                             design_dir = _design_dir,
+                            # CRÍTICO: sin name_hint esta imagen se guardaba como
+                            # artwork_<id>.png y PISABA el arte principal del
+                            # diseño (el que ve el Studio). El nombre además tiene
+                            # que coincidir con el que se persiste como
+                            # front_art_url más abajo, o la URL del frente da 404
+                            # y el visor 3D se queda sin estampa frontal.
+                            name_hint  = "front_art",
                         )
                         _front_cand = _Path(_fname_front) if _Path(_fname_front).is_absolute() else _Path(
                             _outputs_dir, _fname_front
@@ -2486,7 +2522,7 @@ async def _forge(c, job, design, ctx: _ForgeCtx) -> None:
                 _update_cp(
                     design_id,
                     plan_for_meta or {},
-                    f"{design_id}/front_art_{_did_short_c}.png" if front_art_path else "",
+                    f"{design_id}/{front_art_path.name}" if front_art_path else "",
                 )
             L.ok(
                 f"ComplementPlan OK — front_strategy="
@@ -2887,6 +2923,22 @@ async def _forge(c, job, design, ctx: _ForgeCtx) -> None:
                         fname_front_graph = _design_dir / f"print_flat_front_{_did_short}.png"
                         fname_front_graph.write_bytes(_front_from_graph)
                         front_art_path = fname_front_graph
+                        # F3: publicar el GRAFO COMPUESTO como front_art_url — el
+                        # visor 3D y el mockup frontal deben mostrar las MISMAS
+                        # capas (motivo + adornos + textos del lado frontal) que
+                        # el diseño. Antes front_art_url apuntaba al motivo suelto
+                        # de Flux (el "arte central" va en el dorso), así que el 3D
+                        # mostraba otra imagen en vez de los componentes.
+                        _upd_fa = getattr(c.design_repo, "update_result_complement", None)
+                        if _upd_fa and callable(_upd_fa):
+                            try:
+                                _upd_fa(
+                                    design_id,
+                                    plan_for_meta or {},
+                                    f"{design_id}/print_flat_front_{_did_short}.png",
+                                )
+                            except Exception as _e_fa:
+                                L.warn(f"no se pudo publicar front_art_url del grafo: {_e_fa}")
             except Exception as e_fg:
                 L.warn(f"no se pudo generar print_flat_front: {e_fg}")
             _front_src = _Path(front_art_path) if front_art_path else print_flat_path
@@ -2976,10 +3028,10 @@ async def _forge(c, job, design, ctx: _ForgeCtx) -> None:
             #
             # Es el asset que va a imprenta, así que la diferencia no es
             # cosmética: es el dibujo de la camiseta.
-            from core.use_cases.background_removal import remove_background_edge_fill
+            from core.use_cases.background_removal import remove_background_auto
             flux_bytes = flux_path.read_bytes()
             nobg_bytes = await asyncio.get_running_loop().run_in_executor(
-                None, lambda: remove_background_edge_fill(flux_bytes)
+                None, lambda: remove_background_auto(flux_bytes, crop=False)
             )
             nobg_fname = f"{design_id}/artwork_nobg_{design_id[:12]}.png"
             (_design_dir / f"artwork_nobg_{design_id[:12]}.png").write_bytes(nobg_bytes)

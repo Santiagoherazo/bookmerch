@@ -217,6 +217,9 @@ class Design:
     compositor_meta:       Optional[dict]  = None
     # F3: reverso independiente — arte de frente derivado + plan de complementos
     front_art_url:         Optional[str]   = None
+    # F3 herramienta "Quitar fondo": PNG RGBA del arte con el fondo recortado
+    # (fondo transparente), generado a demanda desde el Studio.
+    cutout_url:            Optional[str]   = None
     complement_plan:       Optional[dict]  = None
 
 

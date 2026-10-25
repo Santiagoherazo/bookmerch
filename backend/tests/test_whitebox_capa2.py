@@ -760,3 +760,36 @@ def test_un_dict_viejo_con_la_idea_serializada_tambien_se_relee():
     assert vuelta.idea is not None
     assert vuelta.idea.prompt_en == "p"
     assert vuelta.idea.paleta == ["#000000"]
+
+
+def test_el_round_trip_conserva_el_cutout_de_la_herramienta_quitar_fondo():
+    """La herramienta "Quitar fondo" guarda cutout_url; si no viaja por Redis,
+    el asset "Silueta" desaparece al releer el diseño."""
+    from infrastructure.redis import _design_to_dict, _dict_to_design
+
+    d = _design(cutout_url="d1/cutout_image_d1.png")
+    vuelta = _dict_to_design(_design_to_dict(d))
+    assert vuelta.cutout_url == "d1/cutout_image_d1.png"
+
+
+def test_quitar_fondo_auto_recorta_fondos_claros_y_oscuros():
+    """El asset de impresión del pipeline sólo saca fondos claros. La
+    herramienta tiene que sacar también un fondo oscuro y recortar el marco."""
+    import io
+    import numpy as np
+    from PIL import Image, ImageDraw
+    from core.use_cases.background_removal import remove_background_auto
+
+    def _png(bg, fg):
+        im = Image.new("RGB", (200, 160), bg)
+        ImageDraw.Draw(im).ellipse((60, 40, 140, 120), fill=fg)
+        b = io.BytesIO(); im.save(b, "PNG"); return b.getvalue()
+
+    for bg, fg in [((255, 255, 255), (200, 30, 30)), ((0, 0, 0), (230, 200, 40))]:
+        out = np.array(Image.open(io.BytesIO(remove_background_auto(_png(bg, fg)))).convert("RGBA"))
+        # El fondo (borde) tiene que quedar transparente…
+        assert out[0, 0, 3] == 0, f"el borde no se volvió transparente con bg={bg}"
+        # …y el sujeto opaco, y el marco recortado (< 200 de ancho original).
+        assert out.shape[1] < 200 and out.shape[0] < 160, "no se recortó el marco"
+        assert (out[:, :, 3] > 245).any(), "se perdió el sujeto"
+

@@ -272,6 +272,7 @@ def _design_to_dict(d: Design) -> dict:
         # los campos Tech Pack, repetido dos endpoints más.
         "front_art_url":         getattr(d, "front_art_url",         None),
         "complement_plan":       getattr(d, "complement_plan",       None),
+        "cutout_url":            getattr(d, "cutout_url",            None),
     }
 
 
@@ -293,6 +294,7 @@ def _dict_to_design(d: dict) -> Design:
         # FIX A2: restaurar campos Tech Pack al deserializar
         front_art_url=d.get("front_art_url"),
         complement_plan=d.get("complement_plan"),
+        cutout_url=d.get("cutout_url"),
         narrative=d.get("narrative"),
         print_svg_url=d.get("print_svg_url"),
         print_svg_layers=d.get("print_svg_layers"),

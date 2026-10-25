@@ -5,6 +5,14 @@ Remoción de fondo — dos estrategias, cada una para su momento del pipeline:
     en el borde. Usada para previews/mockups en caliente — no necesita
     ningún modelo, corre en milisegundos.
 
+  - remove_background_edge_fill(): flood-fill desde el borde, sólo para
+    fondos CLAROS (lum alta, sat baja). No recorta un fondo oscuro.
+
+  - remove_background_auto(): como el anterior, pero el color de fondo se
+    estima del borde de la imagen, así que funciona también con fondos
+    oscuros o de color. Es la estrategia detrás del botón "Quitar fondo"
+    del Studio.
+
   - remove_background_ai(): segmentación real con rembg (modelo ONNX chico,
     corre en CPU). Más lenta (~1-3s) pero mucho más precisa en bordes finos
     (plumas, degradés, dorados clarito) — se usa UNA sola vez, cuando el
@@ -143,6 +151,90 @@ def remove_background_edge_fill(img_bytes: bytes, tolerance: int = 34) -> bytes:
     return buf.getvalue()
 
 
+def _png_bytes(img: "Image.Image") -> bytes:
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def _content_bbox(arr: "np.ndarray", margin: int = 8):
+    """BBox del contenido opaco (alpha > 0), con margen. None si está vacío."""
+    rows = np.any(arr[:, :, 3] > 0, axis=1)
+    cols = np.any(arr[:, :, 3] > 0, axis=0)
+    if not rows.any() or not cols.any():
+        return None
+    h, w = arr.shape[:2]
+    y0, y1 = int(np.argmax(rows)), h - int(np.argmax(rows[::-1]))
+    x0, x1 = int(np.argmax(cols)), w - int(np.argmax(cols[::-1]))
+    return (max(0, x0 - margin), max(0, y0 - margin), min(w, x1 + margin), min(h, y1 + margin))
+
+
+def remove_background_auto(img_bytes: bytes, tolerance: int = 40, crop: bool = True, margin: int = 8) -> bytes:
+    """
+    Remoción de fondo genérica: sirve para cualquier color de fondo (claro u
+    oscuro), a diferencia de remove_background_threshold/edge_fill, que sólo
+    entienden fondos claros y dejan intacto un fondo negro/gris.
+
+    El color de fondo se estima como la mediana del borde de la imagen; se
+    marcan los píxeles a distancia euclídea <= tolerance de ese color y se
+    conservan únicamente las regiones marcadas que tocan el borde. Así un
+    fondo negro, gris o de color cae igual que uno blanco, y el sujeto que
+    comparte color con el fondo pero NO toca el borde sobrevive.
+
+    Al final recorta al contenido (con `margin` px) para que el asset no salga
+    con un marco enorme.
+
+    Es el algoritmo detrás del botón "Quitar fondo" del Studio. Si la imagen ya
+    trae transparencia se respeta y sólo se recorta el marco.
+    """
+    img = Image.open(io.BytesIO(img_bytes)).convert("RGBA")
+    arr = np.array(img, dtype=np.uint8)
+
+    if (arr[:, :, 3] < 250).mean() > 0.02:
+        if crop:
+            bbox = _content_bbox(arr, margin)
+            if bbox:
+                img = img.crop(bbox)
+        return _png_bytes(img)
+
+    border = np.concatenate([
+        arr[:2, :, :3].reshape(-1, 3), arr[-2:, :, :3].reshape(-1, 3),
+        arr[:, :2, :3].reshape(-1, 3), arr[:, -2:, :3].reshape(-1, 3),
+    ], axis=0)
+    bg_color = np.median(border, axis=0)
+    dist = np.sqrt(((arr[:, :, :3].astype(np.int32) - bg_color.astype(np.int32)) ** 2).sum(axis=2))
+    close = dist <= int(tolerance)
+
+    w, h = img.size
+    try:
+        from scipy import ndimage as _ndimage
+    except Exception:
+        _ndimage = None
+
+    if _ndimage is None:
+        bg = close & _border_reachable(close, w, h)
+    else:
+        labels, _n = _ndimage.label(close)
+        touching = set()
+        for band in (labels[0, :], labels[-1, :], labels[:, 0], labels[:, -1]):
+            touching.update(np.unique(band).tolist())
+        touching.discard(0)
+        bg = np.isin(labels, list(touching)) if touching else np.zeros_like(close)
+
+    # Fondo ~completo (lienzo liso) o ~inexistente: no hay recorte razonable,
+    # devolver la imagen vacía es justo el fallo que hay que evitar.
+    if bg.mean() > 0.985 or bg.mean() < 0.001:
+        return _png_bytes(img)
+
+    arr[:, :, 3] = np.where(bg, 0, arr[:, :, 3])
+    out = Image.fromarray(arr, "RGBA")
+    if crop:
+        bbox = _content_bbox(arr, margin)
+        if bbox:
+            out = out.crop(bbox)
+    return _png_bytes(out)
+
+
 def _border_reachable(pale: "np.ndarray", w: int, h: int) -> "np.ndarray":
     """Propagación iterativa desde el borde, usada sólo si no hay scipy.
 
@@ -156,16 +248,21 @@ def _border_reachable(pale: "np.ndarray", w: int, h: int) -> "np.ndarray":
     reach[-1, :] = pale[-1, :]
     reach[:, 0] |= pale[:, 0]
     reach[:, -1] |= pale[:, -1]
-    for _ in range(4):
+    # Propagación hasta convergencia, restringida al candidato: sin esto el
+    # relleno avanzaba por píxeles no-fondo y luego, al intersecar, marcaba
+    # como fondo regiones interiores inalcanzables. Itera como máximo el ancho
+    # de la imagen, que es lo que tarda una onda 4-conectada en cruzarla.
+    for _ in range(max(w, h) + 2):
         grown = reach.copy()
         grown[1:, :] |= reach[:-1, :]
         grown[:-1, :] |= reach[1:, :]
         grown[:, 1:] |= reach[:, :-1]
         grown[:, :-1] |= reach[:, 1:]
+        grown &= pale
         if np.array_equal(grown, reach):
             break
         reach = grown
-    return reach & pale
+    return reach
 
 
 def remove_background_ai(img_bytes: bytes) -> bytes:

@@ -739,6 +739,18 @@ export const useStudioStore = defineStore('studio', {
       finally { this.approvingDesign = false }
     },
 
+    async removeBackgroundDesign(designId, source = 'image') {
+      this.removingBackground = true; this.error = ''
+      try {
+        const r = await api.removeBackground(designId, source)
+        if (this.design && this.design.id === designId) {
+          this.design = { ...this.design, cutout_url: r.cutout_url || null }
+        }
+        return r
+      } catch (e) { this.error = e.message; throw e }
+      finally { this.removingBackground = false }
+    },
+
     async deleteDesign(designId) {
       this.loading = true; this.error = ''
       try {

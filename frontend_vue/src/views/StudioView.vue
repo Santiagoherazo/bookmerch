@@ -192,7 +192,7 @@
           </div>
           <!-- Primero el diseño: la pieza de arte tal como salió. Es lo que el
                usuario creó, y desde acá se entiende de dónde sale todo lo demás. -->
-          <div v-if="activeTab === 'Diseño'"
+          <div v-if="activeTab === 'Diseño' || activeTab === 'Silueta'"
             class="flex aspect-[3/4] max-h-[70vh] items-center justify-center bg-gradient-to-br from-zinc-800 via-zinc-900 to-black p-6">
             <img :src="activeAsset?.url" :alt="activeAsset?.label || 'Diseño'"
               class="max-h-full max-w-full rounded-lg border border-white/10 object-contain" loading="lazy" />
@@ -247,8 +247,8 @@
             </p>
           </div>
           <div v-else-if="activeTab === '3D'" class="bg-gradient-to-br from-zinc-800 via-zinc-900 to-black p-4">
-            <ShirtViewer3D :front-url="store.design.front_art_url || store.design.print_asset_url"
-              :back-url="store.design.print_asset_url"
+            <ShirtViewer3D :front-url="store.design.cutout_url || store.design.front_art_url || store.design.print_asset_url"
+              :back-url="store.design.cutout_url || store.design.print_asset_url"
               :garment="garment" />
           </div>
           <div v-else-if="activeTab === 'Escena'" class="flex items-center justify-center bg-gradient-to-br from-zinc-800 via-zinc-900 to-black p-6">
@@ -302,6 +302,15 @@
           <div class="flex flex-wrap items-center gap-2 border-t border-zinc-800 px-5 py-4">
             <a v-if="activeAsset?.url" :href="activeAsset.url" target="_blank" rel="noopener"
               class="btn btn-ghost btn-sm">Abrir en pestaña →</a>
+            <!-- Herramienta "Quitar fondo": recorta el fondo de la pieza y deja
+                 el sujeto sobre transparencia real. El asset de impresión del
+                 pipeline sólo saca fondos claros; éste funciona con cualquier
+                 color de fondo porque lo estima del borde de la imagen. -->
+            <button v-if="store.design.image_url && store.design.status !== 'error'"
+              class="btn btn-ghost btn-sm" :disabled="store.removingBackground" @click="removeBg()"
+              title="Recorta el fondo y deja el sujeto sobre transparencia (PNG)">
+              {{ store.removingBackground ? 'Quitando fondo…' : 'Quitar fondo' }}
+            </button>
             <span v-if="store.design.status === 'done'" class="ml-1 inline-flex items-center gap-1.5 text-xs font-semibold text-emerald-400">
               <svg class="size-3.5" viewBox="0 0 20 20" fill="currentColor"><path fill-rule="evenodd" d="M16.704 4.153a.75.75 0 01.143 1.052l-8 10.5a.75.75 0 01-1.127.075l-4.5-4.5a.75.75 0 011.06-1.06l3.894 3.893 7.48-9.817a.75.75 0 011.05-.143z" clip-rule="evenodd"/></svg>
               Confirmado ✓
@@ -491,6 +500,9 @@ const list = [
     // salió. Después sus componentes —las piezas que arman la prenda— y recién
     // al final la camiseta forjada, que es el resultado de todo lo anterior.
     { label: 'Diseño', url: d.image_url },
+    // Herramienta "Quitar fondo": PNG del sujeto sin fondo (transparente).
+    // Sólo aparece cuando ya se corrió la herramienta sobre este diseño.
+    { label: 'Silueta', url: d.cutout_url },
     { label: 'Componentes', url: null },
     { label: '3D', url: null },
     { label: 'Print SVG', url: d.print_svg_url },
@@ -670,7 +682,17 @@ const generate = async () => {
 
 const approve = async () => {
   try { await store.approveDesign(store.design.id) }
-  catch { /* error en store.error */ }
+  catch (e) { /* el error queda en store.error */ }
+}
+
+// Herramienta "Quitar fondo": recorta el fondo de la pieza y guarda el PNG con
+// transparencia. Al terminar salta a la pestaña "Silueta" para que se vea el
+// resultado sin tener que buscarlo.
+const removeBg = async () => {
+  try {
+    await store.removeBackgroundDesign(store.design.id, 'image')
+    activeTab.value = 'Silueta'
+  } catch (e) { /* el error queda en store.error */ }
 }
 
 // F3 Asset Forge. "Forjado" = el compositor ya grabó la prenda compuesta. Ese

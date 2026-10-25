@@ -242,6 +242,8 @@ def _design_response(design) -> dict:
         # F3: reverso independiente — arte de frente derivado + plan de complementos
         "front_art_url":     f"/api/designs/file/{design.front_art_url}" if getattr(design, "front_art_url", None) else None,
         "complement_plan":   getattr(design, "complement_plan", None),
+        # Herramienta "Quitar fondo" (Studio): resultado con fondo transparente.
+        "cutout_url":        f"/api/designs/file/{design.cutout_url}" if getattr(design, "cutout_url", None) else None,
     }
 
 
@@ -827,6 +829,72 @@ async def approve_design(design_id: str, c: Container = Depends(get_container)):
         "design_id": design_id,
         "status": "done",
         "print_asset_url": f"/api/designs/file/{print_asset_fname}",
+    }
+
+
+@router.post("/{design_id}/remove-background")
+async def remove_background(
+    design_id: str,
+    source: str = "image",
+    c: Container = Depends(get_container),
+):
+    """
+    Herramienta "Quitar fondo" del Studio: recorta el fondo de una imagen del
+    diseño y deja el sujeto sobre transparencia real (PNG RGBA). A diferencia
+    del asset de impresión del pipeline — que sólo sabe sacar fondos claros por
+    umbral — acá el color de fondo se estima del borde, así que también funciona
+    con fondos oscuros o de color.
+
+    `source` elige qué imagen procesar: image (cruda, default), front (grafo
+    frontal), back (reverso) o print (asset de impresión). El resultado queda
+    en `cutout_url` y se expone como asset "Silueta".
+    """
+    import asyncio
+    from pathlib import Path
+    from config import settings
+    from core.use_cases.background_removal import remove_background_auto
+
+    try:
+        design = await c.get_design.execute_async(design_id)
+    except ValueError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+
+    sources = {
+        "image": getattr(design, "image_url", None),
+        "front": getattr(design, "front_art_url", None),
+        "back":  getattr(design, "image_url_back", None),
+        "print": getattr(design, "print_asset_url", None),
+    }
+    if source not in sources:
+        raise HTTPException(status_code=400, detail=f"source inválido: {source}")
+    src_rel = sources[source]
+    if not src_rel:
+        raise HTTPException(status_code=400, detail=f"El diseño no tiene imagen para source={source}")
+
+    outputs_resolved = Path(settings.outputs_dir).resolve()
+    src_path = (outputs_resolved / src_rel).resolve()
+    if not src_path.is_relative_to(outputs_resolved):
+        raise HTTPException(status_code=400, detail="Ruta de imagen inválida")
+    if not src_path.exists():
+        raise HTTPException(status_code=404, detail="Archivo de imagen no encontrado")
+
+    try:
+        cut_bytes = await asyncio.to_thread(remove_background_auto, src_path.read_bytes())
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"No se pudo procesar la imagen: {e}")
+
+    cut_fname = f"{design_id}/cutout_{source}_{design_id[:12]}.png"
+    cut_path = outputs_resolved / cut_fname
+    cut_path.parent.mkdir(parents=True, exist_ok=True)
+    cut_path.write_bytes(cut_bytes)
+
+    design.cutout_url = cut_fname
+    await c.design_repo.save_async(design)
+
+    return {
+        "design_id":  design_id,
+        "source":     source,
+        "cutout_url": f"/api/designs/file/{cut_fname}",
     }
 
 

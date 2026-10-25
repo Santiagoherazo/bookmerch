@@ -55,6 +55,9 @@ export const API = {
   // F3: redibuja UN componente con una descripción nueva, sin rehacer el build.
   regenComponent:   (id, cid) => `${BASE}/designs/${encodeURIComponent(id)}/components/${encodeURIComponent(cid)}/regenerate`,
   mutateDesign:     (id) => `${BASE}/designs/${encodeURIComponent(id)}/mutate`,
+  // Herramienta "Quitar fondo" del Studio: recorta el fondo de una imagen del
+  // diseño. `source` = image|front|back|print.
+  removeBackground: (id, source) => `${BASE}/designs/${encodeURIComponent(id)}/remove-background?source=${encodeURIComponent(source || 'image')}`,
   deleteDesign:     (id) => `${BASE}/designs/${encodeURIComponent(id)}`,
   mockup:           (id, qs) => `${BASE}/designs/${encodeURIComponent(id)}/mockup${qs || ''}`,
   designPositions:  () => `${BASE}/designs/positions`,
@@ -265,6 +268,8 @@ export const api = {
   generateVariations: (id, ideaIndex, n = 3) =>
     req(API.variations(id, ideaIndex), { method: 'POST', body: JSON.stringify({ idea_index: ideaIndex, n_variations: n }) }),
   approveDesign:   (id) => req(API.approveDesign(id), { method: 'POST' }),
+  // Herramienta "Quitar fondo": recorta el fondo y devuelve la URL del PNG RGBA.
+  removeBackground: (id, source) => req(API.removeBackground(id, source), { method: 'POST' }),
   // F3 Asset Forge. Devuelve enseguida: el trabajo real sigue en el worker y se
   // ve por SSE, así que no tiene sentido esperar el forjado entero acá.
   buildDesign:     (id) => req(API.buildDesign(id), { method: 'POST' }),

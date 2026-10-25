@@ -112,12 +112,11 @@ def _resolve_position(position: str, garment: str) -> str:
     return _SIDE_DEFAULT["front"]
 
 
-def _art_source(image_url: Optional[str], front_art_url: Optional[str], side: str) -> Optional[str]:
-    """F3 B1: fuente de arte para la cara pedida.
-
-    `side=front` compone con el front_art del ComplementPlan cuando existe
-    (reverso independiente); en cualquier otro caso na de la imagen completa.
-    """
+def _art_source(image_url: Optional[str], front_art_url: Optional[str], side: str, cutout_url: Optional[str] = None) -> Optional[str]:
+    """F3 B1: fuente de arte para la cara pedida."""
+    # Priorizar silueta limpia si existe (tanto frente como espalda, según disponibilidad)
+    if cutout_url:
+        return cutout_url
     if side == "front" and front_art_url:
         return front_art_url
     return image_url
@@ -156,7 +155,7 @@ async def get_mockup(
         raise HTTPException(status_code=404, detail=str(e))
 
     # F3 B1: fuente de arte segun cara (front_art independiente del reverso).
-    art_rel = _art_source(design.image_url, design.front_art_url, side)
+    art_rel = _art_source(design.image_url, design.front_art_url, side, getattr(design, 'cutout_url', None))
     if not art_rel:
         raise HTTPException(status_code=404, detail="Imagen no disponible aún (sigue procesándose)")
 
@@ -210,6 +209,7 @@ async def get_mockup(
         canvas_size=size,
         text_cfg=text_cfg,
         mirror=mirror,
+        art_rel=art_rel,
     )
 
     if _cache_file is not None:
@@ -250,6 +250,7 @@ def compose_madways_mockup(
     canvas_size: int,
     text_cfg: Optional[TextConfig] = None,
     mirror: bool = False,
+    art_rel: Optional[str] = None,
 ) -> bytes:
     """
     Pipeline MADWAYS de composición real.
@@ -282,7 +283,7 @@ def compose_madways_mockup(
         raise RuntimeError(f"Error abriendo imagen: {e}")
 
     # ── 4. Remover fondo blanco del artwork ───────────────────────────────────
-    artwork = _remove_white_background(artwork, threshold=240)
+    # artwork = _remove_white_background(artwork, threshold=240)  # corregido: ya viene limpio
 
     # ── 5. Escalar y posicionar artwork ──────────────────────────────────────
     artwork_placed, art_offset = _place_artwork(artwork, cs, position, garment, mirror=mirror)
@@ -293,7 +294,13 @@ def compose_madways_mockup(
     b = int(color_hex[4:6], 16)
     luminance = (0.299 * r + 0.587 * g + 0.114 * b) / 255
 
-    if luminance > 0.5:
+    # Si el arte viene como silueta recortada (cutout), compor normal para
+    # mantener nitidez sobre cualquier color de prenda.
+    is_cutout = (art_rel and "cutout" in art_rel)
+
+    if is_cutout:
+        canvas = Image.alpha_composite(canvas, artwork_placed)
+    elif luminance > 0.5:
         canvas = _blend_multiply(canvas, artwork_placed)
     else:
         canvas = _blend_screen(canvas, artwork_placed)
@@ -330,9 +337,15 @@ def _remove_white_background(img: "Image.Image", threshold: int = 240) -> "Image
     rgba = img.convert("RGBA")
     data = np.array(rgba)
 
-    r, g, b = data[:, :, 0], data[:, :, 1], data[:, :, 2]
-    white_mask = (r >= threshold) & (g >= threshold) & (b >= threshold)
-    data[white_mask, 3] = 0
+    r, g, b, a = data[:, :, 0], data[:, :, 1], data[:, :, 2], data[:, :, 3]
+    lum = 0.299 * r + 0.587 * g + 0.114 * b
+    sat = np.maximum(r, np.maximum(g, b)) - np.minimum(r, np.minimum(g, b))
+    white = (lum > threshold) & (sat < 25)
+    fade = (lum > threshold - 20) & (lum <= threshold) & (sat < 40)
+    alpha = a.copy()
+    alpha[white] = 0
+    alpha[fade] = np.minimum(alpha[fade], ((threshold - lum[fade]) / 20 * 255).clip(0, 255))
+    data[:, :, 3] = alpha
 
     return Image.fromarray(data, "RGBA")
 

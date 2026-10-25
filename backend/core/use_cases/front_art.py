@@ -58,10 +58,16 @@ def _strip_white(img: "Image.Image", threshold: int = 240) -> "Image.Image":
     import numpy as np
 
     data = np.array(img.convert("RGBA"))
-    r, g, b = data[:, :, 0], data[:, :, 1], data[:, :, 2]
-    mask = (r >= threshold) & (g >= threshold) & (b >= threshold)
-    data[mask, 3] = 0
-    return Image.fromarray(data, "RGBA")
+    r, g, b, a = data[:, :, 0], data[:, :, 1], data[:, :, 2], data[:, :, 3]
+    lum = 0.299 * r + 0.587 * g + 0.114 * b
+    sat = np.maximum(r, np.maximum(g, b)) - np.minimum(r, np.minimum(g, b))
+    white = (lum > threshold) & (sat < 25)
+    fade = (lum > threshold - 20) & (lum <= threshold) & (sat < 40)
+    alpha = a.copy()
+    alpha[white] = 0
+    alpha[fade] = np.minimum(alpha[fade], ((threshold - lum[fade]) / 20 * 255).clip(0, 255))
+    data[:, :, 3] = alpha
+    return Image.fromarray(data.clip(0, 255).astype(np.uint8), "RGBA")
 
 
 def _content_bbox(img: "Image.Image", pad_ratio: float = 0.02):
