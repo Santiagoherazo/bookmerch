@@ -1,5 +1,12 @@
 # BookMerch — AI Merch Design Studio
 
+![FastAPI](https://img.shields.io/badge/FastAPI-Python%203.11-009688?logo=fastapi&logoColor=white)
+![Vue](https://img.shields.io/badge/Vue-3.4-42b883?logo=vue.js&logoColor=white)
+![Ollama](https://img.shields.io/badge/Ollama-LLM%20local-000000)
+![ComfyUI](https://img.shields.io/badge/ComfyUI-Flux-6b46c1)
+![Docker](https://img.shields.io/badge/Docker-Compose-2496ed?logo=docker&logoColor=white)
+![License](https://img.shields.io/badge/license-MIT-green)
+
 Estudio de diseño de merch literario impulsado por IA. Sube un libro (PDF),
 genera ideas, arte y artefactos de impresión listos para producción con
 Flux/ComfyUI, Ollama y PostgreSQL.
